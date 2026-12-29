@@ -3,6 +3,7 @@ import { Coins, Menu, X, LogOut, Settings, Moon, Sun, UserRound, Download } from
 import { useAuth } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
 import { usePwaInstall } from "@/lib/use-pwa-install";
+import { BrandMark } from "@/components/BrandMark";
 
 export type View = "home" | "about" | "mission" | "services" | "how-it-works" | "credits" | "settings" | "reset-password" | "scrape" | "domains" | "lists" | "verifier" | "messages" | "smtp" | "maps" | "login" | "signup";
 
@@ -19,6 +20,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
   const [profileOpen, setProfileOpen] = useState(false);
   const [installHint, setInstallHint] = useState(false);
   const [creditBalance, setCreditBalance] = useState<{ daily_remaining: number; purchased_credits: number; subscription_remaining: number; total_remaining: number; resets_at: string } | null>(null);
+  const [unreadMessageCount, setUnreadMessageCount] = useState(0);
   const [blackTheme, setBlackTheme] = useState(
     () => localStorage.getItem("mailharvest-theme") === "black"
   );
@@ -63,6 +65,40 @@ export function Header({ view, onNavigate }: HeaderProps) {
     };
   }, [userId]);
 
+  useEffect(() => {
+    if (!userId) {
+      setUnreadMessageCount(0);
+      return;
+    }
+
+    let active = true;
+    const loadUnreadCount = async () => {
+      const { count, error } = await supabase.from("email_message_replies")
+        .select("id", { count: "exact", head: true })
+        .eq("user_id", userId)
+        .eq("direction", "inbound")
+        .is("read_at", null);
+      if (!active) return;
+      if (error) {
+        console.error("Could not load unread message count:", error.message);
+        return;
+      }
+      setUnreadMessageCount(count ?? 0);
+    };
+
+    void loadUnreadCount();
+    const interval = window.setInterval(loadUnreadCount, 10000);
+    const refresh = () => void loadUnreadCount();
+    window.addEventListener("focus", refresh);
+    window.addEventListener("unread-messages-changed", refresh);
+    return () => {
+      active = false;
+      window.clearInterval(interval);
+      window.removeEventListener("focus", refresh);
+      window.removeEventListener("unread-messages-changed", refresh);
+    };
+  }, [userId]);
+
   const themeToggle = (
     <button
       onClick={() => setBlackTheme((current) => !current)}
@@ -85,13 +121,21 @@ export function Header({ view, onNavigate }: HeaderProps) {
         onNavigate(target);
         setMobileOpen(false);
       }}
-      className={`flex items-center px-3 py-2 rounded-lg font-sans text-sm font-medium transition-colors ${
+      aria-label={target === "messages" && unreadMessageCount > 0
+        ? `Messages, ${unreadMessageCount} unread`
+        : label}
+      className={`nav-item flex items-center gap-2 px-3 py-2 rounded-lg font-sans text-sm font-medium transition-colors ${
         view === target
-          ? "text-primary-700 bg-primary-50"
-          : "text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100"
+          ? "nav-item-active text-primary-700 bg-primary-50"
+          : "nav-item-idle text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100"
       }`}
     >
-      {label}
+      <span>{label}</span>
+      {target === "messages" && unreadMessageCount > 0 && (
+        <span className="nav-unread-badge" aria-hidden="true">
+          {unreadMessageCount > 99 ? "99+" : unreadMessageCount}
+        </span>
+      )}
     </button>
   );
 
@@ -107,10 +151,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
             onClick={() => onNavigate(user ? "scrape" : "home")}
             className="flex items-center gap-2"
           >
-            <div className="h-9 w-9 overflow-hidden rounded-xl bg-transparent">
-              <img src="/pwa-icon.svg" alt="" className="h-full w-full object-cover" />
-            </div>
-            <span className="font-sans text-lg font-bold">MailHarvest</span>
+            <BrandMark markClassName="h-9 w-9" nameClassName="font-sans text-lg font-bold" />
           </button>
 
               {user ? (
@@ -125,7 +166,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
                   {navItem("Credit Balance", "credits")}
                 </nav>
           ) : (
-            <nav className="hidden md:flex items-center gap-1">
+            <nav className="hidden lg:flex items-center gap-1">
               {navItem("Home", "home")}
               {navItem("About Us", "about")}
               {navItem("Our Mission", "mission")}
@@ -134,7 +175,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
             </nav>
           )}
 
-          <div className="hidden xl:flex items-center gap-3">
+          <div className={`${user ? "hidden xl:flex" : "hidden lg:flex"} items-center gap-3`}>
             {themeToggle}
             {!isInstalled && <button onClick={() => void handleInstall()} className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium text-neutral-700 hover:border-primary-300 hover:text-primary-700"><Download size={15} />Install App</button>}
             {!user && (
@@ -196,7 +237,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
 
           <button
             onClick={() => setMobileOpen((o) => !o)}
-            className="xl:hidden p-2 rounded-lg hover:bg-neutral-100 transition-colors"
+            className={`${user ? "xl:hidden" : "lg:hidden"} p-2 rounded-lg hover:bg-neutral-100 transition-colors`}
             aria-label="Toggle menu"
           >
             {mobileOpen ? <X size={20} /> : <Menu size={20} />}
@@ -205,7 +246,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
       </div>
 
       {mobileOpen && (
-        <div className="xl:hidden border-t border-neutral-200/60 bg-white px-4 py-3 space-y-1 animate-slide-in max-h-[calc(100vh-4rem)] overflow-y-auto">
+        <div className={`${user ? "xl:hidden" : "lg:hidden"} border-t border-neutral-200/60 bg-white px-4 py-3 space-y-1 animate-slide-in max-h-[calc(100vh-4rem)] overflow-y-auto`}>
           {user ? (
             <>
               {navItem("Maps", "maps")}

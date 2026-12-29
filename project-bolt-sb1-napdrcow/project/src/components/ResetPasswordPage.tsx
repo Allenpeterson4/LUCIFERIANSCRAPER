@@ -1,8 +1,10 @@
 import { useState } from "react";
-import { AlertCircle, CheckCircle2, KeyRound, Loader2, Mail } from "lucide-react";
+import { AlertCircle, CheckCircle2, KeyRound, Loader2 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
 import type { View } from "@/components/Header";
+import { BrandMark } from "@/components/BrandMark";
+import { LoadingScreen } from "@/components/LoadingScreen";
 
 export function ResetPasswordPage({ onNavigate }: { onNavigate: (view: View) => void }) {
   const { user } = useAuth();
@@ -39,7 +41,7 @@ export function ResetPasswordPage({ onNavigate }: { onNavigate: (view: View) => 
   return (
     <div className="min-h-screen flex items-center justify-center bg-neutral-50 px-4 py-12">
       <section className="w-full max-w-md rounded-2xl border border-neutral-200 bg-white p-8 shadow-xl">
-        <div className="mb-6 flex items-center gap-2"><div className="flex h-10 w-10 items-center justify-center rounded-xl bg-primary-600"><Mail className="text-white" size={20} /></div><span className="text-lg font-bold">MailHarvest</span></div>
+        <div className="mb-6"><BrandMark markClassName="h-10 w-10" /></div>
         {updated ? <>
           <div className="mb-4 flex h-11 w-11 items-center justify-center rounded-lg bg-green-50 text-green-700"><CheckCircle2 size={22} /></div>
           <h1 className="text-2xl font-bold">Password updated</h1>
@@ -62,6 +64,7 @@ export function ResetPasswordPage({ onNavigate }: { onNavigate: (view: View) => 
           </form>
         </>}
       </section>
+      {saving && <LoadingScreen overlay message="Updating your password securely" />}
     </div>
   );
 }

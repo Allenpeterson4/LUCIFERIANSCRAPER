@@ -1,4 +1,4 @@
-const cacheName = "mailharvest-shell-v1";
+const cacheName = "netvantage-shell-v2";
 const shellFiles = ["/", "/manifest.webmanifest", "/pwa-icon.svg"];
 
 globalThis.addEventListener("install", (event) => {

@@ -1,10 +1,20 @@
-import type { ParseDomainsResponse } from "@/lib/types";
-
 export interface DirectoryPreview {
+  preview_id: string;
   directory_url: string;
   source_type: string;
   total_listings: number;
   intent: string;
+}
+
+export interface DomainParseQueueResponse {
+  run_id: string;
+  queued: true;
+  source_url: string;
+  source_type: string;
+  intent: string;
+  total_domains: number;
+  total_listings: number;
+  credits_remaining: number;
 }
 
 async function callParseFunction<T>(body: Record<string, string>, accessToken: string): Promise<T> {
@@ -38,14 +48,12 @@ async function callParseFunction<T>(body: Record<string, string>, accessToken: s
 }
 
 export function previewDomainDirectory(url: string, accessToken: string, intent = ""): Promise<DirectoryPreview> {
-  return callParseFunction<DirectoryPreview>({ action: "preview", url, intent }, accessToken);
+  return callParseFunction<DirectoryPreview>({ action: "preview", url, source: url, intent }, accessToken);
 }
 
 export function extractDomainDirectory(
-  url: string,
-  directoryUrl: string,
+  previewId: string,
   accessToken: string,
-  intent = "",
-): Promise<ParseDomainsResponse> {
-  return callParseFunction<ParseDomainsResponse>({ action: "extract", url, directory_url: directoryUrl, intent }, accessToken);
+): Promise<DomainParseQueueResponse> {
+  return callParseFunction<DomainParseQueueResponse>({ action: "extract", preview_id: previewId }, accessToken);
 }

@@ -6,11 +6,67 @@ const corsHeaders = {
 
 const addressPattern = /^(?=.{1,254}$)(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
 
+interface VerificationResult {
+  email: string;
+  status: "mail_enabled" | "invalid" | "duplicate" | "check_failed";
+  reason: string | null;
+}
+
+interface DomainCheck {
+  status: "mail_enabled" | "invalid" | "check_failed";
+  reason: string;
+}
+
 function jsonResponse(body: unknown, status = 200) {
   return new Response(JSON.stringify(body), {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
+}
+
+function isDnsNotFound(error: unknown) {
+  return error instanceof Error && error.name === "NotFound";
+}
+
+async function hasAddressRecord(domain: string, type: "A" | "AAAA") {
+  try {
+    return (await Deno.resolveDns(domain, type)).length > 0;
+  } catch (error) {
+    if (isDnsNotFound(error)) return false;
+    throw error;
+  }
+}
+
+async function checkMailRouting(domain: string): Promise<DomainCheck> {
+  try {
+    let hasMx = false;
+    let hasNullMx = false;
+    try {
+      const mxRecords = await Deno.resolveDns(domain, "MX");
+      hasNullMx = mxRecords.some((record) => record.exchange === ".");
+      hasMx = mxRecords.length > 0;
+    } catch (error) {
+      if (!isDnsNotFound(error)) throw error;
+    }
+
+    if (hasNullMx) {
+      return { status: "invalid", reason: "This domain explicitly does not accept email (Null MX)." };
+    }
+    if (hasMx) {
+      return { status: "mail_enabled", reason: "The domain has MX records; individual mailbox delivery is not verified." };
+    }
+
+    const [hasIpv4, hasIpv6] = await Promise.all([
+      hasAddressRecord(domain, "A"),
+      hasAddressRecord(domain, "AAAA"),
+    ]);
+    if (hasIpv4 || hasIpv6) {
+      return { status: "mail_enabled", reason: "The domain has no MX records but has an address record; individual mailbox delivery is not verified." };
+    }
+    return { status: "invalid", reason: "The domain has no MX or address records for email routing." };
+  } catch {
+    return { status: "check_failed", reason: "DNS lookup failed; try checking this domain again." };
+  }
 }
 
 Deno.serve(async (req: Request) => {
@@ -27,7 +83,7 @@ Deno.serve(async (req: Request) => {
     }
 
     const seen = new Set<string>();
-    const results = payload.emails.map((value: string) => {
+    const syntaxResults: VerificationResult[] = payload.emails.map((value: string) => {
       const email = value.trim();
       const normalized = email.toLowerCase();
       if (!addressPattern.test(normalized)) {
@@ -37,16 +93,36 @@ Deno.serve(async (req: Request) => {
         return { email, status: "duplicate", reason: "This address appeared earlier in the submitted batch." };
       }
       seen.add(normalized);
-      return { email, status: "syntax_valid", reason: null };
+      return { email, status: "mail_enabled", reason: null };
+    });
+
+    const domains = [...new Set(syntaxResults
+      .filter((result) => result.status === "mail_enabled")
+      .map((result) => result.email.toLowerCase().split("@")[1]))];
+    const domainChecks = new Map<string, DomainCheck>();
+    let nextDomain = 0;
+    await Promise.all(Array.from({ length: Math.min(20, domains.length) }, async () => {
+      while (nextDomain < domains.length) {
+        const domain = domains[nextDomain++];
+        domainChecks.set(domain, await checkMailRouting(domain));
+      }
+    }));
+
+    const results: VerificationResult[] = syntaxResults.map((result) => {
+      if (result.status !== "mail_enabled") return result;
+      const check = domainChecks.get(result.email.toLowerCase().split("@")[1]);
+      return check ? { ...result, ...check } : result;
     });
 
     return jsonResponse({
+      validationMode: "domain_routing",
       results,
       summary: {
         totalProcessed: results.length,
-        syntaxValidCount: results.filter((result) => result.status === "syntax_valid").length,
+        mailEnabledCount: results.filter((result) => result.status === "mail_enabled").length,
         invalidCount: results.filter((result) => result.status === "invalid").length,
         duplicateCount: results.filter((result) => result.status === "duplicate").length,
+        checkFailedCount: results.filter((result) => result.status === "check_failed").length,
       },
     });
   } catch {

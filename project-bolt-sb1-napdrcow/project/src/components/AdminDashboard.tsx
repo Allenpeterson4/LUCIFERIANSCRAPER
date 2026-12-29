@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from "react";
-import { AlertCircle, Coins, Loader2, RefreshCw, Save, Users } from "lucide-react";
+import { AlertCircle, Coins, Loader2, RefreshCw, Save, Upload, Users } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
+import { useBranding } from "@/lib/use-branding";
+import { LoadingScreen } from "@/components/LoadingScreen";
 
 interface AdminUser {
   id: string;
@@ -87,6 +89,7 @@ const countLabels: Record<string, string> = {
 
 export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void }) {
   const { user } = useAuth();
+  const { branding, error: brandingError } = useBranding();
   const [authorized, setAuthorized] = useState(false);
   const [checkingRole, setCheckingRole] = useState(true);
   const [overview, setOverview] = useState<Overview | null>(null);
@@ -100,6 +103,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
   const [searchKeyDraft, setSearchKeyDraft] = useState<Record<SearchKeyName, string>>({ google_maps_api_key: "", google_cse_api_key: "", google_cse_id: "" });
   const [clearSearchKey, setClearSearchKey] = useState<Record<SearchKeyName, boolean>>({ google_maps_api_key: false, google_cse_api_key: false, google_cse_id: false });
   const [savingSearchKeys, setSavingSearchKeys] = useState(false);
+  const [savingBrandAsset, setSavingBrandAsset] = useState<"logo" | "favicon" | null>(null);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState("");
   const [contacts, setContacts] = useState<AdminContact[]>([]);
@@ -270,6 +274,59 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
     setNotice("Search provider settings saved. Updated credentials are applied to new searches automatically.");
   };
 
+  const uploadBrandAsset = async (asset: "logo" | "favicon", file: File) => {
+    setError("");
+    setNotice("");
+    const allowedTypes = asset === "logo"
+      ? ["image/png", "image/jpeg", "image/webp"]
+      : ["image/png", "image/jpeg", "image/webp", "image/x-icon", "image/vnd.microsoft.icon"];
+    if (!allowedTypes.includes(file.type)) {
+      setError(asset === "logo"
+        ? "Upload a PNG, JPEG, or WebP logo."
+        : "Upload a PNG, JPEG, WebP, or ICO favicon.");
+      return;
+    }
+    if (file.size > 2 * 1024 * 1024) {
+      setError("Brand images must be 2 MB or smaller.");
+      return;
+    }
+    if (!user) {
+      setError("Sign in as an administrator to update site branding.");
+      return;
+    }
+
+    setSavingBrandAsset(asset);
+    try {
+      const { error: uploadError } = await supabase.storage.from("site-branding").upload(asset, file, {
+        cacheControl: "0",
+        contentType: file.type,
+        upsert: true,
+      });
+      if (uploadError) {
+        setError(uploadError.message);
+        return;
+      }
+
+      const { data: assetData } = supabase.storage.from("site-branding").getPublicUrl(asset);
+      const imageUrl = `${assetData.publicUrl}?v=${Date.now()}`;
+      const values = asset === "logo" ? { logo_url: imageUrl } : { favicon_url: imageUrl };
+      const { error: settingsError } = await supabase.from("site_branding")
+        .update({ ...values, updated_by: user.id, updated_at: new Date().toISOString() })
+        .eq("id", 1);
+      if (settingsError) {
+        setError(settingsError.message);
+        return;
+      }
+
+      window.dispatchEvent(new Event("site-branding-updated"));
+      setNotice(`${asset === "logo" ? "Site logo" : "Favicon"} updated.`);
+    } catch (uploadFailure) {
+      setError(uploadFailure instanceof Error ? uploadFailure.message : `Could not upload the ${asset}.`);
+    } finally {
+      setSavingBrandAsset(null);
+    }
+  };
+
   const grantCredits = async (target: AdminUser) => {
     setNotice("");
     const { data, error: invokeError } = await supabase.functions.invoke("admin-console", {
@@ -284,7 +341,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
     await loadOverview();
   };
 
-  if (checkingRole) return <div className="p-16 text-center text-neutral-500"><Loader2 className="animate-spin mx-auto mb-2" size={22} />Checking administrator access</div>;
+  if (checkingRole) return <LoadingScreen message="Verifying administrator access" />;
 
   if (!authorized) return null;
 
@@ -322,6 +379,35 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
               </button>
             </div>
           </div>}
+        </section>
+        <section className="mb-6 border border-neutral-200 bg-white rounded-lg">
+          <header className="p-5 border-b border-neutral-200">
+            <h2 className="font-semibold">Site branding</h2>
+            <p className="mt-1 text-sm text-neutral-500">Upload the logo and browser favicon shown across NetVantage. PNG, JPEG, and WebP are supported; ICO is also supported for favicons. Maximum file size is 2 MB.</p>
+          </header>
+          {brandingError && <p role="alert" className="m-5 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700">Could not load branding settings: {brandingError}. Apply the site branding migration before uploading assets.</p>}
+          <div className="grid gap-5 p-5 md:grid-cols-2">
+            {([
+              ["logo", "Site logo", "image/png,image/jpeg,image/webp", branding.logoUrl],
+              ["favicon", "Browser favicon", "image/png,image/jpeg,image/webp,image/x-icon,image/vnd.microsoft.icon,.ico", branding.faviconUrl],
+            ] as const).map(([asset, label, accept, imageUrl]) => (
+              <div key={asset} className="rounded-lg border border-neutral-200 p-4">
+                <p className="text-sm font-medium">{label}</p>
+                <div className="mt-3 flex h-24 items-center justify-center rounded-lg bg-neutral-50 p-3">
+                  <img src={imageUrl ?? "/pwa-icon.svg"} alt={`${label} preview`} className="max-h-full max-w-full object-contain" />
+                </div>
+                <label className={`mt-3 inline-flex cursor-pointer items-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-sm font-medium text-white hover:bg-primary-700 ${savingBrandAsset !== null ? "pointer-events-none opacity-50" : ""}`}>
+                  {savingBrandAsset === asset ? <Loader2 className="animate-spin" size={15} /> : <Upload size={15} />}
+                  {savingBrandAsset === asset ? "Uploading…" : `Upload ${label.toLowerCase()}`}
+                  <input type="file" accept={accept} disabled={savingBrandAsset !== null} onChange={(event) => {
+                    const file = event.target.files?.[0];
+                    if (file) void uploadBrandAsset(asset, file);
+                    event.currentTarget.value = "";
+                  }} className="sr-only" />
+                </label>
+              </div>
+            ))}
+          </div>
         </section>
         <section className="mb-6 border border-neutral-200 bg-white rounded-lg">
           <header className="p-5 border-b border-neutral-200"><h2 className="font-semibold">Manual wallet funding</h2><p className="mt-1 text-sm text-neutral-500">Bank details are shown to signed-in users who choose manual transfer.</p></header>
@@ -382,7 +468,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
         <div className="grid xl:grid-cols-[minmax(0,1.3fr)_minmax(320px,0.7fr)] gap-6 items-start">
           <section className="border border-neutral-200 bg-white rounded-lg">
             <header className="p-5 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold flex items-center gap-2"><Users size={17} />Accounts</h2><div className="flex flex-wrap items-center gap-2"><label className="text-xs text-neutral-500">Grant<input type="number" min={1} max={100000000} value={creditGrantAmount} onChange={(event) => setCreditGrantAmount(Number(event.target.value))} className="ml-2 w-28 px-2 py-1.5 border border-neutral-200 rounded text-sm text-neutral-800" /></label><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Filter by email" className="max-w-56 min-w-0 px-3 py-2 border border-neutral-200 rounded-lg text-sm" /></div></header>
-            <div className="overflow-x-auto"><table className="w-full text-sm text-left"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Email</th><th className="p-3">Joined</th><th className="p-3">Last active</th><th className="p-3">Available credits</th><th className="p-3">Access</th></tr></thead><tbody className="divide-y divide-neutral-100">{filteredUsers.map((item) => <tr key={item.id}><td className="p-3">{item.email ?? "No email"}</td><td className="p-3 whitespace-nowrap">{new Date(item.created_at).toLocaleDateString()}</td><td className="p-3 whitespace-nowrap">{item.last_sign_in_at ? new Date(item.last_sign_in_at).toLocaleDateString() : "Never"}</td><td className="p-3"><span className="block whitespace-nowrap">{item.credit_balance ? (Number(item.credit_balance.daily_remaining) + Number(item.credit_balance.subscription_remaining) + Number(item.credit_balance.purchased_credits)).toLocaleString() : "Not initialized"}</span>{item.credit_balance && <span className="text-xs text-neutral-500">{Number(item.credit_balance.daily_remaining).toLocaleString()} daily + {Number(item.credit_balance.subscription_remaining).toLocaleString()} plan + {Number(item.credit_balance.purchased_credits).toLocaleString()} wallet</span>}<button onClick={() => void grantCredits(item)} disabled={!Number.isInteger(creditGrantAmount) || creditGrantAmount < 1} className="mt-1 inline-flex items-center gap-1 px-2 py-1 border border-neutral-200 rounded text-xs hover:border-primary-300 hover:text-primary-700 disabled:opacity-50"><Coins size={12} />Grant</button></td><td className="p-3"><button onClick={() => void setRole(item, item.roles.includes("admin") ? "user" : "admin")} disabled={item.id === user?.id} className="px-2.5 py-1 border border-neutral-200 rounded text-xs disabled:opacity-50">{item.roles.includes("admin") ? "Remove admin" : "Make admin"}</button></td></tr>)}{filteredUsers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-neutral-500">No matching accounts.</td></tr>}</tbody></table></div>
+            <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-sm text-left"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Email</th><th className="p-3">Joined</th><th className="p-3">Last active</th><th className="p-3">Available credits</th><th className="p-3">Access</th></tr></thead><tbody className="divide-y divide-neutral-100">{filteredUsers.map((item) => <tr key={item.id}><td className="p-3">{item.email ?? "No email"}</td><td className="p-3 whitespace-nowrap">{new Date(item.created_at).toLocaleDateString()}</td><td className="p-3 whitespace-nowrap">{item.last_sign_in_at ? new Date(item.last_sign_in_at).toLocaleDateString() : "Never"}</td><td className="p-3"><span className="block whitespace-nowrap">{item.credit_balance ? (Number(item.credit_balance.daily_remaining) + Number(item.credit_balance.subscription_remaining) + Number(item.credit_balance.purchased_credits)).toLocaleString() : "Not initialized"}</span>{item.credit_balance && <span className="text-xs text-neutral-500">{Number(item.credit_balance.daily_remaining).toLocaleString()} daily + {Number(item.credit_balance.subscription_remaining).toLocaleString()} plan + {Number(item.credit_balance.purchased_credits).toLocaleString()} wallet</span>}<button onClick={() => void grantCredits(item)} disabled={!Number.isInteger(creditGrantAmount) || creditGrantAmount < 1} className="mt-1 inline-flex items-center gap-1 px-2 py-1 border border-neutral-200 rounded text-xs hover:border-primary-300 hover:text-primary-700 disabled:opacity-50"><Coins size={12} />Grant</button></td><td className="p-3"><button onClick={() => void setRole(item, item.roles.includes("admin") ? "user" : "admin")} disabled={item.id === user?.id} className="px-2.5 py-1 border border-neutral-200 rounded text-xs disabled:opacity-50">{item.roles.includes("admin") ? "Remove admin" : "Make admin"}</button></td></tr>)}{filteredUsers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-neutral-500">No matching accounts.</td></tr>}</tbody></table></div>
             <p className="p-4 border-t border-neutral-200 text-xs text-neutral-500">Showing up to 100 accounts.</p>
           </section>
           <div className="space-y-6">
@@ -392,7 +478,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
         </div>
         <section className="mt-6 border border-neutral-200 bg-white rounded-lg">
           <header className="p-5 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold">Contact oversight</h2><input value={contactQuery} onChange={(event) => { setContactQuery(event.target.value); setContactPage(0); }} placeholder="Search email addresses" className="w-full max-w-sm px-3 py-2 border border-neutral-200 rounded-lg text-sm" /></header>
-          <div className="overflow-x-auto"><table className="w-full text-sm text-left"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Email</th><th className="p-3">Domain</th><th className="p-3">Owner</th><th className="p-3">Last scraped</th><th className="p-3">Status</th><th className="p-3">Action</th></tr></thead><tbody className="divide-y divide-neutral-100">{contactsLoading ? <tr><td colSpan={6} className="p-8 text-center text-neutral-500"><Loader2 className="animate-spin mx-auto mb-2" size={18} />Loading contacts</td></tr> : contacts.map((contact) => <tr key={contact.id}><td className="p-3 font-mono">{contact.email}</td><td className="p-3">{contact.domain ?? "-"}</td><td className="p-3 font-mono text-xs">{contact.user_id}</td><td className="p-3 whitespace-nowrap">{new Date(contact.last_seen_at).toLocaleDateString()}</td><td className="p-3">{contact.suppressed_at ? "Suppressed" : contact.last_sent_at ? "Previously sent" : "Available"}</td><td className="p-3"><button onClick={() => void setSuppressed(contact, !contact.suppressed_at)} className="px-2.5 py-1 border border-neutral-200 rounded text-xs">{contact.suppressed_at ? "Restore" : "Suppress"}</button></td></tr>)}{!contactsLoading && contacts.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-neutral-500">No matching contacts.</td></tr>}</tbody></table></div>
+          <div className="overflow-x-auto"><table className="w-full min-w-[800px] text-sm text-left"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Email</th><th className="p-3">Domain</th><th className="p-3">Owner</th><th className="p-3">Last scraped</th><th className="p-3">Status</th><th className="p-3">Action</th></tr></thead><tbody className="divide-y divide-neutral-100">{contactsLoading ? <tr><td colSpan={6} className="p-8 text-center text-neutral-500"><Loader2 className="animate-spin mx-auto mb-2" size={18} />Loading contacts</td></tr> : contacts.map((contact) => <tr key={contact.id}><td className="p-3 font-mono">{contact.email}</td><td className="p-3">{contact.domain ?? "-"}</td><td className="p-3 font-mono text-xs">{contact.user_id}</td><td className="p-3 whitespace-nowrap">{new Date(contact.last_seen_at).toLocaleDateString()}</td><td className="p-3">{contact.suppressed_at ? "Suppressed" : contact.last_sent_at ? "Previously sent" : "Available"}</td><td className="p-3"><button onClick={() => void setSuppressed(contact, !contact.suppressed_at)} className="px-2.5 py-1 border border-neutral-200 rounded text-xs">{contact.suppressed_at ? "Restore" : "Suppress"}</button></td></tr>)}{!contactsLoading && contacts.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-neutral-500">No matching contacts.</td></tr>}</tbody></table></div>
           <footer className="p-4 border-t border-neutral-200 flex items-center justify-between text-xs text-neutral-500"><span>{contactTotal.toLocaleString()} contacts</span><div className="flex gap-2"><button disabled={contactPage === 0 || contactsLoading} onClick={() => setContactPage((page) => page - 1)} className="px-3 py-1.5 border border-neutral-200 rounded disabled:opacity-40">Previous</button><button disabled={(contactPage + 1) * 50 >= contactTotal || contactsLoading} onClick={() => setContactPage((page) => page + 1)} className="px-3 py-1.5 border border-neutral-200 rounded disabled:opacity-40">Next</button></div></footer>
         </section>
       </>}

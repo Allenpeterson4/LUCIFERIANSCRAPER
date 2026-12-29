@@ -1,5 +1,4 @@
 import { supabase } from "@/lib/supabase";
-import type { CompanyRecord } from "@/lib/types";
 
 export interface ScrapeQueueResponse {
   run_id: string;
@@ -8,26 +7,6 @@ export interface ScrapeQueueResponse {
   valid_domains: number;
   credits_remaining: number;
   source_type: "website" | "maps";
-}
-
-export interface ScrapeProgress {
-  current: number;
-  completed: number;
-  total: number;
-  domain: string;
-  phase: "queued" | "processing" | "completed";
-}
-
-export interface ScrapeResponseData {
-  run_id: string;
-  total_emails: number;
-  domains_scraped: number;
-  results: Array<CompanyRecord & {
-    emails: string[];
-    status: string;
-    pages_scanned: number;
-    error: string | null;
-  }>;
 }
 
 export interface ScrapeOptions {
@@ -91,71 +70,5 @@ export async function scrapeDomains(
     valid_domains: Number(data.valid_domains ?? 0),
     credits_remaining: Number(data.credits_remaining ?? 0),
     source_type: data.source_type === "maps" ? "maps" : "website",
-  };
-}
-
-export async function waitForScrapeRun(
-  runId: string,
-  totalDomains: number,
-  sourceType: "website" | "maps",
-  onProgress: (progress: ScrapeProgress) => void,
-): Promise<ScrapeResponseData> {
-  const terminalStatuses = ["completed", "no_emails", "not_relevant", "failed"];
-
-  while (true) {
-    const [completedQuery, processingQuery, queuedQuery] = await Promise.all([
-      supabase.from("scrape_domain_jobs").select("id", { count: "exact", head: true })
-        .eq("run_id", runId).in("status", terminalStatuses),
-      supabase.from("scrape_domain_jobs").select("ordinal,domain,status")
-        .eq("run_id", runId).eq("status", "processing").order("ordinal").limit(1).maybeSingle(),
-      supabase.from("scrape_domain_jobs").select("ordinal,domain,status")
-        .eq("run_id", runId).eq("status", "queued").order("ordinal").limit(1).maybeSingle(),
-    ]);
-    const queryError = completedQuery.error ?? processingQuery.error ?? queuedQuery.error;
-    if (queryError) throw queryError;
-
-    const completed = completedQuery.count ?? 0;
-    const activeJob = processingQuery.data ?? queuedQuery.data;
-    const active = activeJob as { ordinal: number; domain: string; status: string } | null;
-    onProgress({
-      current: active?.ordinal ?? completed,
-      completed,
-      total: totalDomains,
-      domain: active?.domain ?? "",
-      phase: completed >= totalDomains ? "completed" : active?.status === "processing" ? "processing" : "queued",
-    });
-
-    if (completed >= totalDomains) break;
-    await new Promise((resolve) => window.setTimeout(resolve, 2000));
-  }
-
-  const results: ScrapeResponseData["results"] = [];
-  for (let offset = 0; ; offset += 1000) {
-    const { data, error } = await supabase.from("scrape_results")
-      .select("domain,business_name,service_summary,category,emails,status,pages_scanned,error")
-      .eq("run_id", runId)
-      .order("created_at", { ascending: true })
-      .range(offset, offset + 999);
-    if (error) throw error;
-    const rows = data ?? [];
-    results.push(...rows.map((row) => ({
-      ...row,
-      business_name: row.business_name ?? row.domain,
-      service_summary: row.service_summary ?? "Core services not listed in source.",
-      category: row.category ?? "Other",
-      source: sourceType,
-      emails: row.emails ?? [],
-      status: row.status ?? "failed",
-      pages_scanned: row.pages_scanned ?? 0,
-      error: row.error,
-    })));
-    if (rows.length < 1000) break;
-  }
-
-  return {
-    run_id: runId,
-    total_emails: results.reduce((sum, result) => sum + result.emails.length, 0),
-    domains_scraped: totalDomains,
-    results,
   };
 }

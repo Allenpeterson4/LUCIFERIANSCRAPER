@@ -16,6 +16,11 @@ interface SmtpConfig {
   encryption: string;
   from_email: string;
   from_name: string | null;
+  imap_host?: string | null;
+  imap_port?: number | null;
+  imap_encryption?: string | null;
+  imap_username?: string | null;
+  imap_password?: string | null;
 }
 
 interface DispatchCampaign {
@@ -258,45 +263,207 @@ Deno.serve(async (req: Request) => {
       return data as DispatchMessage;
     };
 
-    const rawReplyDomain = Deno.env.get("REPLY_TRACKING_DOMAIN")?.trim().toLowerCase().replace(/^@/, "") ?? "";
-    const replyTrackingDomain = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+$/.test(rawReplyDomain)
-      ? rawReplyDomain
-      : null;
-
-    const createReplyTracking = async (item: DispatchCampaign, ownerId: string, messageId: string, recipient: string) => {
-      const token = crypto.randomUUID().replace(/-/g, "");
-      const address = `reply+${token}@${replyTrackingDomain}`;
+    const createReplyTracking = async (
+      item: DispatchCampaign,
+      ownerId: string,
+      config: SmtpConfig,
+      message: DispatchMessage,
+      recipient: string,
+    ): Promise<{ address: string; threadId: string; messageId: string }> => {
       const normalizedRecipient = recipient.trim().toLowerCase();
+      const { data: existingThread, error: existingThreadError } = await supabase.from("email_message_threads")
+        .select("id,reply_to_address,provider_message_id")
+        .eq("campaign_queue_id", item.id)
+        .eq("recipient_email", normalizedRecipient)
+        .maybeSingle();
+      if (existingThreadError) throw new Error("Could not load the recipient message thread.");
+      if (existingThread) {
+        const { error: updateError } = await supabase.from("email_message_threads")
+          .update({ status: "sending", updated_at: new Date().toISOString() })
+          .eq("id", existingThread.id);
+        if (updateError) throw new Error("Could not update the recipient message thread.");
+        return { address: existingThread.reply_to_address, threadId: existingThread.id, messageId: existingThread.provider_message_id };
+      }
+
+      const address = config.from_email.trim().toLowerCase();
       const { data: contact, error: contactError } = await supabase.from("email_contacts")
         .select("id").eq("user_id", ownerId).eq("email", normalizedRecipient).maybeSingle();
       if (contactError) throw new Error("Could not prepare reply tracking for this recipient.");
-      const { error } = await supabase.from("email_reply_tracking").insert({
-        token,
+      const threadId = crypto.randomUUID();
+      const senderDomain = config.from_email.trim().toLowerCase().split("@").slice(-1)[0];
+      const messageIdDomain = senderDomain && senderDomain.includes(".") ? senderDomain : "netvantage.local";
+      const providerMessageId = `<${threadId}@${messageIdDomain}>`;
+      const { error: threadError } = await supabase.from("email_message_threads").insert({
+        id: threadId,
         user_id: ownerId,
         campaign_queue_id: item.id,
-        message_id: messageId,
+        message_id: message.id,
+        smtp_config_id: config.id,
         contact_id: contact?.id ?? null,
         recipient_email: normalizedRecipient,
+        sender_email: config.from_email,
+        subject: message.subject,
+        body: message.body,
+        format: message.format,
+        status: "sending",
         reply_to_address: address,
-        sent_at: new Date().toISOString(),
+        provider_message_id: providerMessageId,
       });
-      if (error) throw new Error("Could not prepare reply tracking for this recipient.");
-      return { token, address };
+      if (threadError) throw new Error("Could not create the recipient message thread.");
+      return { address, threadId, messageId: providerMessageId };
     };
+
+    if (action === "reply") {
+      if (!userId) {
+        return new Response(JSON.stringify({ error: "Authentication is required to reply." }), {
+          status: 401, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const threadId = typeof body.thread_id === "string" ? body.thread_id : "";
+      const replyBody = typeof body.body === "string" ? body.body.trim().slice(0, 20000) : "";
+      if (!threadId || !replyBody) {
+        return new Response(JSON.stringify({ error: "Choose a conversation and enter a reply." }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const { data: thread, error: threadError } = await supabase.from("email_message_threads")
+        .select("*").eq("id", threadId).eq("user_id", userId).maybeSingle();
+      if (threadError || !thread) {
+        return new Response(JSON.stringify({ error: "Conversation not found." }), {
+          status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const config = await fetchConfig(thread.smtp_config_id, userId) ?? await fetchConfig(undefined, userId);
+      if (!config) {
+        return new Response(JSON.stringify({ error: "Configure an active SMTP account before replying." }), {
+          status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const slot = await reserveSendSlot(config.id);
+      if (!slot?.allowed) {
+        return new Response(JSON.stringify({ error: "SMTP provider rate limit reached.", retry_at: slot?.retry_at }), {
+          status: 429, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const { data: creditData, error: creditError } = await supabase.rpc("consume_user_credits", {
+        p_user_id: userId,
+        p_amount: 1,
+        p_reason: "smtp_conversation_reply",
+        p_reference_id: thread.id,
+      });
+      const creditResult = Array.isArray(creditData) ? creditData[0] : creditData;
+      if (creditError || !creditResult) {
+        return new Response(JSON.stringify({ error: "Could not verify credit balance." }), {
+          status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      if (!creditResult.allowed) {
+        return new Response(JSON.stringify({ error: "Not enough credits to send this reply.", credits_remaining: creditResult.total_remaining }), {
+          status: 402, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      const replyId = crypto.randomUUID();
+      const messageId = `<${replyId}@${thread.reply_to_address.split("@").at(-1)}>`;
+      const replySubject = /^re\s*:/i.test(thread.subject) ? thread.subject : `Re: ${thread.subject}`;
+      const now = new Date().toISOString();
+      const { data: latestReply, error: latestReplyError } = await supabase.from("email_message_replies")
+        .select("provider_message_id")
+        .eq("thread_id", thread.id)
+        .not("provider_message_id", "is", null)
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (latestReplyError) {
+        return new Response(JSON.stringify({ error: "Could not load the latest conversation message." }), {
+          status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const { error: saveReplyError } = await supabase.from("email_message_replies").insert({
+        id: replyId,
+        thread_id: thread.id,
+        user_id: userId,
+        direction: "outbound",
+        status: "sending",
+        sender_email: config.from_email,
+        recipient_email: thread.recipient_email,
+        subject: replySubject,
+        body_text: replyBody,
+        provider_message_id: messageId,
+      });
+      if (saveReplyError) {
+        return new Response(JSON.stringify({ error: "Could not save your reply before sending." }), {
+          status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      let client: SMTPClient | null = null;
+      try {
+        try {
+          client = await createSmtpClient(config);
+          await client.send({
+            from: config.from_name ? `${config.from_name} <${config.from_email}>` : config.from_email,
+            to: thread.recipient_email,
+            replyTo: thread.reply_to_address,
+            subject: replySubject,
+            content: replyBody,
+            inReplyTo: latestReply?.provider_message_id ?? thread.provider_message_id ?? undefined,
+            references: [thread.provider_message_id, latestReply?.provider_message_id].filter(Boolean).join(" ") || undefined,
+            headers: {
+              "Message-ID": messageId,
+              "X-NetVantage-Thread-ID": thread.id,
+            },
+          });
+        } catch (error) {
+          const detail = errorMessage(error);
+          const { error: replyUpdateError } = await supabase.from("email_message_replies").update({ status: "failed" }).eq("id", replyId);
+          if (replyUpdateError) console.error("Could not mark conversation reply as failed:", replyUpdateError.message);
+          try {
+            await recordDispatchAttempt(
+              config.id, userId, thread.campaign_queue_id, thread.recipient_email, "failed",
+              detail, retryAfterSeconds(error), thread.message_id,
+            );
+          } catch (loggingError) {
+            console.error("Could not record failed conversation reply:", errorMessage(loggingError));
+          }
+          return new Response(JSON.stringify({ error: `Reply failed: ${detail}` }), {
+            status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+
+        const { error: replyUpdateError } = await supabase.from("email_message_replies")
+          .update({ status: "sent" }).eq("id", replyId);
+        if (replyUpdateError) console.error("SMTP reply succeeded but history update failed:", replyUpdateError.message);
+        const { error: threadUpdateError } = await supabase.from("email_message_threads").update({
+          last_activity_at: now,
+          updated_at: now,
+        }).eq("id", thread.id);
+        if (threadUpdateError) console.error("SMTP reply succeeded but thread update failed:", threadUpdateError.message);
+        try {
+          await recordDispatchAttempt(
+            config.id, userId, thread.campaign_queue_id, thread.recipient_email, "sent",
+            "Conversation reply accepted by SMTP relay.", null, thread.message_id,
+          );
+        } catch (loggingError) {
+          console.error("SMTP reply succeeded but delivery attempt logging failed:", errorMessage(loggingError));
+        }
+        return new Response(JSON.stringify({ success: true, reply_id: replyId, message: "Reply sent." }), {
+          headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      } finally {
+        if (client) {
+          try { await client.close(); } catch { /* ignore */ }
+        }
+      }
+    }
 
     const processCampaign = async (item: DispatchCampaign) => {
       const ownerId = String(item.user_id);
-      if (!replyTrackingDomain) {
-        const message = "Reply tracking is not configured. Set REPLY_TRACKING_DOMAIN before dispatching campaigns.";
-        await supabase.from("campaign_queue").update({ status: "failed", error: message, dispatch_lock_until: null }).eq("id", item.id);
-        return { success: false, message };
-      }
       const config = await fetchConfig(item.smtp_config_id, ownerId);
       if (!config) {
         await supabase.from("campaign_queue").update({ status: "failed", error: "SMTP config not found", dispatch_lock_until: null }).eq("id", item.id);
         return { success: false, message: "SMTP config not found for campaign." };
       }
-
       const message = await fetchMessage(item.message_id, ownerId);
       if (!message) {
         await supabase.from("campaign_queue").update({ status: "failed", error: "Message not found", dispatch_lock_until: null }).eq("id", item.id);
@@ -341,9 +508,9 @@ Deno.serve(async (req: Request) => {
 
           attempts++;
           if (!client) client = await createSmtpClient(config);
-          let replyTracking: { token: string; address: string } | null = null;
+          let replyTracking: { address: string; threadId: string; messageId: string } | null = null;
           try {
-            replyTracking = await createReplyTracking(item, ownerId, message.id, recipient);
+            replyTracking = await createReplyTracking(item, ownerId, config, message, recipient);
             await client.send({
               from: config.from_name ? `${config.from_name} <${config.from_email}>` : config.from_email,
               replyTo: replyTracking.address,
@@ -351,14 +518,25 @@ Deno.serve(async (req: Request) => {
               subject: message.subject,
               content: message.format === "html" ? htmlToPlainText(message.body) : message.body,
               ...(message.format === "html" ? { html: message.body } : {}),
+              headers: {
+                "Message-ID": replyTracking.messageId,
+                "X-NetVantage-Thread-ID": replyTracking.threadId,
+              },
             });
+            const sentAt = new Date().toISOString();
+            const { error: threadUpdateError } = await supabase.from("email_message_threads")
+              .update({ status: "sent", sent_at: sentAt, last_activity_at: sentAt, updated_at: sentAt })
+              .eq("id", replyTracking.threadId);
+            if (threadUpdateError) console.error("Could not mark message thread as sent:", threadUpdateError.message);
             sent++;
           } catch (error) {
-            if (replyTracking) {
-              await supabase.from("email_reply_tracking").delete().eq("token", replyTracking.token);
-            }
             const providerMessage = errorMessage(error);
             if (isTemporaryDeliveryFailure(error)) {
+              if (replyTracking) {
+                await supabase.from("email_message_threads")
+                  .update({ status: "queued", updated_at: new Date().toISOString() })
+                  .eq("id", replyTracking.threadId);
+              }
               if (isProviderThrottle(error)) {
                 const pauseUntil = await recordDispatchAttempt(
                   config.id, ownerId, item.id, recipient, "throttled", providerMessage, retryAfterSeconds(error), message.id,
@@ -375,6 +553,12 @@ Deno.serve(async (req: Request) => {
                 dispatchError = `Temporary delivery failure. Retry scheduled for ${new Date(nextBatchAt).toLocaleString()}.`;
               }
               break;
+            }
+            if (replyTracking) {
+              const { error: threadUpdateError } = await supabase.from("email_message_threads")
+                .update({ status: "failed", updated_at: new Date().toISOString() })
+                .eq("id", replyTracking.threadId);
+              if (threadUpdateError) console.error("Could not mark message thread as failed:", threadUpdateError.message);
             }
             try {
               await recordDispatchAttempt(config.id, ownerId, item.id, recipient, "failed", providerMessage, null, message.id);
@@ -477,8 +661,8 @@ Deno.serve(async (req: Request) => {
         await client.send({
           from: config.from_name ? `${config.from_name} <${config.from_email}>` : config.from_email,
           to: config.from_email,
-          subject: "MailHarvest SMTP Test",
-          content: "This is a test message from MailHarvest. Your SMTP configuration is working correctly.",
+          subject: "NetVantage SMTP Test",
+          content: "This is a test message from NetVantage. Your SMTP configuration is working correctly.",
         });
         await recordDispatchAttempt(config.id, ownerId, null, config.from_email, "sent");
         await client.close();
@@ -505,11 +689,6 @@ Deno.serve(async (req: Request) => {
 
     // Queue all campaigns so the adaptive dispatcher regulates every recipient.
     if (action === "send") {
-      if (!replyTrackingDomain) {
-        return new Response(JSON.stringify({ error: "Reply tracking is not configured. Set REPLY_TRACKING_DOMAIN before dispatching campaigns." }), {
-          status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
-        });
-      }
       const config = await fetchConfig(body.config_id);
       if (!config) {
         return new Response(JSON.stringify({ error: "No active SMTP configuration found." }), {
@@ -536,6 +715,20 @@ Deno.serve(async (req: Request) => {
         return new Response(JSON.stringify({ error: "No valid recipients provided." }), {
           status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
+      }
+      let scheduledAt: Date | null = null;
+      if (body.scheduledAt !== undefined && body.scheduledAt !== null) {
+        if (typeof body.scheduledAt !== "string") {
+          return new Response(JSON.stringify({ error: "Scheduled send time must be a valid date and time." }), {
+            status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+        scheduledAt = new Date(body.scheduledAt);
+        if (!Number.isFinite(scheduledAt.getTime()) || scheduledAt.getTime() <= Date.now()) {
+          return new Response(JSON.stringify({ error: "Choose a future date and time for scheduled delivery." }), {
+            status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
       }
       const { data: creditData, error: creditError } = await supabase.rpc("consume_user_credits", {
         p_user_id: ownerId,
@@ -570,7 +763,7 @@ Deno.serve(async (req: Request) => {
           batch_label: chunkLabel,
           status: "queued",
           batch_size: 100,
-          next_batch_at: new Date().toISOString(),
+          next_batch_at: scheduledAt?.toISOString() ?? new Date().toISOString(),
         };
       });
       const { data: campaigns, error } = await supabase.from("campaign_queue").insert(campaignRows).select("id");
@@ -584,7 +777,9 @@ Deno.serve(async (req: Request) => {
         total: uniqueRecipients.length,
         queued_campaigns: campaignCount,
         credits_remaining: creditResult.total_remaining,
-        message: `Scheduled ${uniqueRecipients.length} recipients across ${campaignCount} adaptive queue${campaignCount === 1 ? "" : "s"}. Delivery will follow the selected SMTP provider's limits.`,
+        message: scheduledAt
+          ? `Scheduled ${uniqueRecipients.length} recipients to start at ${scheduledAt.toISOString()}. Delivery will follow the selected SMTP provider's limits.`
+          : `Queued ${uniqueRecipients.length} recipients for immediate dispatch across ${campaignCount} adaptive queue${campaignCount === 1 ? "" : "s"}. Delivery will follow the selected SMTP provider's limits.`,
       }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 

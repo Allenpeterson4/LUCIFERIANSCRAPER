@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, Activity, Check, CheckCircle2, Clock, Edit2, Loader2, Plus, RefreshCw, Server, Trash2, Zap } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
@@ -12,6 +12,11 @@ interface SmtpSettings {
   encryption: string;
   from_email: string;
   from_name: string | null;
+  imap_host: string | null;
+  imap_port: number;
+  imap_encryption: string;
+  imap_username: string | null;
+  inbound_webhook_token: string | null;
   is_active: boolean;
 }
 
@@ -43,15 +48,23 @@ export function SmtpSettingsPage() {
   const [encryption, setEncryption] = useState("tls");
   const [fromEmail, setFromEmail] = useState("");
   const [fromName, setFromName] = useState("");
+  const [imapHost, setImapHost] = useState("");
+  const [imapPort, setImapPort] = useState(993);
+  const [imapEncryption, setImapEncryption] = useState("ssl");
+  const [imapUsername, setImapUsername] = useState("");
+  const [imapPassword, setImapPassword] = useState("");
+  const [inboundWebhookToken, setInboundWebhookToken] = useState("");
   const [loading, setLoading] = useState(true);
   const [saving, setSaving] = useState(false);
+  const [savingImap, setSavingImap] = useState(false);
   const [testing, setTesting] = useState(false);
+  const [testingImap, setTestingImap] = useState(false);
   const [rateState, setRateState] = useState<SmtpRateState | null>(null);
   const [recentAttempts, setRecentAttempts] = useState<SmtpAttempt[]>([]);
   const [statusLoading, setStatusLoading] = useState(false);
   const [feedback, setFeedback] = useState<{ success: boolean; message: string } | null>(null);
 
-  const loadAdaptiveStatus = async (smtpConfigId: string) => {
+  const loadAdaptiveStatus = useCallback(async (smtpConfigId: string) => {
     setStatusLoading(true);
     const [stateResult, attemptsResult] = await Promise.all([
       supabase.from("smtp_provider_rate_state")
@@ -64,9 +77,9 @@ export function SmtpSettingsPage() {
     setRateState(stateResult.data as SmtpRateState | null);
     setRecentAttempts((attemptsResult.data as SmtpAttempt[]) ?? []);
     setStatusLoading(false);
-  };
+  }, []);
 
-  const applyConfig = (saved: SmtpSettings | null) => {
+  const applyConfig = useCallback((saved: SmtpSettings | null) => {
     if (!saved) {
       setHost("");
       setPort(587);
@@ -75,6 +88,12 @@ export function SmtpSettingsPage() {
       setEncryption("tls");
       setFromEmail("");
       setFromName("");
+      setImapHost("");
+      setImapPort(993);
+      setImapEncryption("ssl");
+      setImapUsername("");
+      setImapPassword("");
+      setInboundWebhookToken("");
       setConfig(null);
       return;
     }
@@ -85,15 +104,21 @@ export function SmtpSettingsPage() {
     setEncryption(saved.encryption);
     setFromEmail(saved.from_email);
     setFromName(saved.from_name ?? "");
+    setImapHost(saved.imap_host ?? "");
+    setImapPort(saved.imap_port ?? 993);
+    setImapEncryption(saved.imap_encryption ?? "ssl");
+    setImapUsername(saved.imap_username ?? "");
+    setImapPassword("");
+    setInboundWebhookToken(saved.inbound_webhook_token ?? "");
     setPassword("");
     void loadAdaptiveStatus(saved.id);
-  };
+  }, [loadAdaptiveStatus]);
 
   useEffect(() => {
     let active = true;
     const load = async () => {
       const { data, error } = await supabase.from("smtp_configs")
-        .select("id,host,port,username,encryption,from_email,from_name,is_active")
+        .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,is_active")
         .order("created_at", { ascending: true });
       if (!active) return;
       const savedConfigs = (data as SmtpSettings[]) ?? [];
@@ -105,9 +130,9 @@ export function SmtpSettingsPage() {
     };
     void load();
     return () => { active = false; };
-  }, []);
+  }, [applyConfig]);
 
-  const save = async () => {
+  const saveSmtpSettings = async () => {
     setFeedback(null);
     if (!host.trim() || !username.trim() || !fromEmail.trim() || (!config && !password)) {
       setFeedback({ success: false, message: "Host, username, sender email, and an initial password are required." });
@@ -117,6 +142,7 @@ export function SmtpSettingsPage() {
     const payload: Record<string, unknown> = {
       host: host.trim(), port: Number(port), username: username.trim(), encryption,
       from_email: fromEmail.trim(), from_name: fromName.trim() || null,
+      inbound_webhook_token: inboundWebhookToken.trim() || null,
     };
     if (password) payload.password = password;
     const isEdit = Boolean(config);
@@ -132,7 +158,7 @@ export function SmtpSettingsPage() {
     const savedId = data?.id ?? config?.id;
     if (savedId) {
       const { data: refreshed } = await supabase.from("smtp_configs")
-        .select("id,host,port,username,encryption,from_email,from_name,is_active")
+        .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,is_active")
         .eq("id", savedId).maybeSingle();
       if (refreshed) {
         const activeConfig = { ...refreshed, is_active: true } as SmtpSettings;
@@ -145,12 +171,60 @@ export function SmtpSettingsPage() {
         setConfig(activeConfig);
       }
       setPassword("");
-      setConfigureOpen(false);
-      setFeedback({ success: true, message: isEdit ? "SMTP account updated." : "SMTP account saved." });
+      setFeedback({ success: true, message: isEdit ? "SMTP settings updated." : "SMTP account saved. Save IMAP settings separately when ready." });
       return;
     }
     setPassword("");
     setFeedback({ success: true, message: "SMTP settings saved." });
+  };
+
+  const saveImapSettings = async () => {
+    setFeedback(null);
+    if (!user || !config) {
+      setFeedback({ success: false, message: "Save the SMTP account before saving IMAP settings independently." });
+      return;
+    }
+
+    const imapHostValue = imapHost.trim();
+    const imapPortValue = Number(imapPort);
+    if (imapHostValue && (!Number.isInteger(imapPortValue) || imapPortValue < 1 || imapPortValue > 65535)) {
+      setFeedback({ success: false, message: "Enter a valid IMAP port between 1 and 65535." });
+      return;
+    }
+
+    setSavingImap(true);
+    const payload: Record<string, unknown> = {
+      imap_host: imapHostValue || null,
+      imap_port: imapPortValue || config.imap_port || 993,
+      imap_encryption: imapEncryption,
+      imap_username: imapUsername.trim() || null,
+    };
+    if (imapPassword) payload.imap_password = imapPassword;
+    else if (!imapHostValue) payload.imap_password = null;
+
+    const { error } = await supabase.from("smtp_configs")
+      .update(payload)
+      .eq("id", config.id)
+      .eq("user_id", user.id)
+      .select("id")
+      .single();
+    setSavingImap(false);
+    if (error) {
+      setFeedback({ success: false, message: error.message });
+      return;
+    }
+
+    const updatedConfig = {
+      ...config,
+      imap_host: imapHostValue || null,
+      imap_port: imapPortValue || config.imap_port || 993,
+      imap_encryption: imapEncryption,
+      imap_username: imapUsername.trim() || null,
+    };
+    setConfig(updatedConfig);
+    setConfigs((current) => current.map((item) => item.id === config.id ? updatedConfig : item));
+    setImapPassword("");
+    setFeedback({ success: true, message: "IMAP inbox settings saved independently." });
   };
 
   const selectConfig = async (id: string) => {
@@ -210,6 +284,25 @@ export function SmtpSettingsPage() {
     if (config) void loadAdaptiveStatus(config.id);
   };
 
+  const testImap = async () => {
+    if (!session || !config?.imap_host) return;
+    setTestingImap(true);
+    setFeedback(null);
+    const { data, error } = await supabase.functions.invoke<{ success?: boolean; message?: string; error?: string }>("email-imap-sync", {
+      body: { action: "test", config_id: config.id },
+    });
+    setTestingImap(false);
+    setFeedback({
+      success: !error && Boolean(data?.success),
+      message: error?.message ?? data?.message ?? data?.error ?? "Could not test the IMAP inbox.",
+    });
+  };
+
+  const generateWebhookToken = () => {
+    const bytes = crypto.getRandomValues(new Uint8Array(32));
+    setInboundWebhookToken(Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(""));
+  };
+
   return (
     <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <header className="mb-8">
@@ -255,10 +348,54 @@ export function SmtpSettingsPage() {
             <label className="text-sm font-medium">Encryption<select value={encryption} onChange={(event) => setEncryption(event.target.value)} className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg bg-white text-sm"><option value="tls">STARTTLS</option><option value="ssl">SSL/TLS</option><option value="none">None</option></select></label>
             <label className="text-sm font-medium">From email<input type="email" value={fromEmail} onChange={(event) => setFromEmail(event.target.value)} autoComplete="email" className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg text-sm" /></label>
             <label className="text-sm font-medium">From name<input value={fromName} onChange={(event) => setFromName(event.target.value)} className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg text-sm" /></label>
+            <div className="sm:col-span-2 rounded-lg border border-neutral-200 bg-neutral-50 p-4">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div>
+                  <h4 className="text-sm font-semibold">SMTP account settings</h4>
+                  <p className="mt-1 text-xs text-neutral-500">Save SMTP server and sender details independently from IMAP inbox settings.</p>
+                </div>
+                <button type="button" onClick={() => void saveSmtpSettings()} disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">
+                  {saving ? <Loader2 className="animate-spin" size={16} /> : <Check size={16} />}
+                  Save SMTP settings
+                </button>
+              </div>
+            </div>
+            <div className="sm:col-span-2 rounded-lg border border-neutral-200 p-4">
+              <h4 className="text-sm font-semibold">Internal reply inbox (IMAP)</h4>
+              <p className="mt-1 text-xs text-neutral-500">Configure the inbox that receives replies. NetVantage checks its INBOX every five minutes and matches replies to conversations. The connection automatically tries SSL/993 and STARTTLS/143. Username and password default to the SMTP account credentials if left blank.</p>
+              <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                <label className="text-sm font-medium">IMAP host<input value={imapHost} onChange={(event) => setImapHost(event.target.value)} placeholder="mail.example.com" autoComplete="off" className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
+                <label className="text-sm font-medium">IMAP port<input type="number" min={1} max={65535} value={imapPort} onChange={(event) => setImapPort(Number(event.target.value))} className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
+                <label className="text-sm font-medium">IMAP encryption<select value={imapEncryption} onChange={(event) => setImapEncryption(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5 text-sm"><option value="ssl">SSL/TLS</option><option value="tls">STARTTLS</option></select></label>
+                <label className="text-sm font-medium">IMAP username (optional)<input value={imapUsername} onChange={(event) => setImapUsername(event.target.value)} placeholder={username || "Uses SMTP username"} autoComplete="username" className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
+                <label className="text-sm font-medium sm:col-span-2">IMAP password (optional)<input type="password" value={imapPassword} onChange={(event) => setImapPassword(event.target.value)} placeholder={config ? "Leave blank to keep saved password or use SMTP password" : "Uses SMTP password when blank"} autoComplete="new-password" className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
+              </div>
+              <div className="mt-4 flex flex-wrap items-center gap-3">
+                <button type="button" onClick={() => void saveImapSettings()} disabled={savingImap || !config} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium disabled:opacity-50">
+                  {savingImap ? <Loader2 className="animate-spin" size={16} /> : <Check size={16} />}
+                  Save IMAP settings
+                </button>
+                {!config && <span className="text-xs text-neutral-500">Save the SMTP account first to save IMAP settings separately.</span>}
+              </div>
+            </div>
+            <div className="sm:col-span-2 rounded-lg border border-neutral-200 p-4">
+              <h4 className="text-sm font-semibold">Internal inbound email webhook (optional)</h4>
+              <p className="mt-1 text-xs text-neutral-500">This endpoint belongs to your NetVantage project. Use it only if your mail host can POST incoming messages; IMAP above will continue syncing the same replies automatically.</p>
+              <p className="mt-3 break-all font-mono text-xs text-neutral-700">{`${import.meta.env.VITE_SUPABASE_URL}/functions/v1/email-reply-webhook`}</p>
+              <div className="mt-3 flex flex-wrap gap-2">
+                <input aria-label="Inbound webhook token" value={inboundWebhookToken} readOnly placeholder="Generate a token before configuring your mail host" className="min-w-0 flex-1 rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 font-mono text-xs" />
+                <button type="button" onClick={generateWebhookToken} className="rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium">{inboundWebhookToken ? "Rotate token" : "Generate token"}</button>
+              </div>
+              <p className="mt-2 text-xs text-neutral-500">Save SMTP settings, then configure the mail host to POST either a raw RFC 822 message or JSON containing <code>from</code>, <code>subject</code>, <code>text</code>, <code>message_id</code>, and <code>in_reply_to</code>, with this token in <code>X-Email-Webhook-Token</code>.</p>
+            </div>
+          </div>
+          <div className="mt-4 rounded-lg border border-neutral-200 bg-neutral-50 p-4 text-xs text-neutral-600">
+            <p className="font-semibold text-neutral-800">Reply handling</p>
+            <p className="mt-1">Outgoing messages use the SMTP host configured above. Replies are addressed to the From email; configure IMAP above to collect them into conversations and send reply alerts from this account.</p>
           </div>
           <div className="flex flex-wrap gap-3 mt-6">
-            <button onClick={save} disabled={saving} className="inline-flex items-center gap-2 px-4 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium disabled:opacity-50">{saving ? <Loader2 className="animate-spin" size={16} /> : <Check size={16} />}Save settings</button>
             <button onClick={test} disabled={testing || !config} className="inline-flex items-center gap-2 px-4 py-2.5 border border-neutral-200 rounded-lg text-sm font-medium disabled:opacity-50">{testing ? <Loader2 className="animate-spin" size={16} /> : <Zap size={16} />}Send test email</button>
+            <button onClick={() => void testImap()} disabled={testingImap || !config?.imap_host} className="inline-flex items-center gap-2 px-4 py-2.5 border border-neutral-200 rounded-lg text-sm font-medium disabled:opacity-50">{testingImap ? <Loader2 className="animate-spin" size={16} /> : <RefreshCw size={16} />}Test IMAP inbox</button>
           </div>
         </div>}
       </section>

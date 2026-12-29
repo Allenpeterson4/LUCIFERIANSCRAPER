@@ -62,7 +62,7 @@ export function SearchEnginePage() {
       <header className="mb-8">
         <p className="text-xs uppercase tracking-wider text-neutral-500 mb-2">Discovery</p>
         <h1 className="text-3xl font-bold mb-2">Web search</h1>
-        <p className="text-neutral-600">Search live web results without leaving MailHarvest.</p>
+        <p className="text-neutral-600">Search live web results without leaving NetVantage.</p>
       </header>
       <form onSubmit={(event) => { event.preventDefault(); void search(); }} className="flex gap-2 p-2 border border-neutral-200 bg-white rounded-lg">
         <Search size={19} className="ml-2 self-center text-neutral-400" />

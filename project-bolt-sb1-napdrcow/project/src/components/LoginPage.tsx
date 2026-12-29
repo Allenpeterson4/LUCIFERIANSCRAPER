@@ -1,8 +1,10 @@
 import { useState } from "react";
-import { Mail, Eye, EyeOff, Loader2, ArrowLeft, KeyRound } from "lucide-react";
+import { Eye, EyeOff, Loader2, ArrowLeft, KeyRound } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
 import type { View } from "@/components/Header";
+import { BrandMark } from "@/components/BrandMark";
+import { LoadingScreen } from "@/components/LoadingScreen";
 
 export function LoginPage({ onNavigate, adminLogin = false }: { onNavigate: (v: View) => void; adminLogin?: boolean }) {
   const { signIn } = useAuth();
@@ -54,12 +56,7 @@ export function LoginPage({ onNavigate, adminLogin = false }: { onNavigate: (v: 
       <div className="flex-1 flex items-center justify-center px-4 py-12">
         <div className="w-full max-w-md animate-fade-up">
           <div className="bg-white rounded-2xl shadow-xl border border-neutral-200 p-8">
-            <div className="flex items-center gap-2 mb-6">
-              <div className="w-10 h-10 rounded-xl bg-primary-600 flex items-center justify-center">
-                <Mail className="text-white" size={20} />
-              </div>
-              <span className="font-bold text-lg">MailHarvest</span>
-            </div>
+            <div className="mb-6"><BrandMark markClassName="h-10 w-10" /></div>
             <h1 className="text-2xl font-bold mb-1">{forgotPassword ? "Reset your password" : adminLogin ? "Administrator sign in" : "Welcome back"}</h1>
             <p className="text-neutral-500 text-sm mb-6">
               {forgotPassword ? "Enter your account email and we will send a secure reset link." : adminLogin ? "Sign in with an administrator account to continue." : "Sign in to access your scraping dashboard and history."}
@@ -130,6 +127,7 @@ export function LoginPage({ onNavigate, adminLogin = false }: { onNavigate: (v: 
           </div>
         </div>
       </div>
+      {loading && <LoadingScreen overlay message={forgotPassword ? "Sending your secure reset link" : "Signing in securely"} />}
     </div>
   );
 }

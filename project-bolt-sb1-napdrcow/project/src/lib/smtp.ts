@@ -37,7 +37,7 @@ export async function sendEmailsNow(
   messageId: string,
   recipients: string[],
   configId?: string,
-  options?: { sourceBatchId?: string | null; batchLabel?: string | null }
+  options?: { sourceBatchId?: string | null; batchLabel?: string | null; scheduledAt?: string | null }
 ): Promise<SmtpSendResponse> {
   const res = await callSmtpFunction(
     { action: "send", message_id: messageId, recipients, config_id: configId, ...options },
@@ -59,4 +59,17 @@ export async function processQueueBatch(
     return { success: false, message: data.error || `Queue processing failed (${res.status})` };
   }
   return data as QueueProcessResponse;
+}
+
+export async function sendConversationReply(
+  accessToken: string,
+  threadId: string,
+  body: string,
+): Promise<SmtpSendResponse> {
+  const res = await callSmtpFunction({ action: "reply", thread_id: threadId, body }, accessToken);
+  const data = await res.json();
+  if (!res.ok) {
+    return { success: false, message: data.error || `Reply failed (${res.status})` };
+  }
+  return data as SmtpSendResponse;
 }

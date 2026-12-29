@@ -2,7 +2,7 @@
 verify_jwt = false
 
 [functions.parse-domains]
-verify_jwt = true
+verify_jwt = false
 
 [functions.smtp-send]
 verify_jwt = true
@@ -10,8 +10,11 @@ verify_jwt = true
 [functions.credit-wallet]
 verify_jwt = false
 
-[functions.email-reply-webhook]
-verify_jwt = false
-
 [functions.email-verifier]
 verify_jwt = true
+
+[functions.email-imap-sync]
+verify_jwt = false
+
+[functions.email-reply-webhook]
+verify_jwt = false

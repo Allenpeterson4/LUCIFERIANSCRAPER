@@ -14,7 +14,7 @@ import {
   Inbox,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { scrapeDomains, waitForScrapeRun, type ScrapeResponseData } from "@/lib/scrape";
+import { scrapeDomains } from "@/lib/scrape";
 import { HistoryView } from "@/components/HistoryView";
 import { KeywordSearchPanel } from "@/components/KeywordSearchPanel";
 import type { CompanyRecord, ScrapeCampaignBatch } from "@/lib/types";
@@ -49,8 +49,8 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
   const [bulkInput, setBulkInput] = useState("");
   const [automaticIntent, setAutomaticIntent] = useState("");
   const [loading, setLoading] = useState(false);
-  const [progress, setProgress] = useState<{ current: number; completed: number; total: number; domain: string; phase: "queued" | "processing" | "completed" } | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [queueNotice, setQueueNotice] = useState<string | null>(null);
   const [results, setResults] = useState<DomainResult[] | null>(null);
   const [totalEmails, setTotalEmails] = useState(0);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -89,8 +89,8 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
       return;
     }
     setError(null);
+    setQueueNotice(null);
     setLoading(true);
-    setProgress(null);
     setResults(null);
     setTotalEmails(0);
 
@@ -103,22 +103,14 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
         batchLabel,
       });
       window.dispatchEvent(new Event("credits-updated"));
-      setProgress({ current: 1, completed: 0, total: queued.total_domains, domain: domains[0], phase: "queued" });
-      const data: ScrapeResponseData = await waitForScrapeRun(
-        queued.run_id,
-        queued.total_domains,
-        queued.source_type,
-        setProgress,
+      setQueueNotice(
+        `${queued.total_domains} domain${queued.total_domains === 1 ? "" : "s"} queued for server-side processing. You can leave this page; progress and results will appear in history.`,
       );
-      const collectedResults = data.results as DomainResult[];
-      setResults(collectedResults);
-      setTotalEmails(data.total_emails);
-      setExpanded(new Set(collectedResults.map((result) => result.domain)));
+      setActiveTab("history");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not queue or load the scrape batch.");
+      setError(err instanceof Error ? err.message : "Could not queue the scrape batch.");
     } finally {
       setLoading(false);
-      setProgress(null);
     }
   };
 
@@ -165,7 +157,8 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
         </div>
         <p className="text-neutral-600">
           Enter a domain or a list of domains. We'll crawl each one and extract every
-          reachable email address. Each domain uses 1 credit.
+          reachable email address. Scrape jobs run on the server, so they continue if you
+          leave this page. Each domain uses 1 credit.
         </p>
       </div>
 
@@ -229,7 +222,7 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
                 ) : (
                   <Mail size={18} />
                 )}
-                {loading ? "Scraping..." : "Extract emails"}
+                {loading ? "Queueing..." : "Extract emails"}
               </button>
             </div>
           </div>
@@ -261,7 +254,7 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
                 ) : (
                   <Layers size={18} />
                 )}
-                {loading ? "Processing..." : "Scrape all domains"}
+                {loading ? "Queueing..." : "Scrape all domains"}
               </button>
             </div>
           </div>
@@ -278,13 +271,17 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
         </div>
       )}
 
+      {queueNotice && (
+        <div role="status" className="mb-6 rounded-xl border border-primary-200 bg-primary-50 px-4 py-3 text-sm text-primary-800">
+          {queueNotice}
+        </div>
+      )}
+
       {/* Loading state */}
       {loading && activeTab !== "history" && (
         <div className="bg-white rounded-2xl border border-neutral-200 p-10 text-center animate-fade-in">
           <Loader2 size={36} className="animate-spin text-primary-600 mx-auto mb-4" />
-          <p className="font-medium text-neutral-700">{progress ? `${progress.phase === "completed" ? "Completed" : progress.phase === "queued" ? "Queued" : "Processing"} ${progress.current} of ${progress.total}${progress.domain ? `: ${progress.domain}` : ""}` : "Starting domain queue..."}</p>
-          <div className="mx-auto mt-4 h-2 max-w-md overflow-hidden rounded-full bg-neutral-100"><div className="h-full bg-primary-600 transition-[width] duration-300" style={{ width: `${progress?.total ? Math.round(progress.completed / progress.total * 100) : 0}%` }} /></div>
-          <p className="mt-2 text-sm text-neutral-400">{progress ? `${progress.completed} of ${progress.total} domains complete` : "Preparing the batch..."}</p>
+          <p className="font-medium text-neutral-700">Queueing the scrape job on the server...</p>
         </div>
       )}
 

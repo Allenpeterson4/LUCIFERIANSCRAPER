@@ -596,6 +596,11 @@ Deno.serve(async (req: Request) => {
       const job = (jobs as ScrapeDomainJob[] | null)?.[0];
       if (!job) return new Response(JSON.stringify({ success: true, processed: 0 }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
+      const { error: runStartError } = await supabase.from("scraping_runs")
+        .update({ status: "running" })
+        .eq("id", job.run_id);
+      if (runStartError) throw runStartError;
+
       const processed = await processScrapeJob(supabase, job);
       const nextSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
       if (nextSecret) EdgeRuntime.waitUntil(kickScrapeWorker(supabaseUrl, nextSecret));

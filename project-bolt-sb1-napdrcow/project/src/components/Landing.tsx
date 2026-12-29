@@ -14,6 +14,7 @@ import {
   Download,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
+import { BrandMark } from "@/components/BrandMark";
 import { usePwaInstall } from "@/lib/use-pwa-install";
 import type { View } from "@/components/Header";
 
@@ -56,7 +57,7 @@ export function Landing({ onNavigate }: LandingProps) {
               <span className="text-primary-600">behind any domain</span>
             </h1>
             <p className="text-lg text-neutral-600 max-w-2xl mx-auto mb-10 text-balance animate-fade-up">
-              MailHarvest scans websites intelligently — crawling contact pages, about
+              NetVantage scans websites intelligently — crawling contact pages, about
               sections, and hidden links to surface every reachable email address. One
               domain or a hundred, your results are organized and ready.
             </p>
@@ -89,7 +90,7 @@ export function Landing({ onNavigate }: LandingProps) {
                   <div className="w-3 h-3 rounded-full bg-neutral-300" />
                   <div className="w-3 h-3 rounded-full bg-neutral-300" />
                 </div>
-                <span className="ml-2 text-xs text-neutral-400 font-mono">mailharvest.app/scrape</span>
+                <span className="ml-2 text-xs text-neutral-400 font-mono">NetVantage / scrape</span>
               </div>
               <div className="p-6 text-left">
                 <div className="flex items-center gap-3 mb-5">
@@ -147,7 +148,7 @@ export function Landing({ onNavigate }: LandingProps) {
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-2xl mx-auto mb-16">
             <h2 className="text-3xl sm:text-4xl font-bold mb-4">
-              How MailHarvest works
+              How NetVantage works
             </h2>
             <p className="text-neutral-600">
               Three straightforward steps from a domain to a clean list of contact emails.
@@ -284,12 +285,7 @@ export function Landing({ onNavigate }: LandingProps) {
       {/* Footer */}
       <footer className="border-t border-neutral-200 bg-white">
         <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <div className="flex items-center gap-2">
-            <div className="w-8 h-8 rounded-lg bg-primary-600 flex items-center justify-center">
-              <Mail className="text-white" size={16} />
-            </div>
-            <span className="font-bold">MailHarvest</span>
-          </div>
+          <BrandMark markClassName="h-8 w-8" nameClassName="font-bold" />
           <p className="text-sm text-neutral-400">
             Intelligent email scraping platform. Use responsibly and in compliance with
             applicable laws.

@@ -281,12 +281,12 @@ export function CreditWalletPage() {
             <div className="mt-5 border-t border-neutral-200 pt-4">
               <div className="rounded-lg border border-primary-200 bg-primary-50 p-3">
                 <p className="text-xs uppercase tracking-wide text-primary-700">Monthly unlimited</p>
-                <div className="mt-2 flex items-center justify-between gap-3">
+                <div className="mt-2 flex flex-col items-stretch gap-3 sm:flex-row sm:items-center sm:justify-between">
                   <div>
                     <p className="text-lg font-semibold">{monthlyPlan.label}</p>
                     <p className="text-sm text-neutral-600">{monthlyPlan.credits.toLocaleString()} credits available during each 30-day plan period.</p>
                   </div>
-                  <button type="button" onClick={startMonthlyPlan} disabled={funding} className="inline-flex items-center gap-2 px-3 py-2 border border-primary-300 bg-white rounded-lg text-sm font-medium text-primary-700 disabled:opacity-50">
+                  <button type="button" onClick={startMonthlyPlan} disabled={funding} className="inline-flex w-full items-center justify-center gap-2 px-3 py-2 border border-primary-300 bg-white rounded-lg text-sm font-medium text-primary-700 disabled:opacity-50 sm:w-auto">
                     {funding ? <Loader2 className="animate-spin" size={15} /> : <Coins size={15} />}
                     {currency} {monthlyPlan.amount.toLocaleString()}
                   </button>
@@ -299,7 +299,7 @@ export function CreditWalletPage() {
 
           <section className="border border-neutral-200 bg-white rounded-lg overflow-hidden">
             <header className="p-5 border-b border-neutral-200"><h2 className="font-semibold">Wallet activity</h2></header>
-            {payments.length === 0 ? <p className="p-6 text-sm text-neutral-500">No wallet payments yet.</p> : <div className="overflow-x-auto"><table className="w-full text-sm text-left">
+            {payments.length === 0 ? <p className="p-6 text-sm text-neutral-500">No wallet payments yet.</p> : <div className="overflow-x-auto"><table className="w-full min-w-[600px] text-sm text-left">
               <thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Date</th><th className="p-3">Method</th><th className="p-3">Amount</th><th className="p-3">Credits</th><th className="p-3">Status</th></tr></thead>
               <tbody className="divide-y divide-neutral-100">{payments.map((payment) => <tr key={payment.reference}>
                 <td className="p-3 whitespace-nowrap text-xs">{new Date(payment.created_at).toLocaleString()}</td>
@@ -320,7 +320,7 @@ export function CreditWalletPage() {
             <button type="button" onClick={() => setCheckoutPurchase(null)} aria-label="Close" className="p-2"><X size={18} /></button>
           </header>
           <div className="space-y-5 p-5">
-            <div className="flex items-center justify-between gap-3 rounded-lg border border-neutral-200 bg-neutral-50 p-4">
+            <div className="flex flex-col items-start gap-2 rounded-lg border border-neutral-200 bg-neutral-50 p-4 sm:flex-row sm:items-center sm:justify-between">
               <div><p className="text-sm font-medium">{checkoutPurchase.credits.toLocaleString()} credits</p><p className="mt-1 text-xs capitalize text-neutral-500">{checkoutPurchase.bundleType === "monthly" ? "30-day monthly plan" : "Pay As You Go"}</p></div>
               <p className="text-lg font-semibold">{currency} {checkoutPurchase.amount.toLocaleString()}</p>
             </div>
@@ -349,11 +349,11 @@ export function CreditWalletPage() {
 
             {manualTransfer && bankDetails && <div className="space-y-3 rounded-lg border border-neutral-200 p-4">
               <h3 className="text-sm font-semibold">Transfer to</h3>
-              <dl className="grid grid-cols-[auto_1fr] gap-x-4 gap-y-2 text-sm">
-                <dt className="text-neutral-500">Bank</dt><dd className="font-medium">{bankDetails.bank_name}</dd>
-                <dt className="text-neutral-500">Account number</dt><dd className="font-mono font-medium">{bankDetails.account_number}</dd>
-                <dt className="text-neutral-500">Account name</dt><dd className="font-medium">{bankDetails.account_name}</dd>
-                <dt className="text-neutral-500">Amount</dt><dd className="font-medium">{currency} {checkoutPurchase.amount.toLocaleString()}</dd>
+              <dl className="grid grid-cols-[minmax(0,1fr)_minmax(0,2fr)] gap-x-4 gap-y-2 text-sm">
+                <dt className="min-w-0 text-neutral-500">Bank</dt><dd className="min-w-0 break-words font-medium">{bankDetails.bank_name}</dd>
+                <dt className="min-w-0 text-neutral-500">Account number</dt><dd className="min-w-0 break-all font-mono font-medium">{bankDetails.account_number}</dd>
+                <dt className="min-w-0 text-neutral-500">Account name</dt><dd className="min-w-0 break-words font-medium">{bankDetails.account_name}</dd>
+                <dt className="min-w-0 text-neutral-500">Amount</dt><dd className="min-w-0 break-words font-medium">{currency} {checkoutPurchase.amount.toLocaleString()}</dd>
               </dl>
               <label className="block text-sm font-medium">Proof of payment
                 <input type="file" accept="image/jpeg,image/png,application/pdf" onChange={(event) => setProofFile(event.target.files?.[0] ?? null)} className="mt-1.5 block w-full text-sm file:mr-3 file:rounded-md file:border-0 file:bg-neutral-100 file:px-3 file:py-2 file:text-sm file:font-medium" />

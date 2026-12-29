@@ -1,8 +1,8 @@
 {
   "id": "/",
-  "name": "MailHarvest",
-  "short_name": "MailHarvest",
-  "description": "Discover and organize public business contact information.",
+  "name": "NetVantage",
+  "short_name": "NetVantage",
+  "description": "Discover and organize business contact information.",
   "start_url": "/",
   "scope": "/",
   "display": "standalone",

@@ -8,9 +8,9 @@ export function AboutUsPage({ onNavigate }: { onNavigate: (view: View) => void }
     <div className="min-h-[calc(100vh-4rem)] bg-neutral-50">
       <header className="border-b border-neutral-200 bg-white">
         <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-14 sm:py-20">
-          <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">About MailHarvest</p>
+          <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">About NetVantage</p>
           <h1 className="mt-3 max-w-3xl text-4xl font-bold text-neutral-900">A focused workspace for contact discovery and delivery.</h1>
-          <p className="mt-5 max-w-2xl text-lg leading-relaxed text-neutral-600">MailHarvest brings domain discovery, email extraction, list management, message templates, and SMTP delivery into one organized workflow.</p>
+          <p className="mt-5 max-w-2xl text-lg leading-relaxed text-neutral-600">NetVantage brings domain discovery, email extraction, list management, message templates, and SMTP delivery into one organized workflow.</p>
         </div>
       </header>
       <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
@@ -70,7 +70,7 @@ export function OurMissionPage({ onNavigate }: { onNavigate: (view: View) => voi
             <p className="mt-2 text-sm leading-relaxed text-neutral-600">Users are responsible for having an appropriate basis to collect and contact recipients and for following applicable privacy, anti-spam, and provider policies. Suppression and bounce controls should be honored.</p>
           </aside>
         </section>
-        <button onClick={() => onNavigate(user ? "scrape" : "signup")} className="mt-10 inline-flex items-center gap-2 px-4 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium">{user ? "Explore MailHarvest" : "Create an account"}<ArrowRight size={15} /></button>
+        <button onClick={() => onNavigate(user ? "scrape" : "signup")} className="mt-10 inline-flex items-center gap-2 px-4 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium">{user ? "Explore NetVantage" : "Create an account"}<ArrowRight size={15} /></button>
       </main>
     </div>
   );

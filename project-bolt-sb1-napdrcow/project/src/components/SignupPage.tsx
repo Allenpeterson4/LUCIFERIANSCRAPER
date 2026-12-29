@@ -1,8 +1,10 @@
 import { useEffect, useState } from "react";
-import { Mail, Eye, EyeOff, Loader2, ArrowLeft } from "lucide-react";
+import { Eye, EyeOff, Loader2, ArrowLeft } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
 import type { View } from "@/components/Header";
+import { BrandMark } from "@/components/BrandMark";
+import { LoadingScreen } from "@/components/LoadingScreen";
 
 export function SignupPage({ onNavigate }: { onNavigate: (v: View) => void }) {
   const { signUp } = useAuth();
@@ -48,12 +50,7 @@ export function SignupPage({ onNavigate }: { onNavigate: (v: View) => void }) {
       <div className="flex-1 flex items-center justify-center px-4 py-12">
         <div className="w-full max-w-md animate-fade-up">
           <div className="bg-white rounded-2xl shadow-xl border border-neutral-200 p-8">
-            <div className="flex items-center gap-2 mb-6">
-              <div className="w-10 h-10 rounded-xl bg-primary-600 flex items-center justify-center">
-                <Mail className="text-white" size={20} />
-              </div>
-              <span className="font-bold text-lg">MailHarvest</span>
-            </div>
+            <div className="mb-6"><BrandMark markClassName="h-10 w-10" /></div>
             <h1 className="text-2xl font-bold mb-1">Create your account</h1>
             <p className="text-neutral-500 text-sm mb-6">
               Start extracting emails from any domain in seconds. Your scraping
@@ -136,6 +133,7 @@ export function SignupPage({ onNavigate }: { onNavigate: (v: View) => void }) {
           </div>
         </div>
       </div>
+      {loading && <LoadingScreen overlay message="Creating your secure account" />}
     </div>
   );
 }

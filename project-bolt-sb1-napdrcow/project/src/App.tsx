@@ -1,11 +1,14 @@
 import { useCallback, useEffect, useState } from "react";
-import { Loader2, Lock } from "lucide-react";
+import { Lock } from "lucide-react";
 import { AuthProvider, useAuth } from "@/lib/auth";
+import { BrandingProvider } from "@/lib/branding";
 import { supabase } from "@/lib/supabase";
+import { LoadingScreen } from "@/components/LoadingScreen";
 import { Header, type View } from "@/components/Header";
 import { Landing } from "@/components/Landing";
 import { ScrapeTool } from "@/components/ScrapeTool";
 import { DomainScraping } from "@/components/DomainScraping";
+import { ScrapingErrorBoundary } from "@/components/ScrapingErrorBoundary";
 import { LoginPage } from "@/components/LoginPage";
 import { SignupPage } from "@/components/SignupPage";
 import { SmtpSettingsPage } from "@/components/SmtpSettingsPage";
@@ -19,6 +22,8 @@ import { CreditWalletPage } from "@/components/CreditWalletPage";
 import { AccountSettingsPage } from "@/components/AccountSettingsPage";
 import { ResetPasswordPage } from "@/components/ResetPasswordPage";
 import type { ScrapeCampaignBatch } from "@/lib/types";
+
+const MINIMUM_SPLASH_DURATION_MS = 4500;
 
 const routeViews: Record<string, View> = {
   "/": "home",
@@ -51,12 +56,18 @@ function initialView(): View {
 
 function AppContent() {
   const { user, loading, justSignedUp, clearJustSignedUp, signOut } = useAuth();
+  const [splashElapsed, setSplashElapsed] = useState(false);
   const [view, setView] = useState<View>(initialView);
   const [adminRoute, setAdminRoute] = useState(() => window.location.pathname === "/admin" || window.location.pathname === "/admin/login");
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [pendingDomains, setPendingDomains] = useState<string[]>([]);
   const [pendingIntent, setPendingIntent] = useState("");
   const [pendingCampaign, setPendingCampaign] = useState<ScrapeCampaignBatch | null>(null);
+
+  useEffect(() => {
+    const timeout = window.setTimeout(() => setSplashElapsed(true), MINIMUM_SPLASH_DURATION_MS);
+    return () => window.clearTimeout(timeout);
+  }, []);
 
   const redirectFromAdminRoute = useCallback(() => {
     window.history.replaceState(null, "", "/");
@@ -127,13 +138,7 @@ function AppContent() {
     }
   }, [user, view]);
 
-  if (loading) {
-    return (
-      <div className="min-h-screen flex items-center justify-center bg-neutral-50">
-        <Loader2 size={32} className="animate-spin text-primary-600" />
-      </div>
-    );
-  }
+  if (loading || !splashElapsed) return <LoadingScreen message="Preparing your workspace" />;
 
   if (adminRoute) {
     return (
@@ -161,7 +166,7 @@ function AppContent() {
       <main className="min-h-screen flex items-center justify-center bg-neutral-50 px-4">
         <section className="max-w-lg text-center">
           <h1 className="text-2xl font-semibold">Temporarily unavailable</h1>
-          <p className="mt-3 text-neutral-600">MailHarvest is in maintenance mode. Please try again later.</p>
+          <p className="mt-3 text-neutral-600">NetVantage is in maintenance mode. Please try again later.</p>
           {user && (
             <button onClick={() => void signOut()} className="mt-5 text-sm font-medium text-primary-700 hover:underline">
               Sign out
@@ -233,16 +238,20 @@ function AppContent() {
         {view === "reset-password" && <ResetPasswordPage onNavigate={navigate} />}
         {view === "scrape" &&
           (user ? (
-            <ScrapeTool
-              pendingDomains={pendingDomains}
-              pendingIntent={pendingIntent}
-              onPendingConsumed={() => setPendingDomains([])}
-              onSendCampaign={sendBatchToMessageManager}
-            />
+            <ScrapingErrorBoundary key={view}>
+              <ScrapeTool
+                pendingDomains={pendingDomains}
+                pendingIntent={pendingIntent}
+                onPendingConsumed={() => setPendingDomains([])}
+                onSendCampaign={sendBatchToMessageManager}
+              />
+            </ScrapingErrorBoundary>
           ) : lockedView)}
         {view === "domains" &&
           (user ? (
-            <DomainScraping onNavigate={navigate} onSendToScraper={sendDomainsToScraper} onSendCampaign={sendBatchToMessageManager} />
+            <ScrapingErrorBoundary key={view}>
+              <DomainScraping onNavigate={navigate} onSendToScraper={sendDomainsToScraper} onSendCampaign={sendBatchToMessageManager} />
+            </ScrapingErrorBoundary>
           ) : lockedView)}
         {view === "lists" && (user ? <EmailListsPage /> : lockedView)}
         {view === "verifier" && (user ? <EmailVerifierPage /> : lockedView)}
@@ -256,8 +265,10 @@ function AppContent() {
 
 export default function App() {
   return (
-    <AuthProvider>
-      <AppContent />
-    </AuthProvider>
+    <BrandingProvider>
+      <AuthProvider>
+        <AppContent />
+      </AuthProvider>
+    </BrandingProvider>
   );
 }

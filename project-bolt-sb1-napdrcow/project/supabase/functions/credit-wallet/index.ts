@@ -100,7 +100,7 @@ async function initializeGatewayPayment(
         tx_ref: reference, amount: amountMajor, currency, redirect_url: redirectUrl,
         customer: { email, name },
         meta: { credits, bundle_type: bundleType },
-        customizations: { title: "MailHarvest credits", description: `${credits.toLocaleString()} wallet credits` },
+        customizations: { title: "NetVantage credits", description: `${credits.toLocaleString()} wallet credits` },
       }),
     });
     const result = await response.json();
@@ -128,7 +128,7 @@ async function initializeGatewayPayment(
         customerName: name || email,
         customerEmail: email,
         paymentReference: reference,
-        paymentDescription: `${credits.toLocaleString()} MailHarvest wallet credits`,
+        paymentDescription: `${credits.toLocaleString()} NetVantage wallet credits`,
         currencyCode: currency,
         contractCode,
         redirectUrl,

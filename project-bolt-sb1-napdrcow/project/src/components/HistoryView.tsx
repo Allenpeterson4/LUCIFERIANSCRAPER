@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   Loader2,
   Trash2,
@@ -33,33 +33,83 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
   const [copied, setCopied] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [dateFilter, setDateFilter] = useState("");
+  const expandedRunsRef = useRef(expanded);
+  const previousStatusesRef = useRef(new Map<string, string>());
+  const loadingRunsRef = useRef(false);
 
-  const loadRuns = useCallback(async () => {
-    setLoading(true);
-    setError(null);
-    let query = supabase
-      .from("scraping_runs")
-      .select("*")
-      .eq("source_type", sourceType)
-      .order("created_at", { ascending: false });
-    if (dateFilter) {
-      const start = new Date(`${dateFilter}T00:00:00`);
-      const end = new Date(start);
-      end.setDate(end.getDate() + 1);
-      query = query.gte("created_at", start.toISOString()).lt("created_at", end.toISOString());
-    }
-    const { data, error: err } = await query;
+  useEffect(() => {
+    expandedRunsRef.current = expanded;
+  }, [expanded]);
 
-    if (err) {
-      setError(err.message);
+  const loadRuns = useCallback(async (showLoading = true) => {
+    if (loadingRunsRef.current) return;
+    loadingRunsRef.current = true;
+    if (showLoading) setLoading(true);
+    try {
+      let query = supabase
+        .from("scraping_runs")
+        .select("*")
+        .eq("source_type", sourceType)
+        .order("created_at", { ascending: false });
+      if (dateFilter) {
+        const start = new Date(`${dateFilter}T00:00:00`);
+        const end = new Date(start);
+        end.setDate(end.getDate() + 1);
+        query = query.gte("created_at", start.toISOString()).lt("created_at", end.toISOString());
+      }
+      const { data, error: err } = await query;
+
+      if (err) {
+        setError(err.message);
+        return;
+      }
+
+      const nextRuns = (data as ScrapingRun[]) ?? [];
+      const previousStatuses = previousStatusesRef.current;
+      const finishedExpandedRuns = nextRuns.filter((run) =>
+        expandedRunsRef.current.has(run.id) &&
+        (run.status === "completed" || run.status === "failed") &&
+        (previousStatuses.get(run.id) === "queued" || previousStatuses.get(run.id) === "running"),
+      );
+      previousStatusesRef.current = new Map(nextRuns.map((run) => [run.id, run.status]));
+      setRuns(nextRuns);
+      setError(null);
+
+      for (const run of finishedExpandedRuns) {
+        const { data: results, error: resultsError } = await supabase
+          .from("scrape_results")
+          .select("*")
+          .eq("run_id", run.id)
+          .order("created_at", { ascending: true });
+        if (resultsError) {
+          setError(resultsError.message);
+          previousStatusesRef.current.set(run.id, "running");
+          continue;
+        }
+        setResultsByRun((prev) => ({ ...prev, [run.id]: (results as ScrapeResult[]) ?? [] }));
+      }
+    } catch (loadError) {
+      setError(loadError instanceof Error ? loadError.message : "Could not refresh scrape history.");
+    } finally {
+      loadingRunsRef.current = false;
       setLoading(false);
-      return;
     }
-    setRuns((data as ScrapingRun[]) ?? []);
-    setLoading(false);
   }, [sourceType, dateFilter]);
 
-  useEffect(() => { void loadRuns(); }, [loadRuns]);
+  useEffect(() => {
+    void loadRuns();
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") void loadRuns(false);
+    };
+    const intervalId = window.setInterval(refreshWhenVisible, 5000);
+    window.addEventListener("focus", refreshWhenVisible);
+    document.addEventListener("visibilitychange", refreshWhenVisible);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener("focus", refreshWhenVisible);
+      document.removeEventListener("visibilitychange", refreshWhenVisible);
+    };
+  }, [loadRuns]);
 
   const loadResults = async (runId: string) => {
     if (resultsByRun[runId]) return resultsByRun[runId];
@@ -132,6 +182,8 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
     });
   };
 
+  const formatStatus = (status: string) => status.charAt(0).toUpperCase() + status.slice(1);
+
   const groupedRuns = () => {
     const today = new Date();
     const yesterday = new Date();
@@ -179,7 +231,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
     const url = URL.createObjectURL(new Blob([rows.join("\r\n")], { type: "text/csv;charset=utf-8" }));
     const link = document.createElement("a");
     link.href = url;
-    link.download = `mailharvest-${sourceType}-batch-${run.id}.csv`;
+    link.download = `netvantage-${sourceType}-batch-${run.id}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   };
@@ -243,7 +295,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
     const blob = new Blob([csv], { type: "text/csv;charset=utf-8;" });
     const link = document.createElement("a");
     link.href = URL.createObjectURL(blob);
-    link.download = `mailharvest-history-${Date.now()}.csv`;
+    link.download = `netvantage-history-${Date.now()}.csv`;
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -282,7 +334,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
                   <div className="flex flex-wrap items-center gap-2">
                     <span className="truncate text-sm font-medium text-neutral-800">{run.batch_label || run.domain}</span>
                     <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-xs font-medium text-neutral-600">{run.is_bulk ? "Bulk domains" : "Single domain"}</span>
-                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${run.status === "completed" ? "bg-accent-50 text-accent-700" : run.status === "failed" ? "bg-red-50 text-red-600" : "bg-neutral-100 text-neutral-500"}`}>{run.status}</span>
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${run.status === "completed" ? "bg-accent-50 text-accent-700" : run.status === "failed" ? "bg-red-50 text-red-600" : run.status === "queued" || run.status === "running" ? "bg-primary-50 text-primary-700" : "bg-neutral-100 text-neutral-500"}`}>{formatStatus(run.status)}</span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-neutral-400"><Calendar size={12} />{formatDate(run.created_at)}<span className="truncate">Target: {run.domain}</span></div>
                 </div>
@@ -326,7 +378,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
         <div className="bg-white rounded-2xl border border-neutral-200 p-12 text-center">
           <Inbox size={40} className="text-neutral-300 mx-auto mb-4" />
           <h3 className="font-semibold text-neutral-700 mb-1">No scraping history yet</h3>
-          <p className="text-neutral-500 text-sm">Completed {sourceType === "maps" ? "Maps" : "website"} scrapes will appear here automatically.</p>
+          <p className="text-neutral-500 text-sm">Queued, processing, and completed {sourceType === "maps" ? "Maps" : "website"} scrapes appear here automatically.</p>
         </div>
       )}
 
@@ -344,10 +396,10 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
                 key={run.id}
                 className="bg-white rounded-2xl border border-neutral-200 overflow-hidden"
               >
-                <div className="flex items-center gap-3 px-5 py-4">
+                <div className="flex flex-col gap-3 px-5 py-4 sm:flex-row sm:items-center">
                   <button
                     onClick={() => toggleRun(run.id)}
-                    className="flex items-center gap-3 flex-1 text-left min-w-0"
+                    className="flex w-full min-w-0 items-center gap-3 text-left sm:flex-1"
                   >
                     {isOpen ? (
                       <ChevronDown size={18} className="text-neutral-400 shrink-0" />
@@ -372,10 +424,12 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
                               ? "bg-accent-50 text-accent-700"
                               : run.status === "failed"
                               ? "bg-red-50 text-red-600"
+                              : run.status === "queued" || run.status === "running"
+                              ? "bg-primary-50 text-primary-700"
                               : "bg-neutral-100 text-neutral-500"
                           }`}
                         >
-                          {run.status}
+                          {formatStatus(run.status)}
                         </span>
                         <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-600">
                           {run.is_bulk ? "Bulk domains" : "Single domain"}
@@ -389,7 +443,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
                       </div>
                     </div>
                   </button>
-                  <div className="flex flex-wrap items-center justify-end gap-1 shrink-0">
+                  <div className="flex w-full shrink-0 flex-wrap items-center justify-start gap-2 sm:w-auto sm:justify-end">
                     <div className="text-right hidden sm:block">
                       <div className="text-sm font-semibold text-neutral-800">
                         {run.total_emails}

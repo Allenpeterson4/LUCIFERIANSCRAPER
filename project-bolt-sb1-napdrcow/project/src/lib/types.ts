@@ -59,6 +59,28 @@ export interface DomainParsingRun {
   source_type: string;
   status: string;
   total_domains: number;
+  total_listings: number;
+  processed_listings: number;
+  current_page: number | null;
+  current_item: string | null;
+  intent: string;
+  started_at: string | null;
+  completed_at: string | null;
+  updated_at: string;
+  error: string | null;
+  created_at: string;
+}
+
+export interface DomainParseActivity {
+  id: string;
+  run_id: string;
+  user_id: string;
+  event_key: string;
+  event_type: "page_processed" | "listing_extracted" | "href_traversed";
+  message: string;
+  href: string | null;
+  page_number: number | null;
+  entry_ordinal: number | null;
   created_at: string;
 }
 
@@ -66,13 +88,18 @@ export interface DomainParseResult {
   id: string;
   run_id: string;
   user_id: string;
-  domain: string;
+  domain: string | null;
   name: string | null;
   business_name?: string | null;
   service_summary?: string | null;
   source?: "exhibition" | "b2b";
   category: string | null;
   source_page_url: string | null;
+  directory_href: string | null;
+  directory_hrefs: string[];
+  intermediate_hrefs: string[];
+  source_page_number: number;
+  ordinal: number | null;
   created_at: string;
 }
 
@@ -82,8 +109,18 @@ export interface ParseDomainsResponse {
   source_type: string;
   intent: string;
   total_domains: number;
-  domains: Array<CompanyRecord & {
+  total_listings: number;
+  domains: Array<{
+    domain: string | null;
+    business_name: string;
+    service_summary: string;
+    category: string;
+    source: "exhibition" | "b2b";
     name: string | null;
     source_page_url: string | null;
+    directory_href: string | null;
+    directory_hrefs: string[];
+    intermediate_hrefs: string[];
+    source_page_number: number;
   }>;
 }

@@ -346,7 +346,7 @@ export function SmtpPage() {
                 </div>
               )}
 
-              <div className="flex items-center gap-3 mt-5">
+              <div className="mt-5 flex flex-wrap items-center gap-3">
                 <button onClick={handleSaveConfig} disabled={savingConfig}
                   className="flex items-center gap-2 bg-primary-600 hover:bg-primary-700 disabled:opacity-60 text-white font-medium px-5 py-2.5 rounded-lg transition-colors text-sm">
                   {savingConfig ? <Loader2 size={16} className="animate-spin" /> : <Check size={16} />}
@@ -583,14 +583,14 @@ export function SmtpPage() {
                   {sendResult.text}
                 </div>
               )}
-              <div className="flex items-center gap-3 mt-5">
+              <div className="mt-5 flex flex-col gap-3 sm:flex-row">
                 <button onClick={() => handleQueueSubmit(false)} disabled={sending}
-                  className="flex-1 flex items-center justify-center gap-2 bg-primary-600 hover:bg-primary-700 disabled:opacity-60 text-white font-medium py-2.5 rounded-lg transition-colors text-sm">
+                  className="flex w-full items-center justify-center gap-2 bg-primary-600 hover:bg-primary-700 disabled:opacity-60 text-white font-medium py-2.5 rounded-lg transition-colors text-sm sm:flex-1">
                   {sending ? <Loader2 size={16} className="animate-spin" /> : <Zap size={16} />}
                   Queue send
                 </button>
                 <button onClick={() => handleQueueSubmit(true)}
-                  className="flex-1 flex items-center justify-center gap-2 bg-white border border-neutral-200 hover:border-neutral-300 text-neutral-700 font-medium py-2.5 rounded-lg transition-colors text-sm">
+                  className="flex w-full items-center justify-center gap-2 bg-white border border-neutral-200 hover:border-neutral-300 text-neutral-700 font-medium py-2.5 rounded-lg transition-colors text-sm sm:flex-1">
                   <Clock size={16} />
                   Add to queue
                 </button>
