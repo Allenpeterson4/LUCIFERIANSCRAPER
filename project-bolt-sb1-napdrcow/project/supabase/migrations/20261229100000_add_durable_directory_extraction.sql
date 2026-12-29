@@ -16,7 +16,7 @@ ALTER TABLE public.domain_parse_results
 CREATE UNIQUE INDEX IF NOT EXISTS idx_domain_parse_results_run_ordinal
   ON public.domain_parse_results (run_id, ordinal);
 
-CREATE TABLE public.domain_parse_previews (
+CREATE TABLE IF NOT EXISTS public.domain_parse_previews (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
   source_url text NOT NULL,
@@ -31,7 +31,7 @@ CREATE TABLE public.domain_parse_previews (
 ALTER TABLE public.domain_parse_previews ENABLE ROW LEVEL SECURITY;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.domain_parse_previews TO service_role;
 
-CREATE TABLE public.domain_parse_activity (
+CREATE TABLE IF NOT EXISTS public.domain_parse_activity (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
   run_id uuid NOT NULL REFERENCES public.domain_parsing_runs(id) ON DELETE CASCADE,
   user_id uuid NOT NULL REFERENCES auth.users(id) ON DELETE CASCADE,
@@ -48,12 +48,13 @@ CREATE TABLE public.domain_parse_activity (
 ALTER TABLE public.domain_parse_activity ENABLE ROW LEVEL SECURITY;
 GRANT SELECT ON public.domain_parse_activity TO authenticated;
 GRANT SELECT, INSERT, UPDATE, DELETE ON public.domain_parse_activity TO service_role;
+DROP POLICY IF EXISTS "owners_read_domain_parse_activity" ON public.domain_parse_activity;
 CREATE POLICY "owners_read_domain_parse_activity" ON public.domain_parse_activity
   FOR SELECT TO authenticated USING (auth.uid() = user_id);
 
-CREATE INDEX idx_domain_parse_activity_run_created
+CREATE INDEX IF NOT EXISTS idx_domain_parse_activity_run_created
   ON public.domain_parse_activity (run_id, created_at);
-CREATE INDEX idx_domain_parse_previews_expiration
+CREATE INDEX IF NOT EXISTS idx_domain_parse_previews_expiration
   ON public.domain_parse_previews (expires_at);
 
 CREATE OR REPLACE FUNCTION public.enqueue_domain_parsing_run(

@@ -41,15 +41,18 @@ const BLOCKED_URL_SEGMENTS = new Set([
   "privacy", "terms",
 ]);
 
-const LISTING_ELEMENT_MARKERS = /(?:exhibitor|participant|supplier|vendor|seller|distributor|manufacturer|company|listing|directory|result|card)/i;
+const LISTING_ELEMENT_MARKERS = /(?:^|[-_\s])(?:card|item|listing|result|company|profile|entry|record)(?:$|[-_\s])/i;
+const LISTING_WRAPPER_MARKERS = /(?:^|[-_\s])(?:description|wrapper|container|main|grid|pagination|category|categories|filters|header|footer|navigation|body)(?:$|[-_\s])/i;
+const NON_PROFILE_ACTION_MARKERS = /(?:^|[/\s_-])(?:application|apply|stand|ticket|registration|register|enquiry|enquire|sponsor|sponsorship)(?:$|[/\s_-])/i;
 const GENERIC_LINK_LABELS = new Set(["website", "visit", "visit website", "details", "more", "learn more", "view", "click here"]);
 const WEBSITE_LINK_LABELS = /(?:website|web site|homepage|home page|official site|company site|visit site)/i;
 const PROFILE_PATH_MARKERS = /(?:company|profile|exhibitor|participant|supplier|vendor|seller|distributor|manufacturer|about|contact|team|organization|organisation)/i;
 const MAX_DIRECTORY_PAGES = 100;
-const PROFILE_FETCH_BATCH_SIZE = 8;
+const PROFILE_FETCH_BATCH_SIZE = 4;
 const MAX_PROFILE_PAGES_PER_EXHIBITOR = 10;
 const MAX_EXTERNAL_HREFS_PER_EXHIBITOR = 20;
 const MAX_EXTERNAL_REDIRECTS = 5;
+const MAX_EXHIBITOR_PROCESSING_MS = 25000;
 
 const CATEGORY_KEYWORDS: Record<string, string[]> = {
   "Technology & IT": ["tech", "technology", "software", "it", "digital", "cloud", "data", "ai", "cyber", "saas", "app"],
@@ -170,9 +173,96 @@ interface DirectoryEntry {
   href_links: HrefLink[];
 }
 
+interface StoredDirectoryEntry extends Omit<DirectoryEntry, "profile_url" | "href_links"> {
+  profile_url: string | null;
+  href_links: Array<Omit<HrefLink, "url"> & { url: string | null }>;
+}
+
+function storeDirectoryEntry(entry: DirectoryEntry): StoredDirectoryEntry {
+  return {
+    ...entry,
+    profile_url: entry.profile_url?.toString() ?? null,
+    href_links: entry.href_links.map((link) => ({
+      ...link,
+      url: link.url?.toString() ?? null,
+    })),
+  };
+}
+
+function isStoredDirectoryEntry(value: unknown): value is StoredDirectoryEntry {
+  if (!value || typeof value !== "object") return false;
+  const entry = value as Record<string, unknown>;
+  return typeof entry.name === "string" &&
+    typeof entry.service_summary === "string" &&
+    (typeof entry.directory_href === "string" || entry.directory_href === null) &&
+    Array.isArray(entry.directory_hrefs) &&
+    entry.directory_hrefs.every((href) => typeof href === "string") &&
+    typeof entry.source_page_url === "string" &&
+    typeof entry.source_page_number === "number" &&
+    (typeof entry.profile_url === "string" || entry.profile_url === null) &&
+    Array.isArray(entry.href_links) &&
+    entry.href_links.every((value) => {
+      if (!value || typeof value !== "object") return false;
+      const link = value as Record<string, unknown>;
+      return typeof link.href === "string" &&
+        (typeof link.url === "string" || link.url === null) &&
+        typeof link.label === "string" &&
+        typeof link.tag_name === "string" &&
+        typeof link.preferred_website === "boolean";
+    });
+}
+
+function restoreDirectoryEntry(entry: StoredDirectoryEntry): DirectoryEntry {
+  const sourceUrl = new URL(entry.source_page_url);
+  return {
+    ...entry,
+    profile_url: entry.profile_url ? resolveHref(entry.profile_url, sourceUrl) : null,
+    href_links: entry.href_links.map((link) => ({
+      ...link,
+      url: link.url ? resolveHref(link.url, sourceUrl) : null,
+    })),
+  };
+}
+
+function isExtractedDomain(value: unknown): value is ExtractedDomain {
+  if (!value || typeof value !== "object") return false;
+  const entry = value as Record<string, unknown>;
+  return (typeof entry.domain === "string" || entry.domain === null) &&
+    (typeof entry.name === "string" || entry.name === null) &&
+    typeof entry.business_name === "string" &&
+    typeof entry.service_summary === "string" &&
+    typeof entry.category === "string" &&
+    (entry.source === "exhibition" || entry.source === "b2b") &&
+    (typeof entry.source_page_url === "string" || entry.source_page_url === null) &&
+    (typeof entry.directory_href === "string" || entry.directory_href === null) &&
+    Array.isArray(entry.directory_hrefs) &&
+    Array.isArray(entry.intermediate_hrefs) &&
+    typeof entry.source_page_number === "number";
+}
+
 function getAttributeValue(attributes: string, name: string): string | null {
-  const match = attributes.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'=<>\\x60]+))`, "i"));
-  return match?.[1] ?? match?.[2] ?? match?.[3] ?? null;
+  const match = attributes.match(new RegExp(`(?:^|\\s)${name}\\s*=\\s*(?:"([^"]*)"|'([^']*)'|([^\\s"'<>\\x60]+))`, "i"));
+  const value = match?.[1] ?? match?.[2] ?? match?.[3];
+  return value === undefined ? null : value.replace(/&(#x[\da-f]+|#\d+|amp|quot|apos|lt|gt);/gi, (entity, reference: string) => {
+    const normalizedReference = reference.toLowerCase();
+    if (!normalizedReference.startsWith("#")) {
+      const namedEntities: Record<string, string> = {
+        amp: "&",
+        quot: '"',
+        apos: "'",
+        lt: "<",
+        gt: ">",
+      };
+      return namedEntities[normalizedReference] ?? entity;
+    }
+
+    const codePoint = normalizedReference.startsWith("#x")
+      ? Number.parseInt(normalizedReference.slice(2), 16)
+      : Number.parseInt(normalizedReference.slice(1), 10);
+    return Number.isInteger(codePoint) && codePoint > 0 && codePoint <= 0x10ffff
+      ? String.fromCodePoint(codePoint)
+      : "\uFFFD";
+  });
 }
 
 function cleanHtmlText(html: string): string {
@@ -243,22 +333,40 @@ function extractDirectoryEntriesFromHtml(html: string, sourceUrl: URL, pageNumbe
     const openingTag = record.slice(0, record.indexOf(">") + 1);
     const isListRecord = /<(tr|li)\b/i.test(openingTag);
     const containerMarker = getAttributeValue(openingTag, "class") ?? getAttributeValue(openingTag, "id") ?? "";
-    const isMarkedContainer = /^<div\b/i.test(openingTag) && LISTING_ELEMENT_MARKERS.test(containerMarker);
+    const isMarkedContainer = /^<div\b/i.test(openingTag) &&
+      LISTING_ELEMENT_MARKERS.test(containerMarker) &&
+      !LISTING_WRAPPER_MARKERS.test(containerMarker);
     const anchorHref = /^<a\b/i.test(openingTag) ? getAttributeValue(openingTag, "href") : null;
     const anchorUrl = anchorHref ? resolveHref(anchorHref, sourceUrl) : null;
     const isProfileAnchor = /^<a\b/i.test(openingTag) && anchorUrl !== null &&
-      isSameSite(anchorUrl, sourceUrl.hostname) && PROFILE_PATH_MARKERS.test(anchorUrl.pathname);
+      isSameSite(anchorUrl, sourceUrl.hostname) && !isSamePagePath(anchorUrl, sourceUrl) &&
+      PROFILE_PATH_MARKERS.test(anchorUrl.pathname);
     if (!isListRecord && !isMarkedContainer && !isProfileAnchor) continue;
     const hrefLinks = extractHrefLinks(record, sourceUrl);
     if (hrefLinks.length === 0) continue;
     const internalLinks = hrefLinks.filter((link) =>
       (link.tag_name === "a" || link.tag_name === "area") &&
       link.url && isSameSite(link.url, sourceUrl.hostname) &&
-      link.url.toString() !== sourceUrl.toString()
+      !isSamePagePath(link.url, sourceUrl)
     );
-    const profileLink = internalLinks.find((link) => PROFILE_PATH_MARKERS.test(link.url!.pathname)) ??
-      internalLinks.find((link) => !GENERIC_LINK_LABELS.has(link.label.toLowerCase())) ??
-      internalLinks[0] ?? null;
+    const hasPotentialCompanyLink = internalLinks.some((link) =>
+      !NON_PROFILE_ACTION_MARKERS.test(`${link.url!.pathname} ${link.label}`)
+    ) || hrefLinks.some((link) =>
+      (link.tag_name === "a" || link.tag_name === "area") &&
+      link.url && !isSameSite(link.url, sourceUrl.hostname) &&
+      !NON_PROFILE_ACTION_MARKERS.test(`${link.url.pathname} ${link.label}`)
+    );
+    if (isListRecord && !hasPotentialCompanyLink) continue;
+    const profileLink = internalLinks.find((link) =>
+      PROFILE_PATH_MARKERS.test(link.url!.pathname) &&
+      !NON_PROFILE_ACTION_MARKERS.test(`${link.url!.pathname} ${link.label}`)
+    ) ?? internalLinks.find((link) =>
+      PROFILE_PATH_MARKERS.test(link.label) &&
+      !NON_PROFILE_ACTION_MARKERS.test(`${link.url!.pathname} ${link.label}`)
+    ) ?? internalLinks.find((link) =>
+      !GENERIC_LINK_LABELS.has(link.label.toLowerCase()) &&
+      !NON_PROFILE_ACTION_MARKERS.test(`${link.url!.pathname} ${link.label}`)
+    ) ?? null;
     const name = (profileLink?.label && !GENERIC_LINK_LABELS.has(profileLink.label.toLowerCase())
       ? profileLink.label
       : hrefLinks.find((link) => link.label && !GENERIC_LINK_LABELS.has(link.label.toLowerCase()))?.label)
@@ -296,12 +404,14 @@ function looksLikeRedirectUrl(url: URL): boolean {
     Array.from(url.searchParams.keys()).some((key) => /^(?:url|target|dest|destination|redirect|redirect_url|to)$/i.test(key));
 }
 
-async function followPublicRedirects(url: URL, intermediateHrefs: Set<string>): Promise<URL | null> {
+async function followPublicRedirects(url: URL, intermediateHrefs: Set<string>, deadline?: number): Promise<URL | null> {
   let currentUrl = new URL(url.toString());
   for (let redirectCount = 0; redirectCount <= MAX_EXTERNAL_REDIRECTS; redirectCount++) {
+    const remainingMs = deadline === undefined ? 8000 : deadline - Date.now();
+    if (remainingMs <= 0) return null;
     if (!isSafePublicWebUrl(currentUrl)) return null;
     const controller = new AbortController();
-    const timeout = setTimeout(() => controller.abort(), 8000);
+    const timeout = setTimeout(() => controller.abort(), Math.min(8000, remainingMs));
     let response: Response;
     try {
       response = await fetch(currentUrl.toString(), {
@@ -333,7 +443,7 @@ async function followPublicRedirects(url: URL, intermediateHrefs: Set<string>): 
 function isRelevantInternalLink(link: HrefLink, baseUrl: URL): boolean {
   return (link.tag_name === "a" || link.tag_name === "area") &&
     !!link.url && isSameSite(link.url, baseUrl.hostname) &&
-    link.url.toString() !== baseUrl.toString() &&
+    !isSamePagePath(link.url, baseUrl) &&
     (PROFILE_PATH_MARKERS.test(link.url.pathname) || PROFILE_PATH_MARKERS.test(link.label));
 }
 
@@ -369,6 +479,7 @@ async function resolveCompanyHref(
   sourceType: string,
   intermediateHrefs: Set<string>,
   preferredOnly = false,
+  deadline?: number,
 ): Promise<ExtractedDomain | null> {
   const sourceUrl = new URL(entry.source_page_url);
   const candidates = links
@@ -381,15 +492,18 @@ async function resolveCompanyHref(
       Number(right.preferred_website) - Number(left.preferred_website)
     );
   if (candidates.length > MAX_EXTERNAL_HREFS_PER_EXHIBITOR) {
-    throw new Error(`Exhibitor ${entry.name} has more than ${MAX_EXTERNAL_HREFS_PER_EXHIBITOR} outbound links to inspect.`);
+    console.warn(`Inspecting only the first ${MAX_EXTERNAL_HREFS_PER_EXHIBITOR} outbound links for exhibitor:`, entry.name);
+    candidates.length = MAX_EXTERNAL_HREFS_PER_EXHIBITOR;
   }
 
   for (const link of candidates) {
+    if (deadline !== undefined && Date.now() >= deadline) break;
     const candidateUrl = link.url!;
     if (isSocialOrUtility(candidateUrl.hostname.toLowerCase())) continue;
     intermediateHrefs.add(link.href);
-    let destination = await followPublicRedirects(candidateUrl, intermediateHrefs);
-    if (!destination && !looksLikeRedirectUrl(candidateUrl) && isSafePublicWebUrl(candidateUrl)) {
+    let destination = await followPublicRedirects(candidateUrl, intermediateHrefs, deadline);
+    if (!destination && (!deadline || Date.now() < deadline) &&
+      !looksLikeRedirectUrl(candidateUrl) && isSafePublicWebUrl(candidateUrl)) {
       destination = candidateUrl;
     }
     if (!destination || isSameSite(destination, sourceUrl.hostname) || isSocialOrUtility(destination.hostname.toLowerCase())) continue;
@@ -412,7 +526,8 @@ async function resolveCompanyHref(
   return null;
 }
 
-async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Promise<ExtractedDomain | null> {
+async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Promise<ExtractedDomain> {
+  const deadline = Date.now() + MAX_EXHIBITOR_PROCESSING_MS;
   const intermediateHrefs = new Set<string>();
   const visitedPages = new Set<string>();
   const pendingPages: URL[] = [];
@@ -422,11 +537,10 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
   const profileLinks = entry.href_links.filter((link) =>
     (link.tag_name === "a" || link.tag_name === "area") &&
     link.url && isSameSite(link.url, listingUrl.hostname) &&
-    link.url.toString() !== listingUrl.toString() &&
+    !isSamePagePath(link.url, listingUrl) &&
     (link.url.toString() === entry.profile_url?.toString() ||
       PROFILE_PATH_MARKERS.test(link.url.pathname) ||
-      PROFILE_PATH_MARKERS.test(link.label) ||
-    (!!link.label.trim() && !GENERIC_LINK_LABELS.has(link.label.toLowerCase())))
+      PROFILE_PATH_MARKERS.test(link.label))
   );
   profileLinks.sort((left, right) =>
     Number(right.url?.toString() === entry.profile_url?.toString()) -
@@ -438,14 +552,17 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
     }
   }
 
-  while (pendingPages.length > 0 && visitedPages.size < MAX_PROFILE_PAGES_PER_EXHIBITOR) {
+  while (pendingPages.length > 0 && visitedPages.size < MAX_PROFILE_PAGES_PER_EXHIBITOR &&
+    Date.now() < deadline) {
     const pageUrl = pendingPages.shift()!;
     const pageKey = pageUrl.toString();
     if (visitedPages.has(pageKey)) continue;
     visitedPages.add(pageKey);
-    const html = await fetchPage(pageUrl);
+    const html = await fetchPage(pageUrl, deadline);
     if (!html) {
-      throw new Error(`Could not load exhibitor profile at ${pageKey}; no partial extraction was saved.`);
+      if (Date.now() >= deadline) break;
+      console.warn(`Skipping unavailable exhibitor profile: ${pageKey}`);
+      continue;
     }
     const links = extractHrefLinks(stripNonContentHtml(html), pageUrl);
     for (const link of links) intermediateHrefs.add(link.href);
@@ -454,7 +571,7 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
       visibleDomain.intermediate_hrefs = Array.from(intermediateHrefs);
       return visibleDomain;
     }
-    const companyDomain = await resolveCompanyHref(links, entry, sourceType, intermediateHrefs, true);
+    const companyDomain = await resolveCompanyHref(links, entry, sourceType, intermediateHrefs, true, deadline);
     if (companyDomain) return companyDomain;
 
     for (const link of links) {
@@ -471,15 +588,17 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
     }
   }
 
-  if (pendingPages.some((pageUrl) => !visitedPages.has(pageUrl.toString()))) {
-    throw new Error(`Exhibitor ${entry.name} has more than ${MAX_PROFILE_PAGES_PER_EXHIBITOR} profile pages to inspect.`);
+  if (Date.now() >= deadline) {
+    console.warn(`Reached the processing time limit for exhibitor:`, entry.name);
+  } else if (pendingPages.some((pageUrl) => !visitedPages.has(pageUrl.toString()))) {
+    console.warn(`Reached the profile page limit for exhibitor:`, entry.name);
   }
 
-  const cardDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs, true);
+  const cardDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs, true, deadline);
   if (cardDomain) return cardDomain;
-  const outboundDomain = await resolveCompanyHref(outboundLinks, entry, sourceType, intermediateHrefs);
+  const outboundDomain = await resolveCompanyHref(outboundLinks, entry, sourceType, intermediateHrefs, false, deadline);
   if (outboundDomain) return outboundDomain;
-  const cardOutboundDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs);
+  const cardOutboundDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs, false, deadline);
   if (cardOutboundDomain) return cardOutboundDomain;
 
   const socialCandidates = [...socialLinks, ...entry.href_links.filter((link) =>
@@ -487,16 +606,17 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
     link.url && isSocialOrUtility(link.url.hostname.toLowerCase())
   )].slice(0, 3);
   for (const socialLink of socialCandidates) {
+    if (Date.now() >= deadline) break;
     if (!socialLink.url || !isSafePublicWebUrl(socialLink.url)) continue;
     intermediateHrefs.add(socialLink.href);
-    const html = await fetchPage(socialLink.url);
+    const html = await fetchPage(socialLink.url, deadline);
     if (!html) continue;
     const socialPageLinks = extractHrefLinks(stripNonContentHtml(html), socialLink.url);
     for (const link of socialPageLinks) intermediateHrefs.add(link.href);
     const websiteLinks = socialPageLinks.filter((link) =>
       link.url && !isSocialOrUtility(link.url.hostname.toLowerCase())
     );
-    const socialDomain = await resolveCompanyHref(websiteLinks, entry, sourceType, intermediateHrefs);
+    const socialDomain = await resolveCompanyHref(websiteLinks, entry, sourceType, intermediateHrefs, false, deadline);
     if (socialDomain) return socialDomain;
   }
   return {
@@ -576,7 +696,7 @@ interface ListingInspection {
   source_url: string;
   source_type: string;
   intent: string;
-  domains: ExtractedDomain[];
+  domains: DirectoryEntry[];
 }
 
 function inferDirectoryIntent(html: string, sourceUrl?: URL): string {
@@ -600,6 +720,11 @@ function isSameSite(url: URL, siteHost: string): boolean {
   return url.hostname === siteHost || url.hostname.endsWith(`.${siteHost}`);
 }
 
+function isSamePagePath(url: URL, baseUrl: URL): boolean {
+  const normalizedPath = (value: URL) => value.pathname.replace(/\/+$/, "") || "/";
+  return url.origin === baseUrl.origin && normalizedPath(url) === normalizedPath(baseUrl);
+}
+
 function findDirectoryLinks(html: string, siteUrl: URL): URL[] {
   const found = new Map<string, URL>();
   for (const candidate of extractHrefLinks(html, siteUrl)) {
@@ -612,13 +737,19 @@ function findDirectoryLinks(html: string, siteUrl: URL): URL[] {
   return Array.from(found.values());
 }
 
-async function fetchPage(url: URL): Promise<string | null> {
-  const html = await fetchWithTimeout(url.toString());
+async function fetchPage(url: URL, deadline?: number): Promise<string | null> {
+  const remainingMs = deadline === undefined ? 12000 : deadline - Date.now();
+  if (remainingMs <= 0) return null;
+  const timeoutMs = Math.min(12000, remainingMs);
+  const html = await fetchWithTimeout(url.toString(), timeoutMs);
   if (html) return html;
-  if (url.protocol !== "https:") return null;
+  if (url.protocol !== "https:" || (deadline !== undefined && Date.now() >= deadline)) return null;
   const httpUrl = new URL(url.toString());
   httpUrl.protocol = "http:";
-  return await fetchWithTimeout(httpUrl.toString());
+  return await fetchWithTimeout(
+    httpUrl.toString(),
+    deadline === undefined ? 12000 : Math.min(12000, deadline - Date.now()),
+  );
 }
 
 async function inspectListing(url: URL, requestedIntent = "", allowContentDetection = false): Promise<ListingInspection | null> {
@@ -666,26 +797,8 @@ async function inspectListing(url: URL, requestedIntent = "", allowContentDetect
       entries.push(entry);
     }
   }
-  const entriesWithDomains: ExtractedDomain[] = [];
-  for (let offset = 0; offset < entries.length; offset += PROFILE_FETCH_BATCH_SIZE) {
-    const batch = entries.slice(offset, offset + PROFILE_FETCH_BATCH_SIZE);
-    const resolved = await Promise.all(batch.map((entry) => extractEntryDomain(entry, sourceType)));
-    entriesWithDomains.push(...resolved);
-  }
-  if (entriesWithDomains.length === 0) return null;
-  const resolvedDomains = entriesWithDomains.filter(
-    (entry): entry is ExtractedDomain & { domain: string } => entry.domain !== null,
-  );
-  const relevantDomains = await filterRelevantCompanies(intent, resolvedDomains);
-  const relevantKeys = new Set(relevantDomains.map((entry) =>
-    `${entry.source_page_number}|${entry.directory_href ?? ""}|${entry.name ?? ""}|${entry.domain}`
-  ));
-  const domains = entriesWithDomains.filter((entry) =>
-    entry.domain === null || relevantKeys.has(
-      `${entry.source_page_number}|${entry.directory_href ?? ""}|${entry.name ?? ""}|${entry.domain}`
-    )
-  );
-  return { source_url: url.toString(), source_type: sourceType, intent, domains };
+  if (entries.length === 0) return null;
+  return { source_url: url.toString(), source_type: sourceType, intent, domains: entries };
 }
 
 async function locateDirectories(inputUrl: URL, intent: string): Promise<ListingInspection[]> {
@@ -746,7 +859,15 @@ async function kickDirectoryParseWorker(supabaseUrl: string, dispatcherSecret: s
 
 async function processDirectoryParseRun(
   supabase: ReturnType<typeof createClient>,
-  run: { id: string; user_id: string; preview_id: string; processed_listings: number },
+  run: {
+    id: string;
+    user_id: string;
+    preview_id: string;
+    source_type: string;
+    intent: string;
+    total_domains: number;
+    processed_listings: number;
+  },
 ) {
   const { data: preview, error: previewError } = await supabase.from("domain_parse_previews")
     .select("domains")
@@ -756,116 +877,146 @@ async function processDirectoryParseRun(
   if (previewError || !preview) throw previewError ?? new Error("The queued directory preview is no longer available.");
   if (!Array.isArray(preview.domains)) throw new Error("The queued directory data is invalid.");
 
-  const entries = preview.domains as ExtractedDomain[];
-  const chunkSize = 20;
-  let offset = Math.max(0, run.processed_listings);
+  const entries = (preview.domains as unknown[]).map((entry): DirectoryEntry | ExtractedDomain => {
+    if (isStoredDirectoryEntry(entry)) return restoreDirectoryEntry(entry);
+    if (isExtractedDomain(entry)) return entry;
+    throw new Error("The queued directory data is invalid.");
+  });
+  const offset = Math.max(0, run.processed_listings);
   if (offset > entries.length) throw new Error("The directory run progress is inconsistent.");
-
-  while (offset < entries.length) {
-    const chunk = entries.slice(offset, offset + chunkSize);
-    const resultRows = chunk.map((entry, index) => ({
-      run_id: run.id,
-      user_id: run.user_id,
-      ordinal: offset + index + 1,
-      domain: entry.domain,
-      name: entry.name,
-      business_name: entry.business_name,
-      service_summary: entry.service_summary,
-      category: entry.category,
-      source_page_url: entry.source_page_url,
-      directory_href: entry.directory_href,
-      directory_hrefs: entry.directory_hrefs ?? [],
-      intermediate_hrefs: entry.intermediate_hrefs ?? [],
-      source_page_number: entry.source_page_number,
-    }));
+  const chunk = entries.slice(offset, offset + PROFILE_FETCH_BATCH_SIZE);
+  const extractedChunk = await Promise.all(chunk.map(async (entry, index) => {
+    const ordinal = offset + index + 1;
+    if ("href_links" in entry) {
+      return {
+        ordinal,
+        needsFiltering: true as const,
+        entry: await extractEntryDomain(entry, run.source_type),
+      };
+    }
+    return { ordinal, needsFiltering: false as const, entry };
+  }));
+  const candidatesToFilter = extractedChunk
+    .filter((item): item is typeof item & { entry: ExtractedDomain & { domain: string } } =>
+      item.needsFiltering && item.entry.domain !== null
+    )
+    .map((item) => item.entry);
+  const relevantDomains = await filterRelevantCompanies(run.intent, candidatesToFilter);
+  const relevantKeys = new Set(relevantDomains.map((entry) =>
+    `${entry.source_page_number}|${entry.directory_href ?? ""}|${entry.name ?? ""}|${entry.domain}`
+  ));
+  const entriesToPersist = extractedChunk.filter(({ entry, needsFiltering }) =>
+    !needsFiltering || entry.domain === null || relevantKeys.has(
+      `${entry.source_page_number}|${entry.directory_href ?? ""}|${entry.name ?? ""}|${entry.domain}`
+    )
+  );
+  const resultRows = entriesToPersist.map(({ entry, ordinal }) => ({
+    run_id: run.id,
+    user_id: run.user_id,
+    ordinal,
+    domain: entry.domain,
+    name: entry.name,
+    business_name: entry.business_name,
+    service_summary: entry.service_summary,
+    category: entry.category,
+    source_page_url: entry.source_page_url,
+    directory_href: entry.directory_href,
+    directory_hrefs: entry.directory_hrefs ?? [],
+    intermediate_hrefs: entry.intermediate_hrefs ?? [],
+    source_page_number: entry.source_page_number,
+  }));
+  if (resultRows.length > 0) {
     const { error: resultError } = await supabase.from("domain_parse_results")
       .upsert(resultRows, { onConflict: "run_id,ordinal" });
     if (resultError) throw resultError;
+  }
 
-    const activityRows: Array<{
-      run_id: string;
-      user_id: string;
-      event_key: string;
-      event_type: "page_processed" | "listing_extracted" | "href_traversed";
-      message: string;
-      href: string | null;
-      page_number: number | null;
-      entry_ordinal: number | null;
-    }> = [];
-    const loggedPages = new Set<number>();
-    chunk.forEach((entry, index) => {
-      const ordinal = offset + index + 1;
-      const pageNumber = entry.source_page_number;
-      if (!loggedPages.has(pageNumber)) {
-        loggedPages.add(pageNumber);
-        activityRows.push({
-          run_id: run.id,
-          user_id: run.user_id,
-          event_key: `page:${pageNumber}`,
-          event_type: "page_processed",
-          message: `Processed directory page ${pageNumber}.`,
-          href: entry.source_page_url,
-          page_number: pageNumber,
-          entry_ordinal: ordinal,
-        });
-      }
+  const activityRows: Array<{
+    run_id: string;
+    user_id: string;
+    event_key: string;
+    event_type: "page_processed" | "listing_extracted" | "href_traversed";
+    message: string;
+    href: string | null;
+    page_number: number | null;
+    entry_ordinal: number | null;
+  }> = [];
+  const loggedPages = new Set<number>();
+  entriesToPersist.forEach(({ entry, ordinal }) => {
+    const pageNumber = entry.source_page_number;
+    if (!loggedPages.has(pageNumber)) {
+      loggedPages.add(pageNumber);
       activityRows.push({
         run_id: run.id,
         user_id: run.user_id,
-        event_key: `listing:${ordinal}`,
-        event_type: "listing_extracted",
-        message: `${entry.business_name || entry.name || "Unnamed listing"}${entry.domain ? ` — ${entry.domain}` : " — no domain found"}`,
-        href: null,
+        event_key: `page:${pageNumber}`,
+        event_type: "page_processed",
+        message: `Processed directory page ${pageNumber}.`,
+        href: entry.source_page_url,
         page_number: pageNumber,
         entry_ordinal: ordinal,
       });
-      const hrefs = [...new Set([
-        entry.directory_href,
-        ...(entry.directory_hrefs ?? []),
-        ...(entry.intermediate_hrefs ?? []),
-      ].filter((href): href is string => typeof href === "string" && href.length > 0))];
-      hrefs.forEach((href, hrefIndex) => activityRows.push({
-        run_id: run.id,
-        user_id: run.user_id,
-        event_key: `href:${ordinal}:${hrefIndex}`,
-        event_type: "href_traversed",
-        message: `Traversed link for ${entry.business_name || entry.name || "listing"}.`,
-        href,
-        page_number: pageNumber,
-        entry_ordinal: ordinal,
-      }));
-    });
-    for (let activityOffset = 0; activityOffset < activityRows.length; activityOffset += 200) {
-      const { error: activityError } = await supabase.from("domain_parse_activity")
-        .upsert(activityRows.slice(activityOffset, activityOffset + 200), {
-          onConflict: "run_id,event_key",
-          ignoreDuplicates: true,
-        });
-      if (activityError) throw activityError;
     }
-
-    offset += chunk.length;
-    const lastEntry = chunk[chunk.length - 1];
-    const { error: progressError } = await supabase.from("domain_parsing_runs").update({
-      processed_listings: offset,
-      current_page: lastEntry.source_page_number,
-      current_item: lastEntry.business_name || lastEntry.name || "Unnamed listing",
-      updated_at: new Date().toISOString(),
-      locked_until: new Date(Date.now() + 10 * 60 * 1000).toISOString(),
-    }).eq("id", run.id);
-    if (progressError) throw progressError;
+    activityRows.push({
+      run_id: run.id,
+      user_id: run.user_id,
+      event_key: `listing:${ordinal}`,
+      event_type: "listing_extracted",
+      message: `${entry.business_name || entry.name || "Unnamed listing"}${entry.domain ? ` — ${entry.domain}` : " — no domain found"}`,
+      href: null,
+      page_number: pageNumber,
+      entry_ordinal: ordinal,
+    });
+    const hrefs = [...new Set([
+      entry.directory_href,
+      ...(entry.directory_hrefs ?? []),
+      ...(entry.intermediate_hrefs ?? []),
+    ].filter((href): href is string => typeof href === "string" && href.length > 0))];
+    hrefs.forEach((href, hrefIndex) => activityRows.push({
+      run_id: run.id,
+      user_id: run.user_id,
+      event_key: `href:${ordinal}:${hrefIndex}`,
+      event_type: "href_traversed",
+      message: `Traversed link for ${entry.business_name || entry.name || "listing"}.`,
+      href,
+      page_number: pageNumber,
+      entry_ordinal: ordinal,
+    }));
+  });
+  for (let activityOffset = 0; activityOffset < activityRows.length; activityOffset += 200) {
+    const { error: activityError } = await supabase.from("domain_parse_activity")
+      .upsert(activityRows.slice(activityOffset, activityOffset + 200), {
+        onConflict: "run_id,event_key",
+        ignoreDuplicates: true,
+      });
+    if (activityError) throw activityError;
   }
 
-  const { error: finishError } = await supabase.from("domain_parsing_runs").update({
-    status: "completed",
-    processed_listings: entries.length,
-    current_item: null,
-    completed_at: new Date().toISOString(),
+  const nextOffset = offset + chunk.length;
+  const lastEntry = extractedChunk[extractedChunk.length - 1]?.entry;
+  const runUpdate: Record<string, unknown> = {
+    processed_listings: nextOffset,
+    total_domains: run.total_domains + entriesToPersist.filter(({ entry, needsFiltering }) =>
+      needsFiltering && entry.domain !== null
+    ).length,
+    current_page: lastEntry?.source_page_number ?? null,
+    current_item: lastEntry?.business_name || lastEntry?.name || null,
     updated_at: new Date().toISOString(),
-    locked_until: null,
-    error: null,
-  }).eq("id", run.id);
-  if (finishError) throw finishError;
+  };
+  if (nextOffset < entries.length) {
+    runUpdate.status = "queued";
+    runUpdate.locked_until = null;
+  } else {
+    runUpdate.status = "completed";
+    runUpdate.current_item = null;
+    runUpdate.completed_at = new Date().toISOString();
+    runUpdate.locked_until = null;
+    runUpdate.error = null;
+  }
+  const { error: progressError } = await supabase.from("domain_parsing_runs").update(runUpdate).eq("id", run.id);
+  if (progressError) throw progressError;
+  if (nextOffset < entries.length) return;
+
   const { error: deletePreviewError } = await supabase.from("domain_parse_previews")
     .delete().eq("id", run.preview_id).eq("user_id", run.user_id);
   if (deletePreviewError) console.error("Could not remove completed directory preview:", deletePreviewError.message);
@@ -900,7 +1051,15 @@ Deno.serve(async (req: Request) => {
       if (settings?.maintenance_mode) return jsonResponse({ success: true, paused: true });
       const { data: runs, error: claimError } = await supabase.rpc("claim_due_domain_parsing_runs", { p_limit: 1 });
       if (claimError) throw claimError;
-      const run = (runs as Array<{ id: string; user_id: string; preview_id: string; processed_listings: number }> | null)?.[0];
+      const run = (runs as Array<{
+        id: string;
+        user_id: string;
+        preview_id: string;
+        source_type: string;
+        intent: string;
+        total_domains: number;
+        processed_listings: number;
+      }> | null)?.[0];
       if (!run) return jsonResponse({ success: true, processed: 0 });
       try {
         await processDirectoryParseRun(supabase, run);
@@ -981,7 +1140,7 @@ Deno.serve(async (req: Request) => {
         source_url: directory.source_url,
         source_type: directory.source_type,
         intent: directory.intent,
-        domains: directory.domains,
+        domains: directory.domains.map(storeDirectoryEntry),
       })
       .select("id")
       .single();
