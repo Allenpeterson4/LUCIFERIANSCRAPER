@@ -739,7 +739,6 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
         emails = [...new Set(rows.map((contact) => contact.email.toLowerCase()))];
         batchLabel = list.name;
       }
-      if (emails.length === 0) throw new Error("The selected audience has no saved email contacts.");
       onSendReminder({
         runId: `reminder-${reminderRun.id}-${reminderAudience}-${Date.now()}`,
         sourceRunId,
@@ -780,14 +779,11 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
     setError("");
     try {
       const rows = await fetchListContacts(list.id);
-      const emails = rows.filter((contact) => contact.last_sent_at && !contact.replied_at && !contact.suppressed_at)
-        .map((contact) => contact.email);
-      if (emails.length === 0) throw new Error("This list has no previously sent contacts without a reply.");
       onSendReminder({
         runId: list.id,
         sourceRunId: null,
         batchLabel: list.name,
-        emails,
+        emails: rows.map((contact) => contact.email),
       });
     } catch (actionError) {
       setError(actionError instanceof Error ? actionError.message : "Could not load reminder recipients.");

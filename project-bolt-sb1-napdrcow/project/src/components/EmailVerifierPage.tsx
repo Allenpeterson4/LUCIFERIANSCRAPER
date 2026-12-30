@@ -48,7 +48,7 @@ interface VerificationHistoryResult extends VerificationResult {
 }
 
 type VerificationStatus = VerificationResult["status"];
-type VerificationFilter = VerificationStatus | null;
+type VerificationFilter = VerificationStatus | "disposable" | "role_based" | null;
 
 interface DuplicateGroup {
   email: string;
@@ -154,10 +154,10 @@ function readVerificationHistorySnapshot(userId: string): { snapshot: Verificati
 }
 
 const resultLabels: Record<VerificationResult["status"], string> = {
-  mail_enabled: "Mail routing found",
+  mail_enabled: "MX records found",
   invalid: "Invalid",
   duplicate: "Duplicate",
-  check_failed: "Check failed",
+  check_failed: "Unknown / Retry",
 };
 
 const resultColors: Record<VerificationResult["status"], string> = {
@@ -166,6 +166,38 @@ const resultColors: Record<VerificationResult["status"], string> = {
   duplicate: "text-amber-700",
   check_failed: "text-neutral-700",
 };
+
+const verificationFlagLabels = {
+  disposable: "Disposable",
+  role_based: "Role-Based",
+} as const;
+
+function hasVerificationFlag(result: VerificationResult, flag: keyof typeof verificationFlagLabels): boolean {
+  const marker = flag === "disposable" ? "[Disposable]" : "[Role-Based]";
+  return result.reason?.includes(marker) ?? false;
+}
+
+function isRiskFlagged(result: VerificationResult): boolean {
+  return hasVerificationFlag(result, "disposable") || hasVerificationFlag(result, "role_based");
+}
+
+function matchesVerificationFilter(result: VerificationResult, filter: VerificationFilter): boolean {
+  if (!filter) return true;
+  if (filter === "disposable" || filter === "role_based") return hasVerificationFlag(result, filter);
+  return result.status === filter;
+}
+
+function verificationFilterLabel(filter: VerificationFilter): string {
+  if (!filter) return "All Results";
+  if (filter === "disposable" || filter === "role_based") return verificationFlagLabels[filter];
+  return resultLabels[filter];
+}
+
+function isEligibleForTransfer(result: VerificationResult): boolean {
+  return result.status === "mail_enabled" &&
+    !hasVerificationFlag(result, "disposable") &&
+    !hasVerificationFlag(result, "role_based");
+}
 
 function splitCandidates(value: string) {
   const extracted = extractEmailAddresses(value);
@@ -230,7 +262,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
   const [loadingRun, setLoadingRun] = useState<string | null>(null);
   const [reportBatch, setReportBatch] = useState<ScrapeCampaignBatch | null>(null);
   const [selectedResultIds, setSelectedResultIds] = useState<Set<string>>(new Set());
-  const [pendingDelete, setPendingDelete] = useState<{ status: "invalid" | "duplicate"; groupedIds: Record<string, string[]> } | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{ status: "invalid" | "duplicate" | "risky"; groupedIds: Record<string, string[]> } | null>(null);
   const [sendDialog, setSendDialog] = useState<{ emails: string[]; resultIds: string[]; batchLabel: string; runId: string } | null>(null);
   const [sendToNewList, setSendToNewList] = useState(false);
   const [sendListId, setSendListId] = useState("");
@@ -482,7 +514,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
         sourceRunId: null,
         recipientMode: "verified",
         batchLabel: batchLabel ?? `Verified addresses · ${new Date().toLocaleString()}`,
-        emails: combinedResults.filter((result) => result.status === "mail_enabled").map((result) => result.email),
+        emails: combinedResults.filter(isEligibleForTransfer).map((result) => result.email),
       };
       setReport({ validationMode: "domain_routing", results: combinedResults, summary: summarizeResults(combinedResults) });
       setReportBatch(verifiedBatch);
@@ -496,7 +528,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
           sourceRunId: null,
           recipientMode: "verified",
           batchLabel: batchLabel ?? `Verified addresses · ${new Date().toLocaleString()}`,
-          emails: combinedResults.filter((result) => result.status === "mail_enabled").map((result) => result.email),
+          emails: combinedResults.filter(isEligibleForTransfer).map((result) => result.email),
         };
         setReport({ validationMode: "domain_routing", results: combinedResults, summary: summarizeResults(combinedResults) });
         setReportBatch(partialBatch);
@@ -553,7 +585,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
     setLoadingRun(null);
   };
 
-  const selectHistoryStatus = async (runId: string, status: VerificationStatus) => {
+  const selectHistoryStatus = async (runId: string, status: VerificationFilter) => {
     setExpandedRun(runId);
     setHistoryFilter((current) => current === status && expandedRun === runId ? null : status);
     if (historyResults[runId]) return;
@@ -569,7 +601,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
   };
 
   const uniqueMailEnabledResults = (rows: VerificationResult[]) => [...new Map(
-    rows.filter((result) => result.status === "mail_enabled" && result.id)
+    rows.filter((result) => isEligibleForTransfer(result) && result.id)
       .map((result) => [result.email.trim().toLowerCase(), result]),
   ).values()];
 
@@ -578,7 +610,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
     setError("");
     const validResults = uniqueMailEnabledResults(report.results);
     if (validResults.length === 0) {
-      setError("This verification batch has no mail-enabled addresses to send.");
+      setError("This verification batch has no eligible MX-routed addresses to transfer.");
       return;
     }
     setSendDialog({
@@ -600,7 +632,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
       setHistoryResults((current) => ({ ...current, [run.id]: rows }));
       const validResults = uniqueMailEnabledResults(rows);
       if (validResults.length === 0) {
-        setHistoryError("This verification batch has no mail-enabled addresses to send.");
+        setHistoryError("This verification batch has no eligible MX-routed addresses to transfer.");
         return;
       }
       setSendDialog({
@@ -663,9 +695,9 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
     }
   };
 
-  const beginDeleteResults = (rows: VerificationResult[], status: "invalid" | "duplicate") => {
+  const beginDeleteResults = (rows: VerificationResult[], status: "invalid" | "duplicate" | "risky") => {
     const groupedIds: Record<string, string[]> = {};
-    rows.filter((result) => result.status === status && result.id && result.runId).forEach((result) => {
+    rows.filter((result) => (status === "risky" ? isRiskFlagged(result) : result.status === status) && result.id && result.runId).forEach((result) => {
       (groupedIds[result.runId!] ??= []).push(result.id!);
     });
     if (Object.values(groupedIds).every((ids) => ids.length === 0)) {
@@ -676,8 +708,20 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
     setError("");
   };
 
-  const applyDeletedResults = (deletedIds: string[], status: "invalid" | "duplicate", groupedIds: Record<string, string[]>) => {
+  const applyDeletedResults = (deletedIds: string[], status: "invalid" | "duplicate" | "risky", groupedIds: Record<string, string[]>) => {
     const deleted = new Set(deletedIds);
+    const deletedStatusCounts = new Map<string, Record<VerificationStatus, number>>();
+    for (const [runId, ids] of Object.entries(groupedIds)) {
+      const targetIds = new Set(ids);
+      const sourceRows = [
+        ...(historyResults[runId] ?? []),
+        ...(report?.results ?? []).filter((result) => result.runId === runId),
+      ];
+      const uniqueRows = new Map(sourceRows.filter((result) => result.id && targetIds.has(result.id)).map((result) => [result.id!, result]));
+      const counts: Record<VerificationStatus, number> = { mail_enabled: 0, invalid: 0, duplicate: 0, check_failed: 0 };
+      uniqueRows.forEach((result) => { counts[result.status] += 1; });
+      deletedStatusCounts.set(runId, counts);
+    }
     setReport((current) => current ? (() => {
       const results = current.results.filter((result) => !result.id || !deleted.has(result.id));
       return { ...current, results, summary: summarizeResults(results) };
@@ -689,11 +733,14 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
     setHistory((current) => current.map((run) => {
       const removed = groupedIds[run.id]?.length ?? 0;
       if (removed === 0) return run;
+      const removedCounts = deletedStatusCounts.get(run.id);
       return {
         ...run,
         total_processed: Math.max(0, run.total_processed - removed),
-        invalid_count: status === "invalid" ? Math.max(0, run.invalid_count - removed) : run.invalid_count,
-        duplicate_count: status === "duplicate" ? Math.max(0, run.duplicate_count - removed) : run.duplicate_count,
+        mail_enabled_count: Math.max(0, run.mail_enabled_count - (status === "risky" ? removedCounts?.mail_enabled ?? 0 : 0)),
+        invalid_count: Math.max(0, run.invalid_count - (status === "invalid" ? removed : status === "risky" ? removedCounts?.invalid ?? 0 : 0)),
+        duplicate_count: Math.max(0, run.duplicate_count - (status === "duplicate" ? removed : status === "risky" ? removedCounts?.duplicate ?? 0 : 0)),
+        check_failed_count: Math.max(0, run.check_failed_count - (status === "risky" ? removedCounts?.check_failed ?? 0 : 0)),
       };
     }));
   };
@@ -715,7 +762,8 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
       }
       applyDeletedResults(deletedIds, pendingDelete.status, pendingDelete.groupedIds);
       setSelectedResultIds(new Set());
-      setNotice(`Deleted ${deletedIds.length.toLocaleString()} ${pendingDelete.status === "invalid" ? "invalid" : "duplicate"} result${deletedIds.length === 1 ? "" : "s"}.`);
+      const deleteLabel = pendingDelete.status === "risky" ? "risk-flagged" : pendingDelete.status;
+      setNotice(`Deleted ${deletedIds.length.toLocaleString()} ${deleteLabel} result${deletedIds.length === 1 ? "" : "s"}.`);
       setPendingDelete(null);
       await loadHistory();
     } catch (deleteError) {
@@ -744,10 +792,8 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
       }
       const next = data.results[0];
       const retryAttempts = (result.retry_attempts ?? 0) + 1;
-      const status = next.status === "check_failed" && retryAttempts >= 3 ? "invalid" : next.status;
-      const reason = next.status === "check_failed" && retryAttempts >= 3
-        ? "No valid MX / DNS record could be confirmed after 3 verification attempts."
-        : next.reason;
+      const status = next.status;
+      const reason = next.reason;
       const { error: updateError } = await supabase.rpc("update_email_verification_result", {
         p_result_id: result.id,
         p_status: status,
@@ -772,7 +818,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
       ])));
       setHistory((current) => current.map((run) => run.id === result.runId ? {
         ...run,
-        check_failed_count: Math.max(0, run.check_failed_count - 1),
+        check_failed_count: Math.max(0, run.check_failed_count - (status === "check_failed" ? 0 : 1)),
         mail_enabled_count: run.mail_enabled_count + (status === "mail_enabled" ? 1 : 0),
         invalid_count: run.invalid_count + (status === "invalid" ? 1 : 0),
       } : run));
@@ -795,19 +841,24 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
   };
 
   const renderResultTable = (rows: VerificationResult[], filter: VerificationFilter) => {
-    const visibleRows = rows.filter((result) => filter === null || result.status === filter);
+    const visibleRows = rows.filter((result) => matchesVerificationFilter(result, filter));
     const duplicateGroups = filter === "duplicate" ? getDuplicateGroups(visibleRows) : [];
+    const riskCategoryFilter = filter === "disposable" || filter === "role_based";
     const deletableRows = visibleRows.filter((result) =>
-      result.status === "invalid" || result.status === "duplicate",
+      riskCategoryFilter ? isRiskFlagged(result) : result.status === "invalid" || result.status === "duplicate",
     );
     const selectedInvalidRows = visibleRows.filter((result) =>
       result.status === "invalid" && result.id && selectedResultIds.has(result.id),
     );
+    const selectedRiskRows = visibleRows.filter((result) =>
+      isRiskFlagged(result) && result.id && selectedResultIds.has(result.id),
+    );
     const canDeleteInvalid = filter === "invalid" && deletableRows.some((result) => result.id && result.runId);
     const canDeleteDuplicates = filter === "duplicate" && deletableRows.some((result) => result.id && result.runId);
+    const canDeleteRisky = riskCategoryFilter && deletableRows.some((result) => result.id && result.runId);
 
     return <>
-      {(canDeleteInvalid || canDeleteDuplicates) && <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
+      {(canDeleteInvalid || canDeleteDuplicates || canDeleteRisky) && <div className="mb-3 flex flex-wrap items-center justify-between gap-3 rounded-lg border border-neutral-200 bg-neutral-50 p-3">
         {canDeleteInvalid && <label className="inline-flex items-center gap-2 text-sm font-medium text-neutral-700">
           <input type="checkbox" checked={deletableRows.filter((result) => result.id).length > 0 && deletableRows.filter((result) => result.id).every((result) => selectedResultIds.has(result.id ?? ""))}
             onChange={(event) => {
@@ -830,12 +881,32 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
           disabled={mutatingResults} className="inline-flex min-h-9 items-center gap-2 rounded-lg bg-red-600 px-3 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50">
           <Trash2 size={15} />Delete Duplicate Emails
         </button>}
+        {canDeleteRisky && <>
+          <label className="inline-flex items-center gap-2 text-sm font-medium text-neutral-700">
+            <input type="checkbox" checked={deletableRows.filter((result) => result.id).length > 0 && deletableRows.filter((result) => result.id).every((result) => selectedResultIds.has(result.id ?? ""))}
+              onChange={(event) => {
+                const checked = event.currentTarget.checked;
+                setSelectedResultIds((current) => {
+                  const next = new Set(current);
+                  deletableRows.forEach((result) => result.id && (checked ? next.add(result.id) : next.delete(result.id)));
+                  return next;
+                });
+              }} />
+            Select All Flagged Emails
+          </label>
+          <button type="button"
+            onClick={() => beginDeleteResults(selectedRiskRows.length > 0 ? selectedRiskRows : deletableRows, "risky")}
+            disabled={mutatingResults || (selectedRiskRows.length === 0 && deletableRows.length === 0)}
+            className="inline-flex min-h-9 items-center gap-2 rounded-lg bg-red-600 px-3 py-2 text-sm font-semibold text-white hover:bg-red-700 disabled:opacity-50">
+            <Trash2 size={15} />{selectedRiskRows.length ? `Delete Selected Flagged (${selectedRiskRows.length})` : "Delete Flagged Emails"}
+          </button>
+        </>}
       </div>}
       <div className="overflow-x-auto rounded-lg border border-neutral-200 bg-white">
         <table className="w-full min-w-[520px] text-left text-sm">
           <thead className="bg-neutral-50 text-neutral-500"><tr>
-            {filter === "invalid" && <th className="w-10 p-3"><span className="sr-only">Select</span></th>}
-            <th className="p-3">Address{filter ? ` · ${resultLabels[filter]}` : ""}</th>
+            {(filter === "invalid" || riskCategoryFilter) && <th className="w-10 p-3"><span className="sr-only">Select</span></th>}
+            <th className="p-3">Address{filter ? ` · ${verificationFilterLabel(filter)}` : ""}</th>
             <th className="p-3">Result</th><th className="p-3">Details</th>
             {filter === "check_failed" && <th className="p-3">Action</th>}
           </tr></thead>
@@ -845,27 +916,34 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
               <td className="whitespace-nowrap p-3 text-xs font-medium text-amber-700">Duplicate</td>
               <td className="p-3 text-xs text-neutral-600">{group.results.length} duplicate{group.results.length === 1 ? "" : "s"}</td>
             </tr>) : visibleRows.map((result, index) => <tr key={result.id ?? `${result.email}-${index}`}>
-              {filter === "invalid" && <td className="p-3">
+              {(filter === "invalid" || riskCategoryFilter) && <td className="p-3">
                 <input type="checkbox" aria-label={`Select ${result.email}`}
                   checked={Boolean(result.id && selectedResultIds.has(result.id))}
                   disabled={!result.id}
                   onChange={() => result.id && toggleResultSelection(result.id)} />
               </td>}
               <td className="break-all p-3 font-mono text-xs">{result.email}</td>
-              <td className={`whitespace-nowrap p-3 text-xs font-medium ${resultColors[result.status]}`}>{resultLabels[result.status]}</td>
+              <td className="p-3">
+                <span className={`whitespace-nowrap text-xs font-medium ${resultColors[result.status]}`}>{resultLabels[result.status]}</span>
+                <span className="mt-1 flex flex-wrap gap-1">
+                  {hasVerificationFlag(result, "disposable") && <span className="rounded-full bg-amber-100 px-2 py-0.5 text-[10px] font-medium text-amber-800">Disposable</span>}
+                  {hasVerificationFlag(result, "role_based") && <span className="rounded-full bg-orange-100 px-2 py-0.5 text-[10px] font-medium text-orange-800">Role-Based</span>}
+                </span>
+              </td>
               <td className="p-3 text-xs text-neutral-500">{result.reason ?? "Domain mail routing found."}{result.retry_attempts ? ` · ${result.retry_attempts} retry attempt${result.retry_attempts === 1 ? "" : "s"}` : ""}</td>
               {filter === "check_failed" && <td className="p-3">
                 <button type="button" onClick={() => void retryVerification(result)}
-                  disabled={!result.id || !result.runId || loadingRun === result.id}
+                  disabled={!result.id || !result.runId || loadingRun === result.id || (result.retry_attempts ?? 0) >= 3}
+                  title={(result.retry_attempts ?? 0) >= 3 ? "Retry limit reached; this result remains unknown." : "Retry the DNS mail-routing check."}
                   className="inline-flex min-h-9 items-center gap-2 rounded-lg border border-primary-200 px-3 py-1.5 text-xs font-semibold text-primary-700 hover:bg-primary-50 disabled:opacity-50">
                   {loadingRun === result.id ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
-                  Re-verify
+                  {(result.retry_attempts ?? 0) >= 3 ? "Retry limit reached" : "Re-verify"}
                 </button>
               </td>}
             </tr>)}
             {(filter === "duplicate" ? duplicateGroups.length : visibleRows.length) === 0 &&
-              <tr><td colSpan={filter === "invalid" ? 4 : filter === "check_failed" ? 4 : 3} className="p-5 text-center text-sm text-neutral-500">
-                {filter ? `No ${resultLabels[filter].toLowerCase()} results were found in this run.` : "No verification results are available."}
+              <tr><td colSpan={filter === "invalid" || riskCategoryFilter ? 4 : filter === "check_failed" ? 4 : 3} className="p-5 text-center text-sm text-neutral-500">
+                {filter ? `No ${verificationFilterLabel(filter).toLowerCase()} results were found in this run.` : "No verification results are available."}
               </td></tr>}
           </tbody>
         </table>
@@ -881,10 +959,8 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
     setNotice("");
   };
 
-  const visibleReportResults = report?.results.filter((result) =>
-    reportFilter === null || result.status === reportFilter,
-  ) ?? [];
-  const reportFilterLabel = reportFilter ? resultLabels[reportFilter] : "All Results";
+  const visibleReportResults = report?.results.filter((result) => matchesVerificationFilter(result, reportFilter)) ?? [];
+  const reportFilterLabel = verificationFilterLabel(reportFilter);
   const previewEmailCount = extractEmailAddresses(input).length;
 
   return (
@@ -893,10 +969,10 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
         <div>
           <p className="mb-2 text-xs uppercase tracking-wider text-neutral-500">Contact quality</p>
           <h1 className="mb-2 text-3xl font-bold">Email Verifier</h1>
-          <p className="max-w-2xl text-neutral-600">Check address formatting and domain mail-routing records; choose explicitly when to add verified addresses to a saved list.</p>
+          <p className="max-w-2xl text-neutral-600">Check address formatting, domain mail routing, and common mailbox risk signals before choosing whether to use an address.</p>
         </div>
         <div className="flex items-center gap-2 rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm text-neutral-600">
-          <ShieldCheck size={17} className="text-primary-700" /> Checks do not send email
+          <ShieldCheck size={17} className="text-primary-700" /> DNS/MX only · no email sent
         </div>
       </header>
 
@@ -969,14 +1045,14 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
           {notice && <p role="status" className="rounded-lg border border-green-300 bg-green-50 p-3 text-sm text-green-800">{notice}</p>}
 
           <button onClick={() => void verify()} disabled={busy || loadingList || importingFiles || !input.trim()} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50">
-            {busy ? <Loader2 size={17} className="animate-spin" /> : <BadgeCheck size={17} />}Check address and mail domain
+            {busy ? <Loader2 size={17} className="animate-spin" /> : <BadgeCheck size={17} />}Check address and domain signals
           </button>
         </div>
 
         <aside className="h-fit rounded-lg border border-amber-200 bg-amber-50 p-5">
           <h2 className="text-sm font-semibold text-amber-950">Scope of this check</h2>
-          <p className="mt-2 text-sm text-amber-900">Results check syntax, duplicates, and DNS mail-routing records. A mail-enabled domain does not prove that a specific mailbox exists or can receive messages; this check does not contact mail servers or send email.</p>
-          <p className="mt-3 text-sm text-amber-900">Use addresses only when you have permission to contact them. A check does not change saved lists or send email; list additions require a separate confirmation.</p>
+          <p className="mt-2 text-sm text-amber-900">Checks include syntax, duplicates, DNS/MX mail routing, common disposable-domain matches, and role-based mailbox prefixes. The MX result is domain-level only: no SMTP mailbox handshake, catch-all test, or email delivery is attempted.</p>
+          <p className="mt-3 text-sm text-amber-900">Disposable and role-based tags are heuristic; this check does not identify spam traps or prove an individual mailbox exists or can receive messages. Use addresses only when you have permission to contact them. List additions require a separate confirmation.</p>
         </aside>
       </section>
 
@@ -984,7 +1060,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
         {onSendMessage && reportBatch && reportBatch.emails.length > 0 && <div className="mb-4 flex flex-col gap-3 rounded-xl border border-primary-200 bg-primary-50 p-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
             <p className="font-semibold text-primary-950">Ready for messaging</p>
-            <p className="mt-1 text-sm text-primary-800">{reportBatch.emails.length.toLocaleString()} mail-enabled addresses from {reportBatch.batchLabel}.</p>
+            <p className="mt-1 text-sm text-primary-800">{reportBatch.emails.length.toLocaleString()} MX-routed, unflagged addresses from {reportBatch.batchLabel}.</p>
           </div>
           <button onClick={openReportSendDialog} className="inline-flex min-h-11 items-center justify-center gap-2 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-semibold text-white transition hover:bg-primary-700">
             <Send size={16} />Send a Message
@@ -995,7 +1071,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
             <p className="text-xs text-neutral-500">Processed</p><p className="mt-1 text-xl font-semibold">{report.summary.totalProcessed.toLocaleString()}</p>
           </div>
           {VERIFICATION_STATUSES.map((status) => {
-            const label = status === "mail_enabled" ? "Valid / Mail-Enabled Emails" : resultLabels[status];
+            const label = status === "mail_enabled" ? "MX Records Found" : resultLabels[status];
             const count = status === "mail_enabled" ? report.summary.mailEnabledCount
               : status === "invalid" ? report.summary.invalidCount
                 : status === "duplicate" ? report.summary.duplicateCount : report.summary.checkFailedCount;
@@ -1010,25 +1086,40 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
               <p className={`mt-1 text-xl font-semibold ${colors[2]}`}>{count.toLocaleString()}</p>
             </button>;
           })}
+          {(["disposable", "role_based"] as const).map((flag) => {
+            const count = report.results.filter((result) => hasVerificationFlag(result, flag)).length;
+            const selected = reportFilter === flag;
+            const colors = flag === "disposable"
+              ? ["border-amber-400 bg-amber-100", "border-neutral-200 bg-white hover:border-amber-300 hover:bg-amber-50", "text-amber-800"]
+              : ["border-orange-400 bg-orange-100", "border-neutral-200 bg-white hover:border-orange-300 hover:bg-orange-50", "text-orange-800"];
+            return <button key={flag} type="button" aria-pressed={selected}
+              onClick={() => setReportFilter((current) => current === flag ? null : flag)}
+              className={`rounded-lg border p-4 text-left transition-colors focus:outline-none focus:ring-2 focus:ring-primary-500 ${selected ? colors[0] : colors[1]}`}>
+              <p className={`text-xs font-medium ${colors[2]}`}>{verificationFlagLabels[flag]} · View list</p>
+              <p className={`mt-1 text-xl font-semibold ${colors[2]}`}>{count.toLocaleString()}</p>
+            </button>;
+          })}
         </div>
         {reportFilter && <div className="mb-3 flex flex-col gap-3 rounded-xl border border-neutral-200 bg-neutral-50 p-4 sm:flex-row sm:items-center sm:justify-between">
           <div>
-            <p className="font-semibold text-neutral-900">{reportFilter === "mail_enabled" ? "Valid / Mail-Enabled Emails" : reportFilterLabel} <span className="text-neutral-500">({visibleReportResults.length.toLocaleString()})</span></p>
+            <p className="font-semibold text-neutral-900">{reportFilter === "mail_enabled" ? "MX Records Found" : reportFilterLabel} <span className="text-neutral-500">({visibleReportResults.length.toLocaleString()})</span></p>
             <p className="mt-1 text-sm text-neutral-600">
               {reportFilter === "mail_enabled"
-                ? "Only addresses whose domains have mail-routing records are included."
+                ? "These domains have mail-routing records; individual mailboxes have not been verified."
+                : reportFilter === "disposable" || reportFilter === "role_based"
+                  ? "These addresses are flagged for review and are excluded from the default transfer selection."
                 : "This view contains only addresses with the selected verification status."}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
             <button type="button" onClick={() => setReportFilter(null)} className="inline-flex min-h-10 items-center justify-center rounded-lg border border-neutral-300 bg-white px-3 py-2 text-sm font-medium text-neutral-700 hover:bg-neutral-100">Show all results</button>
-            {onSendMessage && <button
+            {onSendMessage && reportFilter === "mail_enabled" && <button
               type="button"
               onClick={openReportSendDialog}
               disabled={!reportBatch || reportBatch.emails.length === 0}
               className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-primary-600 px-4 py-2 text-sm font-semibold text-white transition hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
             >
-              <Send size={16} />Add Valid Emails to a List
+              <Send size={16} />Add Eligible Emails to a List
             </button>}
           </div>
         </div>}
@@ -1075,7 +1166,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
                         type="button"
                         onClick={() => void openHistorySendDialog(run)}
                         disabled={loadingRun !== null || run.mail_enabled_count === 0}
-                        title={run.mail_enabled_count === 0 ? "This batch has no mail-enabled addresses." : "Add verified addresses to an email list"}
+                        title={run.mail_enabled_count === 0 ? "This batch has no MX-routed addresses." : "Transfer eligible addresses to an email list"}
                         className="inline-flex min-h-10 w-full items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-sm font-semibold text-white transition hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50 sm:w-auto"
                       >
                         {loadingRun === run.id ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}
@@ -1096,9 +1187,19 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
                           onClick={() => void selectHistoryStatus(run.id, status)}
                           disabled={loadingRun !== null && loadingRun !== run.id}
                           className={`rounded-full px-2.5 py-1 text-xs font-medium transition ${colors} ${active ? "ring-2 ring-primary-500 ring-offset-1" : ""}`}>
-                          {status === "mail_enabled" ? "Valid" : resultLabels[status]} · {count.toLocaleString()}
+                          {status === "mail_enabled" ? "MX found" : resultLabels[status]} · {count.toLocaleString()}
                         </button>;
                       })}
+                        {isExpanded && (historyResults[run.id] ?? []).length > 0 && (["disposable", "role_based"] as const).map((flag) => {
+                          const count = (historyResults[run.id] ?? []).filter((result) => hasVerificationFlag(result, flag)).length;
+                          if (count === 0) return null;
+                          return <button key={flag} type="button" aria-pressed={historyFilter === flag}
+                            onClick={() => void selectHistoryStatus(run.id, flag)}
+                            disabled={loadingRun !== null && loadingRun !== run.id}
+                            className={`rounded-full px-2.5 py-1 text-xs font-medium text-amber-800 bg-amber-50 hover:bg-amber-100 ${historyFilter === flag ? "ring-2 ring-primary-500 ring-offset-1" : ""}`}>
+                            {verificationFlagLabels[flag]} · {count.toLocaleString()}
+                          </button>;
+                        })}
                       {isExpanded && <button type="button" onClick={() => setHistoryFilter(null)}
                         className="rounded-full border border-neutral-200 px-2.5 py-1 text-xs font-medium text-neutral-600 hover:bg-neutral-50">
                         All results
@@ -1119,13 +1220,13 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
         <section role="dialog" aria-modal="true" aria-labelledby="verified-list-dialog-title" className="w-full max-w-lg rounded-2xl border border-neutral-200 bg-white p-6 shadow-xl">
           <div className="flex items-start justify-between gap-4">
             <div>
-              <h2 id="verified-list-dialog-title" className="text-lg font-semibold text-neutral-900">Add verified emails to a list</h2>
-              <p className="mt-1 text-sm text-neutral-600">Only unique, mail-enabled addresses will be saved and opened in the message composer.</p>
+              <h2 id="verified-list-dialog-title" className="text-lg font-semibold text-neutral-900">Transfer eligible emails to a list</h2>
+              <p className="mt-1 text-sm text-neutral-600">Only unique addresses with MX records and without disposable or role-based flags are included. MX records do not confirm mailbox existence.</p>
             </div>
             <button type="button" onClick={() => setSendDialog(null)} aria-label="Close" className="rounded-lg p-1 text-neutral-500 hover:bg-neutral-100"><X size={18} /></button>
           </div>
           <div className="mt-5 rounded-xl border border-green-200 bg-green-50 p-4">
-            <p className="text-sm font-medium text-green-900">{sendDialog.emails.length.toLocaleString()} valid, unique emails</p>
+            <p className="text-sm font-medium text-green-900">{sendDialog.emails.length.toLocaleString()} unique, MX-routed, unflagged addresses</p>
             <p className="mt-1 text-xs text-green-800">{sendDialog.batchLabel}</p>
           </div>
           <div className="mt-5 flex gap-2">
@@ -1168,7 +1269,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
       {pendingDelete && <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" role="presentation">
         <section role="alertdialog" aria-modal="true" aria-labelledby="delete-results-title" className="w-full max-w-md rounded-2xl border border-neutral-200 bg-white p-6 shadow-xl">
           <h2 id="delete-results-title" className="text-lg font-semibold text-neutral-900">
-            Delete {pendingDelete.status === "invalid" ? "invalid" : "duplicate"} email results?
+            Delete {pendingDelete.status === "risky" ? "risk-flagged" : pendingDelete.status} email results?
           </h2>
           <p className="mt-2 text-sm text-neutral-600">
             {Object.values(pendingDelete.groupedIds).reduce((total, ids) => total + ids.length, 0).toLocaleString()} result records will be permanently removed from this verification history. Related run counts will be updated.

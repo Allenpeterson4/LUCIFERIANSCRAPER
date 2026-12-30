@@ -65,18 +65,27 @@ Deno.serve(async (req: Request) => {
 
     const apiKey = await getSearchSecret("google_maps_api_key", "GOOGLE_MAPS_API_KEY");
     if (!apiKey) return jsonResponse({ error: "Set GOOGLE_MAPS_API_KEY as a Supabase function secret." }, 503);
-    const response = await fetch("https://places.googleapis.com/v1/places:searchText", {
-      method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "X-Goog-Api-Key": apiKey,
-        "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.websiteUri,places.location,places.editorialSummary,places.primaryTypeDisplayName,places.types",
-      },
-      body: JSON.stringify({ textQuery: query, pageSize: 15 }),
-    });
-    if (!response.ok) return jsonResponse({ error: `Google Places search returned ${response.status}.` }, 502);
-    const data = await response.json();
-    const results = (data.places ?? []).map((place: Record<string, unknown>) => {
+    const places: Record<string, unknown>[] = [];
+    let pageToken: string | undefined;
+    for (let page = 0; page < 3; page += 1) {
+      const response = await fetch("https://places.googleapis.com/v1/places:searchText", {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "X-Goog-Api-Key": apiKey,
+          "X-Goog-FieldMask": "places.id,places.displayName,places.formattedAddress,places.websiteUri,places.location,places.editorialSummary,places.primaryTypeDisplayName,places.types,nextPageToken",
+        },
+        body: JSON.stringify({ textQuery: query, pageSize: 20, ...(pageToken ? { pageToken } : {}) }),
+      });
+      if (!response.ok) return jsonResponse({ error: `Google Places search returned ${response.status}.` }, 502);
+      const data = await response.json();
+      places.push(...((data.places ?? []) as Record<string, unknown>[]));
+      pageToken = typeof data.nextPageToken === "string" ? data.nextPageToken : undefined;
+      if (!pageToken) break;
+    }
+
+    const uniquePlaces = [...new Map(places.map((place) => [place.id, place])).values()];
+    const results = uniquePlaces.map((place: Record<string, unknown>) => {
       const displayName = place.displayName as { text?: string } | undefined;
       const editorialSummary = place.editorialSummary as { text?: string } | undefined;
       const primaryType = place.primaryTypeDisplayName as { text?: string } | undefined;

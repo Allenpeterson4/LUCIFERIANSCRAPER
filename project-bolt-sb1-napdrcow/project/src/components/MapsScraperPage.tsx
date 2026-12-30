@@ -1,10 +1,9 @@
-import { useEffect, useState } from "react";
-import { ExternalLink, Globe, Loader2, MapPin, Search } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { ChevronDown, ChevronLeft, ChevronUp, ExternalLink, Globe, History, Loader2, MapPin, Search, X } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { scrapeDomains } from "@/lib/scrape";
 import { HistoryView } from "@/components/HistoryView";
-import { BrandMark } from "@/components/BrandMark";
 import type { CompanyRecord, ScrapeCampaignBatch } from "@/lib/types";
 
 interface PlaceResult extends CompanyRecord {
@@ -15,7 +14,57 @@ interface PlaceResult extends CompanyRecord {
   location?: { latitude: number; longitude: number };
 }
 
-export function MapsScraperPage({ onSendCampaign }: { onSendCampaign?: (batch: ScrapeCampaignBatch) => void }) {
+interface SearchHistoryEntry {
+  id: string;
+  query: string;
+}
+
+const SEARCH_HISTORY_CACHE_VERSION = 1;
+
+function searchHistoryStorageKey(userId: string): string {
+  return `netvantage-maps-search-history-v${SEARCH_HISTORY_CACHE_VERSION}:${userId}`;
+}
+
+function getPlaceDomain(website: string | null): string | null {
+  if (!website) return null;
+  try {
+    const url = new URL(website);
+    if (!["http:", "https:"].includes(url.protocol)) return null;
+    const domain = url.hostname.toLowerCase().replace(/^www\./, "");
+    return domain.includes(".") ? domain : null;
+  } catch {
+    return null;
+  }
+}
+
+function readSearchHistory(userId: string): { history: SearchHistoryEntry[]; error: string | null } {
+  try {
+    const stored = localStorage.getItem(searchHistoryStorageKey(userId));
+    if (!stored) return { history: [], error: null };
+    const parsed: unknown = JSON.parse(stored);
+    if (!Array.isArray(parsed)) return { history: [], error: "Saved Maps search history was invalid and will be refreshed." };
+    const history = parsed.filter((item): item is SearchHistoryEntry =>
+      typeof item === "object" &&
+      item !== null &&
+      typeof (item as SearchHistoryEntry).id === "string" &&
+      typeof (item as SearchHistoryEntry).query === "string"
+    );
+    if (history.length !== parsed.length) return { history: [], error: "Saved Maps search history was invalid and will be refreshed." };
+    return { history, error: null };
+  } catch (error) {
+    return {
+      history: [],
+      error: error instanceof Error ? `Could not read saved Maps search history: ${error.message}` : "Could not read saved Maps search history.",
+    };
+  }
+}
+
+interface MapsScraperPageProps {
+  onSendCampaign?: (batch: ScrapeCampaignBatch) => void;
+  onSendDomainsToScraper?: (domains: string[]) => void;
+}
+
+export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: MapsScraperPageProps) {
   const { user, session } = useAuth();
   const [query, setQuery] = useState("");
   const [resultsQuery, setResultsQuery] = useState("");
@@ -23,34 +72,78 @@ export function MapsScraperPage({ onSendCampaign }: { onSendCampaign?: (batch: S
   const [selectedPlace, setSelectedPlace] = useState<PlaceResult | null>(null);
   const [loading, setLoading] = useState(false);
   const [scraping, setScraping] = useState<string | null>(null);
+  const [bulkScraping, setBulkScraping] = useState(false);
+  const [showAllPlaces, setShowAllPlaces] = useState(false);
   const [error, setError] = useState("");
   const [scrapeMessage, setScrapeMessage] = useState("");
-  const [history, setHistory] = useState<Array<{ id: string; query: string }>>([]);
+  const cachedSearchHistory = useMemo(
+    () => user?.id ? readSearchHistory(user.id) : { history: [], error: null },
+    [user?.id],
+  );
+  const [history, setHistory] = useState<SearchHistoryEntry[]>(cachedSearchHistory.history);
+  const [historyOwnerId, setHistoryOwnerId] = useState(user?.id ?? null);
+  const visibleHistory = historyOwnerId === (user?.id ?? null) ? history : cachedSearchHistory.history;
+  const [historyError, setHistoryError] = useState("");
   const [scrapeHistoryOpen, setScrapeHistoryOpen] = useState(false);
+  const [searchHistoryOpen, setSearchHistoryOpen] = useState(true);
+  const [resultsOpen, setResultsOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(true);
+  const scrapeHistorySectionRef = useRef<HTMLElement>(null);
   const embedKey = import.meta.env.VITE_GOOGLE_MAPS_EMBED_KEY as string | undefined;
 
-  const loadHistory = async () => {
-    const { data } = await supabase.from("discovery_searches").select("id,query")
-      .eq("provider", "places").order("created_at", { ascending: false }).limit(6);
-    setHistory(data ?? []);
-  };
+  const loadHistory = useCallback(async () => {
+    if (!user?.id) return;
+    const { data, error: loadError } = await supabase.from("discovery_searches").select("id,query")
+      .eq("user_id", user.id)
+      .eq("provider", "places")
+      .order("created_at", { ascending: false })
+      .limit(6);
+    if (loadError) {
+      setHistoryError(`Could not load Maps search history: ${loadError.message}`);
+      return;
+    }
+    const nextHistory = (data ?? []) as SearchHistoryEntry[];
+    setHistory(nextHistory);
+    setHistoryOwnerId(user.id);
+    setHistoryError("");
+    try {
+      localStorage.setItem(searchHistoryStorageKey(user.id), JSON.stringify(nextHistory));
+    } catch (cacheError) {
+      setHistoryError(cacheError instanceof Error
+        ? `Search history loaded, but could not be cached for immediate display: ${cacheError.message}`
+        : "Search history loaded, but could not be cached for immediate display.");
+    }
+  }, [user?.id]);
 
-  useEffect(() => { void loadHistory(); }, []);
+  useEffect(() => {
+    if (!user?.id) {
+      setHistory([]);
+      setHistoryOwnerId(null);
+      return;
+    }
+    setHistory(cachedSearchHistory.history);
+    setHistoryOwnerId(user.id);
+    setHistoryError(cachedSearchHistory.error ?? "");
+    void loadHistory();
+  }, [cachedSearchHistory, loadHistory, user?.id]);
 
   useEffect(() => {
     if (scrapeHistoryOpen) {
-      document.getElementById("maps-scrape-history")?.scrollIntoView({ behavior: "smooth", block: "start" });
+      scrapeHistorySectionRef.current?.scrollIntoView({ behavior: "smooth", block: "start" });
     }
   }, [scrapeHistoryOpen]);
 
   const search = async (value = query) => {
     const normalized = value.trim();
     if (!normalized) return;
+    setPanelOpen(true);
+    setResultsOpen(true);
     setResultsQuery(normalized);
     setLoading(true);
     setError("");
     setScrapeMessage("");
     setPlaces([]);
+    setShowAllPlaces(false);
     const { data, error: invokeError } = await supabase.functions.invoke("discovery-search", {
       body: { provider: "places", query: normalized },
     });
@@ -63,17 +156,19 @@ export function MapsScraperPage({ onSendCampaign }: { onSendCampaign?: (batch: S
     setPlaces(found);
     setSelectedPlace(found[0] ?? null);
     if (user) {
-      await supabase.from("discovery_searches").insert({ user_id: user.id, provider: "places", query: normalized, result_count: found.length });
-      await loadHistory();
+      const { error: saveError } = await supabase.from("discovery_searches")
+        .insert({ user_id: user.id, provider: "places", query: normalized, result_count: found.length });
+      if (saveError) setHistoryError(`Search completed, but could not save this query: ${saveError.message}`);
+      else await loadHistory();
     }
   };
 
   const scrapePlace = async (place: PlaceResult) => {
-    if (!session || !place.website) return;
+    const domain = getPlaceDomain(place.website);
+    if (!session || !domain) return;
     setScraping(place.id);
     setScrapeMessage("");
     try {
-      const domain = new URL(place.website).hostname;
       const queued = await scrapeDomains([domain], session.access_token, {
         sourceType: "maps",
         sourceQuery: resultsQuery,
@@ -82,10 +177,54 @@ export function MapsScraperPage({ onSendCampaign }: { onSendCampaign?: (batch: S
       window.dispatchEvent(new Event("credits-updated"));
       setScrapeMessage(`${place.name}: ${queued.total_domains} domain${queued.total_domains === 1 ? "" : "s"} queued on the server. Progress and results will appear in Maps scrape history.`);
       setScrapeHistoryOpen(true);
+      setPanelOpen(true);
     } catch (scrapeError) {
       setScrapeMessage(scrapeError instanceof Error ? scrapeError.message : "Could not scrape this website.");
     }
     setScraping(null);
+  };
+
+  const scrapeAllPlaces = async () => {
+    if (!session || bulkScraping || places.length === 0) return;
+    const businessesWithDomains = places.flatMap((place) => {
+      const domain = getPlaceDomain(place.website);
+      return domain ? [domain] : [];
+    });
+    const noOfficialDomainCount = places.length - businessesWithDomains.length;
+    if (businessesWithDomains.length === 0) {
+      setScrapeMessage(`No websites were listed for these ${places.length} businesses.`);
+      return;
+    }
+
+    const uniqueDomainCount = new Set(businessesWithDomains).size;
+    const batchLabel = `maps-bulk:v1:${places.length}:${noOfficialDomainCount}:${businessesWithDomains.length}:${uniqueDomainCount}|${resultsQuery.slice(0, 55)}`;
+    setBulkScraping(true);
+    setScrapeMessage("");
+    try {
+      const queued = await scrapeDomains(businessesWithDomains, session.access_token, {
+        sourceType: "maps",
+        sourceQuery: resultsQuery,
+        batchLabel,
+      });
+      window.dispatchEvent(new Event("credits-updated"));
+      setScrapeMessage(
+        `Queued ${queued.valid_domains} website${queued.valid_domains === 1 ? "" : "s"} from ${places.length} businesses. ${noOfficialDomainCount} had no official website listed; progress and results are in Maps Scrape History.`,
+      );
+      setScrapeHistoryOpen(true);
+      setPanelOpen(true);
+    } catch (scrapeError) {
+      setScrapeMessage(scrapeError instanceof Error ? scrapeError.message : "Could not queue these websites for scraping.");
+    } finally {
+      setBulkScraping(false);
+    }
+  };
+
+  const reopenScrapedArea = (areaQuery: string) => {
+    setQuery(areaQuery);
+    setSelectedPlace(null);
+    setPanelOpen(true);
+    window.scrollTo({ top: 0, behavior: "smooth" });
+    void search(areaQuery);
   };
 
   const mapQuery = selectedPlace?.location
@@ -99,51 +238,206 @@ export function MapsScraperPage({ onSendCampaign }: { onSendCampaign?: (batch: S
     : isWorldView
       ? "https://maps.google.com/maps?q=World&z=2&output=embed"
       : `https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&z=12&output=embed`;
+  const displayedPlaces = showAllPlaces ? places : places.slice(0, 5);
 
   return (
-    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
-      <header className="mb-7"><p className="text-xs uppercase tracking-wider text-neutral-500 mb-2">Discovery</p><div className="flex flex-wrap items-center justify-between gap-3"><h1 className="text-3xl font-bold">Maps scraper</h1><button onClick={() => setScrapeHistoryOpen((open) => !open)} className="px-3 py-2 border border-neutral-200 rounded-lg text-sm font-medium">{scrapeHistoryOpen ? "Hide Maps history" : "Maps scrape history"}</button></div><p className="text-neutral-600 mt-2">Find local businesses, review their websites, and scrape a selected result.</p></header>
-      {error && <div role="alert" className="mb-5 p-4 border border-amber-300 bg-amber-50 rounded-lg text-sm text-amber-950"><p className="font-semibold mb-1">Maps search isn’t configured</p><p>{error}</p><p className="mt-2 text-xs">Configure GOOGLE_MAPS_API_KEY as a Supabase function secret and deploy the discovery-search function.</p></div>}
-      {scrapeMessage && <p role="status" className="mb-5 p-3 border border-neutral-200 rounded-lg text-sm">{scrapeMessage}</p>}
-      {scraping && <div role="status" aria-live="polite" className="mb-5 flex items-center gap-3 rounded-xl border border-primary-200 bg-primary-50/60 px-4 py-3">
-        <BrandMark markClassName="h-8 w-8" nameClassName="sr-only" />
-        <div className="min-w-0"><p className="text-sm font-semibold text-neutral-800">NetVantage is starting email scraping</p><p className="truncate text-xs text-primary-700">{places.find((place) => place.id === scraping)?.domain}</p></div>
-      </div>}
+    <div className="maps-scraper-page w-full">
+      <div className="relative isolate h-[calc(100vh-4rem)] min-h-[360px] w-full overflow-hidden bg-neutral-100" style={{ height: "calc(100dvh - 4rem)" }}>
+      <iframe
+        title={isWorldView ? "World map" : "Google Maps search results"}
+        src={mapSrc}
+        className="absolute inset-0 h-full w-full border-0"
+        loading="lazy"
+        referrerPolicy="no-referrer-when-downgrade"
+      />
 
-      <section className="grid gap-5 lg:grid-cols-[minmax(320px,0.78fr)_minmax(0,1.22fr)] lg:items-stretch">
-        <div className="min-w-0 space-y-3">
-          <form onSubmit={(event) => { event.preventDefault(); void search(); }} className="flex gap-2 rounded-lg border border-neutral-200 bg-white p-2">
-            <MapPin size={19} className="ml-2 self-center text-neutral-400" /><input value={query} onChange={(event) => setQuery(event.target.value)} maxLength={200} placeholder="Business type and location, e.g. bookstores in Lagos" className="min-w-0 flex-1 py-2 text-sm outline-none" />
-            <button disabled={loading || !query.trim()} className="inline-flex shrink-0 items-center gap-2 rounded-md bg-primary-600 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">{loading ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}Search</button>
-          </form>
-          {history.length > 0 && <aside className="flex flex-wrap items-center gap-2"><h2 className="mr-1 text-xs font-semibold text-neutral-500">Recent searches</h2>{history.map((item) => <button key={item.id} onClick={() => { setQuery(item.query); void search(item.query); }} className="max-w-full truncate rounded-full border border-neutral-200 bg-white px-3 py-1.5 text-xs text-neutral-600">{item.query}</button>)}</aside>}
-          {loading && <div className="py-16 text-center text-neutral-500"><Loader2 className="animate-spin mx-auto mb-2" size={22} />Searching places</div>}
-          {!loading && <div className="space-y-3 lg:max-h-[calc(100vh-13rem)] lg:overflow-y-auto lg:pr-2">{places.map((place) => <article key={place.id} className={`border rounded-lg bg-white p-4 transition-colors ${selectedPlace?.id === place.id ? "border-primary-500" : "border-neutral-200"}`}>
-            <button onClick={() => setSelectedPlace(place)} className="w-full text-left">
-              <span className="block text-[10px] font-semibold uppercase text-neutral-500">Business Name</span>
-              <span className="block font-medium">{place.business_name}</span>
-              <span className="mt-2 block text-[10px] font-semibold uppercase text-neutral-500">Domain</span>
-              <span className="block truncate font-mono text-xs text-neutral-700">{place.domain || "Not listed"}</span>
-              <span className="mt-2 block text-[10px] font-semibold uppercase text-neutral-500">Core services</span>
-              <span className="block text-sm text-neutral-600">{place.service_summary}</span>
-              <span className="mt-2 block text-xs text-neutral-500">{place.address}</span>
+      <div className="absolute left-3 right-3 top-3 z-30 flex gap-2 sm:left-4 sm:right-4 lg:right-auto lg:w-[min(42rem,calc(100vw-2rem))]">
+        <form
+          onSubmit={(event) => { event.preventDefault(); void search(); }}
+          role="search"
+          aria-label="Search places on the map"
+          className="flex min-w-0 flex-1 items-center gap-1 rounded-xl border border-neutral-200 bg-white px-2 py-1.5 text-neutral-800 shadow-lg ring-1 ring-black/5 transition focus-within:ring-2 focus-within:ring-primary-500"
+        >
+          <MapPin size={19} aria-hidden="true" className="ml-1 shrink-0 text-neutral-500" />
+          <input
+            value={query}
+            onChange={(event) => setQuery(event.target.value)}
+            maxLength={200}
+            placeholder="Business type and location, e.g. bookstores in Lagos"
+            aria-label="Business type and location"
+            className="min-w-0 flex-1 bg-transparent px-2 py-2 text-sm text-neutral-900 outline-none placeholder:text-neutral-500"
+          />
+          {query && <button type="button" onClick={() => setQuery("")} aria-label="Clear search" title="Clear search" className="rounded-full p-2 text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900"><X size={16} /></button>}
+          <button
+            type="submit"
+            disabled={loading || !query.trim()}
+            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-60 sm:px-4"
+          >
+            {loading ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}
+            <span className="hidden min-[380px]:inline">Search</span>
+          </button>
+        </form>
+        <button
+          type="button"
+          onClick={() => setPanelOpen((open) => !open)}
+          aria-label={panelOpen ? "Collapse map results panel" : "Expand map results panel"}
+          aria-expanded={panelOpen}
+          title={panelOpen ? "Collapse results panel" : "Expand results panel"}
+          className="hidden shrink-0 items-center justify-center rounded-xl border border-neutral-200 bg-white p-3 text-neutral-700 shadow-lg hover:bg-neutral-50 lg:flex"
+        >
+          {panelOpen ? <ChevronLeft size={18} /> : <ChevronDown size={18} />}
+        </button>
+      </div>
+
+      <aside
+        aria-label="Map results and history"
+        className={`absolute z-20 flex flex-col overflow-hidden border border-neutral-200 bg-white shadow-xl backdrop-blur-md transition-[height,transform] duration-200 ${
+          panelOpen
+            ? "inset-x-0 bottom-0 h-[min(65dvh,580px)] rounded-t-2xl lg:top-20 lg:bottom-4 lg:left-4 lg:right-auto lg:h-auto lg:w-[390px] lg:rounded-2xl"
+            : "inset-x-0 bottom-0 h-14 rounded-t-2xl lg:bottom-auto lg:left-4 lg:right-auto lg:top-20 lg:h-14 lg:w-[390px] lg:rounded-xl"
+        }`}
+      >
+        <header className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-neutral-200 px-4">
+          <div className="min-w-0">
+            <h1 className="truncate text-sm font-semibold text-neutral-900">Maps scraper</h1>
+            <p className="truncate text-xs text-neutral-500">
+              {places.length ? `${places.length} places found` : "Places, results, and saved history"}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setPanelOpen((open) => !open)}
+            aria-label={panelOpen ? "Collapse results and history" : "Expand results and history"}
+            aria-expanded={panelOpen}
+            className="shrink-0 rounded-lg p-2 text-neutral-600 hover:bg-neutral-100 lg:hidden"
+          >
+            {panelOpen ? <ChevronDown size={18} /> : <ChevronUp size={18} />}
+          </button>
+          <button
+            type="button"
+            onClick={() => setPanelOpen((open) => !open)}
+            aria-label={panelOpen ? "Collapse results and history" : "Expand results and history"}
+            aria-expanded={panelOpen}
+            className="hidden shrink-0 rounded-lg p-2 text-neutral-600 hover:bg-neutral-100 lg:block"
+          >
+            {panelOpen ? <ChevronLeft size={18} /> : <ChevronDown size={18} />}
+          </button>
+        </header>
+
+        {panelOpen && <div className="min-h-0 flex-1 space-y-3 overflow-y-auto p-3">
+          {(error || historyError || scrapeMessage || scraping) && <div className="space-y-2">
+            {error && <div role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-xs text-amber-950">
+              <p className="font-semibold">Maps search is unavailable</p>
+              <p className="mt-1">{error}</p>
+              <p className="mt-2 text-[11px]">Configure GOOGLE_MAPS_API_KEY as a Supabase function secret and deploy the discovery-search function.</p>
+            </div>}
+            {historyError && <p role="alert" className="rounded-lg border border-amber-200 bg-amber-50 p-2.5 text-xs text-amber-900">{historyError}</p>}
+            {scrapeMessage && <p role="status" className="rounded-lg border border-neutral-200 bg-neutral-50 p-2.5 text-xs text-neutral-700">{scrapeMessage}</p>}
+            {(scraping || bulkScraping) && <p role="status" aria-live="polite" className="flex items-center gap-2 rounded-lg border border-primary-200 bg-primary-50/70 p-2.5 text-xs text-primary-800">
+              <Loader2 size={14} className="shrink-0 animate-spin" />{bulkScraping ? `Queueing domain scraping for ${places.length} businesses` : `Starting email scraping for ${places.find((place) => place.id === scraping)?.domain}`}
+            </p>}
+          </div>}
+
+          <section className="overflow-hidden rounded-xl border border-neutral-200">
+            <button type="button" onClick={() => setResultsOpen((open) => !open)} aria-expanded={resultsOpen} className="flex w-full items-center justify-between gap-2 bg-neutral-50 px-3 py-3 text-left">
+              <span className="text-sm font-semibold text-neutral-900">Search results <span className="ml-1 text-xs font-normal text-neutral-500">{places.length}</span></span>
+              {resultsOpen ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
             </button>
-            <p className="mt-2 inline-flex rounded-full bg-neutral-100 px-2.5 py-1 text-[10px] font-medium text-neutral-600">{place.category}</p>
-            <div className="mt-3 flex flex-wrap gap-2">
-              {place.website ? <>
-                <a href={place.website} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1.5 px-3 py-1.5 border border-neutral-200 rounded text-xs font-medium">Website <ExternalLink size={13} /></a>
-                <button onClick={() => void scrapePlace(place)} disabled={scraping === place.id} className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-primary-600 text-white rounded text-xs font-medium disabled:opacity-50">{scraping === place.id ? <Loader2 size={13} className="animate-spin" /> : <Globe size={13} />}Scrape website</button>
-              </> : <span className="text-xs text-neutral-400">No website listed</span>}
-              {place.location && <a href={`https://www.google.com/maps/search/?api=1&query=${place.location.latitude},${place.location.longitude}`} target="_blank" rel="noreferrer" className="inline-flex items-center gap-1 px-2 py-1 text-xs text-neutral-500">Map <ExternalLink size={12} /></a>}
-            </div>
-          </article>)}
-          {!loading && places.length === 0 && !error && <div className="border border-dashed border-neutral-300 rounded-lg p-10 text-center text-sm text-neutral-500">Search a business type and area to see place results here.</div>}</div>}
+            {resultsOpen && <>
+              {!loading && places.length > 0 && <div className="flex flex-wrap items-center justify-between gap-2 border-b border-neutral-100 bg-white p-3">
+                <p className="text-xs font-medium text-neutral-600">{places.length} places detected</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  {places.length > 5 && <button
+                    type="button"
+                    onClick={() => setShowAllPlaces((show) => !show)}
+                    aria-expanded={showAllPlaces}
+                    className="min-h-8 rounded-lg border border-neutral-200 px-2.5 text-xs font-semibold text-neutral-700 hover:bg-neutral-50"
+                  >
+                    {showAllPlaces ? "Show fewer" : `Show all (${places.length} places)`}
+                  </button>}
+                  <button
+                    type="button"
+                    onClick={() => void scrapeAllPlaces()}
+                    disabled={bulkScraping || !session}
+                    className="inline-flex min-h-8 items-center gap-1.5 rounded-lg bg-primary-600 px-2.5 text-xs font-semibold text-white hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-60"
+                  >
+                    {bulkScraping ? <Loader2 size={13} className="animate-spin" /> : <Globe size={13} />}
+                    Scrape all list
+                  </button>
+                </div>
+              </div>}
+              <div className="divide-y divide-neutral-100">
+              {loading && <div role="status" className="flex items-center justify-center gap-2 p-6 text-sm text-neutral-500"><Loader2 className="animate-spin" size={17} />Searching places</div>}
+              {!loading && displayedPlaces.map((place) => <article key={place.id} className={`p-3 transition-colors ${selectedPlace?.id === place.id ? "bg-primary-50/60" : "bg-white"}`}>
+                <button type="button" onClick={() => setSelectedPlace(place)} className="w-full text-left">
+                  <span className="block truncate text-sm font-semibold text-neutral-900">{place.business_name || place.name}</span>
+                  <span className="mt-0.5 block truncate text-xs text-neutral-600">{place.address}</span>
+                  <span className="mt-1 block truncate text-xs text-neutral-500">{place.domain || place.category || "Website not listed"}</span>
+                  {place.service_summary && <span className="mt-2 line-clamp-2 block text-xs text-neutral-600">{place.service_summary}</span>}
+                </button>
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  {place.website
+                    ? <>
+                      <a href={place.website} target="_blank" rel="noreferrer" className="inline-flex min-h-8 items-center gap-1 rounded-lg border border-neutral-200 px-2.5 text-xs font-medium text-neutral-700 hover:bg-neutral-50">Website <ExternalLink size={12} /></a>
+                      <button type="button" onClick={() => void scrapePlace(place)} disabled={scraping === place.id} className="inline-flex min-h-8 items-center gap-1 rounded-lg bg-primary-600 px-2.5 text-xs font-medium text-white hover:bg-primary-700 disabled:opacity-60">
+                        {scraping === place.id ? <Loader2 size={12} className="animate-spin" /> : <Globe size={12} />}Scrape website
+                      </button>
+                    </>
+                    : <span className="text-xs text-neutral-500">No website listed</span>}
+                  {place.location && <a href={`https://www.google.com/maps/search/?api=1&query=${place.location.latitude},${place.location.longitude}`} target="_blank" rel="noreferrer" className="inline-flex min-h-8 items-center gap-1 rounded-lg px-2 text-xs font-medium text-primary-700 hover:bg-primary-50">Open in Maps <ExternalLink size={12} /></a>}
+                </div>
+              </article>)}
+              {!loading && places.length === 0 && <p className="p-4 text-xs text-neutral-500">Search a business type and area to see places here.</p>}
+              </div>
+            </>}
+          </section>
+
+          <section className="overflow-hidden rounded-xl border border-neutral-200">
+            <button type="button" onClick={() => setSearchHistoryOpen((open) => !open)} aria-expanded={searchHistoryOpen} className="flex w-full items-center justify-between gap-2 bg-neutral-50 px-3 py-3 text-left">
+              <span className="text-sm font-semibold text-neutral-900">Search History <span className="ml-1 text-xs font-normal text-neutral-500">{visibleHistory.length}</span></span>
+              {searchHistoryOpen ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
+            </button>
+            {searchHistoryOpen && <div className="divide-y divide-neutral-100">
+              {visibleHistory.length === 0
+                ? <p className="p-3 text-xs text-neutral-500">Your recent place searches will appear here.</p>
+                : visibleHistory.map((item) => <button key={item.id} type="button" onClick={() => { setQuery(item.query); void search(item.query); }} className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-xs text-neutral-700 hover:bg-neutral-50">
+                  <Search size={14} className="shrink-0 text-neutral-400" />
+                  <span className="min-w-0 flex-1 truncate">{item.query}</span>
+                </button>)}
+            </div>}
+          </section>
+        </div>}
+      </aside>
+      </div>
+
+      <section ref={scrapeHistorySectionRef} aria-labelledby="maps-scrape-history-title" className="scroll-mt-20 border-t border-neutral-200 bg-neutral-50 px-4 py-4 sm:px-6 lg:px-8">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          <div>
+            <h2 id="maps-scrape-history-title" className="text-base font-semibold text-neutral-900">Maps Scrape History</h2>
+            <p className="mt-1 text-sm text-neutral-500">Queued runs, progress, results, and activity logs.</p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setScrapeHistoryOpen((open) => !open)}
+            aria-expanded={scrapeHistoryOpen}
+            aria-controls="maps-scrape-history-content"
+            className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-neutral-300 bg-white px-4 py-2.5 text-sm font-semibold text-neutral-800 shadow-sm transition hover:border-primary-300 hover:bg-primary-50"
+          >
+            <History size={17} />
+            <span>{scrapeHistoryOpen ? "Hide Maps Scrape History" : "Maps Scrape History"}</span>
+            {scrapeHistoryOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
+          </button>
         </div>
-        <div className="h-[52vh] min-h-[360px] overflow-hidden rounded-lg border border-neutral-200 lg:sticky lg:top-20 lg:h-[calc(100vh-6rem)] lg:min-h-[560px]">
-          <iframe title={isWorldView ? "World map" : "Google Maps search results"} src={mapSrc} className="h-full w-full" loading="lazy" referrerPolicy="no-referrer-when-downgrade" />
+        <div id="maps-scrape-history-content" className={`mt-5 ${scrapeHistoryOpen ? "" : "hidden"}`}>
+          <HistoryView
+            sourceType="maps"
+            compact
+            onSendCampaign={onSendCampaign}
+            onOpenMapQuery={reopenScrapedArea}
+            onSendDomainsToScraper={onSendDomainsToScraper}
+          />
         </div>
       </section>
-      {scrapeHistoryOpen && <div id="maps-scrape-history" className="mt-10 border-t border-neutral-200 pt-2"><HistoryView sourceType="maps" onSendCampaign={onSendCampaign} /></div>}
     </div>
   );
 }

@@ -14,6 +14,7 @@ export function AccountSettingsPage() {
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
   const [passwordSaving, setPasswordSaving] = useState(false);
+  const [resetSending, setResetSending] = useState(false);
   const [passwordError, setPasswordError] = useState("");
   const [passwordNotice, setPasswordNotice] = useState("");
 
@@ -90,6 +91,25 @@ export function AccountSettingsPage() {
     setPasswordNotice("Password updated successfully.");
   };
 
+  const sendPasswordReset = async () => {
+    if (!user?.email) {
+      setPasswordError("A signed-in email address is required to send a password reset link.");
+      return;
+    }
+    setPasswordError("");
+    setPasswordNotice("");
+    setResetSending(true);
+    const { error } = await supabase.auth.resetPasswordForEmail(user.email, {
+      redirectTo: `${window.location.origin}/reset-password`,
+    });
+    setResetSending(false);
+    if (error) {
+      setPasswordError(`Could not send the password reset link: ${error.message}`);
+      return;
+    }
+    setPasswordNotice(`A password reset link has been sent to ${user.email}.`);
+  };
+
   return (
     <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <header className="mb-8">
@@ -123,7 +143,13 @@ export function AccountSettingsPage() {
           <label className="block text-sm font-medium">Current password<input type="password" required autoComplete="current-password" value={currentPassword} onChange={(event) => setCurrentPassword(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
           <label className="block text-sm font-medium">New password<input type="password" required minLength={8} autoComplete="new-password" value={newPassword} onChange={(event) => setNewPassword(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
           <label className="block text-sm font-medium">Confirm new password<input type="password" required minLength={8} autoComplete="new-password" value={confirmPassword} onChange={(event) => setConfirmPassword(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
-          <button type="submit" disabled={passwordSaving} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-4 py-2.5 text-sm font-medium text-neutral-700 disabled:opacity-50">{passwordSaving ? <Loader2 size={16} className="animate-spin" /> : <KeyRound size={16} />}Update password</button>
+          <div className="flex flex-wrap items-center gap-3">
+            <button type="submit" disabled={passwordSaving} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-4 py-2.5 text-sm font-medium text-neutral-700 disabled:opacity-50">{passwordSaving ? <Loader2 size={16} className="animate-spin" /> : <KeyRound size={16} />}Update password</button>
+            <button type="button" onClick={() => void sendPasswordReset()} disabled={resetSending} className="inline-flex items-center gap-2 rounded-lg px-3 py-2.5 text-sm font-medium text-primary-700 hover:bg-primary-50 disabled:opacity-50">
+              {resetSending && <Loader2 size={16} className="animate-spin" />}
+              Forgot password?
+            </button>
+          </div>
         </form>
       </section>
     </div>

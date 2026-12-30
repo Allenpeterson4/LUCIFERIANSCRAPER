@@ -24,6 +24,7 @@ import { ResetPasswordPage } from "@/components/ResetPasswordPage";
 import type { ScrapeCampaignBatch } from "@/lib/types";
 
 const MINIMUM_SPLASH_DURATION_MS = 4500;
+const IMAP_SYNC_INTERVAL_MS = 5_000;
 
 const routeViews: Record<string, View> = {
   "/": "home",
@@ -96,7 +97,7 @@ function AppContent() {
   useEffect(() => {
     if (!user?.id) return;
     let active = true;
-    let delayMs = 10_000;
+    let delayMs = IMAP_SYNC_INTERVAL_MS;
     let timer = 0;
     const poll = async () => {
       if (!active) return;
@@ -143,7 +144,7 @@ function AppContent() {
       window.dispatchEvent(new CustomEvent("netvantage-imap-sync", {
         detail: { success, messagesChecked, folders: [...folders.values()], errors },
       }));
-      delayMs = success ? 10_000 : Math.min(delayMs * 2, 5 * 60_000);
+      delayMs = success ? IMAP_SYNC_INTERVAL_MS : Math.min(delayMs * 2, 5 * 60_000);
       timer = window.setTimeout(() => void poll(), delayMs);
     };
     timer = window.setTimeout(() => void poll(), 1000);
@@ -205,7 +206,21 @@ function AppContent() {
     }
   }, [user, view]);
 
-  if (loading || !splashElapsed) return <LoadingScreen message="Preparing your workspace" />;
+  if (window.location.pathname === "/admin/login" && !user) {
+    return (
+      <LoginPage
+        adminLogin
+        onNavigate={(target) => {
+          window.history.replaceState(null, "", "/");
+          setAdminRoute(false);
+          setView(target);
+          setSplashElapsed(true);
+        }}
+      />
+    );
+  }
+
+  if (loading || (!splashElapsed && !adminRoute)) return <LoadingScreen message="Preparing your workspace" />;
 
   if (initializationError) {
     return (
@@ -369,7 +384,7 @@ function AppContent() {
           onReminderConsumed={() => setPendingReminder(null)}
         /> : lockedView)}
         {view === "smtp" && (user ? <SmtpSettingsPage /> : lockedView)}
-        {view === "maps" && (user ? <MapsScraperPage onSendCampaign={sendBatchToMessageManager} /> : lockedView)}
+        {view === "maps" && (user ? <MapsScraperPage onSendCampaign={sendBatchToMessageManager} onSendDomainsToScraper={sendDomainsToScraper} /> : lockedView)}
       </main>
     </div>
   );

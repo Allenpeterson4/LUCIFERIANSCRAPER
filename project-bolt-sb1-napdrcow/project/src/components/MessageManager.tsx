@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { AlertCircle, ArrowLeft, BarChart3, Check, CheckCircle2, Clock, Edit2, FileText, FolderOpen, Inbox, Loader2, MessageSquare, Plus, RefreshCw, Send, Tag, Trash2, X, Zap } from "lucide-react";
+import { AlertCircle, ArrowLeft, BarChart3, Check, CheckCircle2, Clock, Copy, Edit2, Eye, FileText, FolderOpen, Inbox, Loader2, MessageSquare, Monitor, Plus, RefreshCw, Send, Smartphone, Tag, Trash2, X, Zap } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { processQueueBatch, sendConversationReply, sendEmailsNow } from "@/lib/smtp";
@@ -8,6 +8,7 @@ import type { ScrapeCampaignBatch } from "@/lib/types";
 
 interface SavedList { id: string; name: string }
 interface SmtpSummary { id: string; from_email: string; imap_host: string | null }
+interface MessageSmtpAccount { id: string; host: string; from_email: string; from_name: string | null; imap_host: string | null; is_active: boolean }
 interface ImapFolder { path: string; specialUse: string | null }
 interface ImapMessage {
   id: string;
@@ -78,6 +79,163 @@ interface FailureRecord {
   reason: string;
   lastFailedAt: string;
   bounceEntry: BounceEntry | null;
+}
+
+interface DeliveryMetrics {
+  sent: number;
+  failed: number;
+  throttled: number;
+  bounces: number;
+  replied: number;
+  queued: number;
+}
+
+interface MessagePageCache {
+  version: 1;
+  userId: string;
+  messages: EmailMessage[];
+  lists: SavedList[];
+  config: SmtpSummary | null;
+  smtpAccounts: MessageSmtpAccount[];
+  providerThrottles: ProviderThrottle[];
+  queue: CampaignQueueItem[];
+  campaigns: CampaignQueueItem[];
+  threads: EmailMessageThread[];
+  campaignReplyCounts: Record<string, number>;
+  deletedThreadIds: string[];
+  deliveryAttempts: DeliveryAttempt[];
+  deliveryMetrics: DeliveryMetrics;
+  bounceEntries: BounceEntry[];
+  suppressedRecipients: string[];
+}
+
+const MESSAGE_PAGE_CACHE_VERSION = 1;
+
+function messagePageCacheKey(userId: string): string {
+  return `netvantage-message-page-v${MESSAGE_PAGE_CACHE_VERSION}:${userId}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isString(value: unknown): value is string {
+  return typeof value === "string";
+}
+
+function isNullableString(value: unknown): value is string | null {
+  return value === null || isString(value);
+}
+
+function isNumber(value: unknown): value is number {
+  return typeof value === "number" && Number.isFinite(value);
+}
+
+function isArrayOf<T>(value: unknown, isItem: (item: unknown) => item is T): value is T[] {
+  return Array.isArray(value) && value.every(isItem);
+}
+
+function isEmailMessage(value: unknown): value is EmailMessage {
+  return isRecord(value) && isString(value.id) && isString(value.subject) && isString(value.body);
+}
+
+function isSavedList(value: unknown): value is SavedList {
+  return isRecord(value) && isString(value.id) && isString(value.name);
+}
+
+function isSmtpSummary(value: unknown): value is SmtpSummary {
+  return isRecord(value) && isString(value.id) && isString(value.from_email) && isNullableString(value.imap_host);
+}
+
+function isMessageSmtpAccount(value: unknown): value is MessageSmtpAccount {
+  return isRecord(value) && isString(value.id) && isString(value.host) &&
+    isString(value.from_email) && isNullableString(value.from_name) &&
+    isNullableString(value.imap_host) && typeof value.is_active === "boolean";
+}
+
+function isProviderThrottle(value: unknown): value is ProviderThrottle {
+  return isRecord(value) && isString(value.id) && isString(value.host) &&
+    isString(value.from_email) && isNumber(value.messages_per_minute) &&
+    isNumber(value.attempts_this_minute) && isNullableString(value.paused_until);
+}
+
+function isCampaignQueueItem(value: unknown): value is CampaignQueueItem {
+  return isRecord(value) && isString(value.id) && isString(value.status) &&
+    Array.isArray(value.recipients) && value.recipients.every(isString) &&
+    isNumber(value.total_sent) && isNumber(value.total_failed);
+}
+
+function isEmailMessageThread(value: unknown): value is EmailMessageThread {
+  return isRecord(value) && isString(value.id) && isString(value.recipient_email) &&
+    isString(value.subject) && isString(value.status) && isString(value.last_activity_at);
+}
+
+function isDeliveryAttempt(value: unknown): value is DeliveryAttempt {
+  return isRecord(value) && isNumber(value.id) && isNullableString(value.message_id) &&
+    isNullableString(value.campaign_queue_id) && isString(value.recipient) &&
+    ["sent", "failed", "throttled"].includes(String(value.outcome)) &&
+    isNullableString(value.provider_response) && isString(value.created_at);
+}
+
+function isBounceEntry(value: unknown): value is BounceEntry {
+  return isRecord(value) && isNumber(value.id) && isString(value.campaign_queue_id) &&
+    isString(value.message_id) && isString(value.recipient) && isString(value.failure_reason) &&
+    isNumber(value.failure_count) && (value.status === "new" || value.status === "reviewed") &&
+    isString(value.first_failed_at) && isString(value.last_failed_at);
+}
+
+function isDeliveryMetrics(value: unknown): value is DeliveryMetrics {
+  return isRecord(value) &&
+    ["sent", "failed", "throttled", "bounces", "replied", "queued"].every((key) => isNumber(value[key]));
+}
+
+function readMessagePageCache(userId: string | undefined): MessagePageCache | null {
+  if (!userId) return null;
+  try {
+    const raw = localStorage.getItem(messagePageCacheKey(userId));
+    if (!raw) return null;
+    const value: unknown = JSON.parse(raw);
+    if (!isRecord(value) || value.version !== MESSAGE_PAGE_CACHE_VERSION || value.userId !== userId) return null;
+    const metrics = value.deliveryMetrics;
+    if (
+      !isArrayOf(value.messages, isEmailMessage) ||
+      !isArrayOf(value.lists, isSavedList) ||
+      (value.config !== null && !isSmtpSummary(value.config)) ||
+      !isArrayOf(value.smtpAccounts, isMessageSmtpAccount) ||
+      !isArrayOf(value.providerThrottles, isProviderThrottle) ||
+      !isArrayOf(value.queue, isCampaignQueueItem) ||
+      !isArrayOf(value.campaigns, isCampaignQueueItem) ||
+      !isArrayOf(value.threads, isEmailMessageThread) ||
+      !isRecord(value.campaignReplyCounts) ||
+      !Object.values(value.campaignReplyCounts).every(isNumber) ||
+      !isArrayOf(value.deletedThreadIds, isString) ||
+      !isArrayOf(value.deliveryAttempts, isDeliveryAttempt) ||
+      !isDeliveryMetrics(metrics) ||
+      !isArrayOf(value.bounceEntries, isBounceEntry) ||
+      !isArrayOf(value.suppressedRecipients, isString)
+    ) return null;
+
+    return {
+      version: MESSAGE_PAGE_CACHE_VERSION,
+      userId,
+      messages: value.messages,
+      lists: value.lists,
+      config: value.config,
+      smtpAccounts: value.smtpAccounts,
+      providerThrottles: value.providerThrottles,
+      queue: value.queue,
+      campaigns: value.campaigns,
+      threads: value.threads,
+      campaignReplyCounts: value.campaignReplyCounts as Record<string, number>,
+      deletedThreadIds: value.deletedThreadIds,
+      deliveryAttempts: value.deliveryAttempts,
+      deliveryMetrics: metrics,
+      bounceEntries: value.bounceEntries,
+      suppressedRecipients: value.suppressedRecipients,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function messageOrganizationKey(userId: string): string {
@@ -194,6 +352,70 @@ function localDateTimeValue(value: Date): string {
   return new Date(value.getTime() - value.getTimezoneOffset() * 60_000).toISOString().slice(0, 16);
 }
 
+function emailPreviewDocument(html: string): string {
+  const protections = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src https: http: data:; style-src 'unsafe-inline' https: http:; font-src https: http: data:"><style>html,body{background:#fff;}</style>`;
+  const headOpen = /<head\b[^>]*>/i;
+  const htmlOpen = /<html\b[^>]*>/i;
+  if (headOpen.test(html)) return html.replace(headOpen, (opening) => `${opening}${protections}`);
+  if (htmlOpen.test(html)) return html.replace(htmlOpen, (opening) => `${opening}<head>${protections}</head>`);
+  return `<!doctype html><html><head>${protections}</head><body>${html}</body></html>`;
+}
+
+function HtmlEmailPreview({ html, subject }: { html: string; subject: string }) {
+  const [viewport, setViewport] = useState<"desktop" | "mobile">("desktop");
+  const hasHtml = Boolean(html.trim());
+
+  return (
+    <section aria-label="Rendered email preview" className="space-y-3">
+      <header className="flex flex-wrap items-center justify-between gap-3">
+        <div className="min-w-0">
+          <p className="text-xs font-semibold uppercase tracking-wide text-neutral-500">Recipient preview</p>
+          <p className="mt-1 truncate text-sm font-medium text-neutral-800" title={subject}>
+            Subject: {subject.trim() || "No subject"}
+          </p>
+        </div>
+        <div role="group" aria-label="Preview width" className="inline-flex shrink-0 rounded-lg border border-neutral-200 bg-white p-1">
+          <button type="button" onClick={() => setViewport("desktop")} aria-pressed={viewport === "desktop"} className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium ${viewport === "desktop" ? "bg-primary-50 text-primary-700" : "text-neutral-600 hover:bg-neutral-50"}`}>
+            <Monitor size={14} />Desktop
+          </button>
+          <button type="button" onClick={() => setViewport("mobile")} aria-pressed={viewport === "mobile"} className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1.5 text-xs font-medium ${viewport === "mobile" ? "bg-primary-50 text-primary-700" : "text-neutral-600 hover:bg-neutral-50"}`}>
+            <Smartphone size={14} />Mobile
+          </button>
+        </div>
+      </header>
+      <div className="email-template-preview-canvas mx-auto w-full overflow-hidden rounded-xl border border-neutral-200 bg-white shadow-sm transition-[max-width] duration-300" style={{ maxWidth: viewport === "mobile" ? "375px" : "100%" }}>
+        {hasHtml ? (
+          <iframe
+            title={`Email preview: ${subject.trim() || "Untitled template"}`}
+            sandbox=""
+            referrerPolicy="no-referrer"
+            srcDoc={emailPreviewDocument(html)}
+            className="email-template-preview-canvas block h-[560px] w-full border-0 bg-white sm:h-[640px]"
+          />
+        ) : (
+          <div className="email-template-preview-canvas flex min-h-[360px] items-center justify-center px-6 py-10 text-center text-sm text-neutral-600">
+            Paste HTML code to preview how your email will look in a recipient&apos;s inbox.
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}
+
+function ReplyCountBadge({ count }: { count: number }) {
+  if (count < 1) return null;
+  return (
+    <span
+      className="reply-count-badge inline-flex shrink-0 items-center gap-1 rounded-full border border-green-200 bg-green-50 px-2 py-1 text-xs font-semibold text-green-800"
+      aria-label={`${count} incoming ${count === 1 ? "reply" : "replies"}`}
+      title={`${count} incoming ${count === 1 ? "reply" : "replies"}`}
+    >
+      <MessageSquare size={13} aria-hidden="true" />
+      {count > 5 ? "5+" : count}
+    </span>
+  );
+}
+
 async function fetchBatchRecipients(emails: string[], includeUnregistered: boolean): Promise<string[]> {
   const pageSize = 1000;
   const eligibility = new Map<string, { last_sent_at: string | null; suppressed_at: string | null }>();
@@ -248,16 +470,18 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   onReminderConsumed?: () => void;
 }) {
   const { session } = useAuth();
-  const [messages, setMessages] = useState<EmailMessage[]>([]);
-  const [lists, setLists] = useState<SavedList[]>([]);
-  const [config, setConfig] = useState<SmtpSummary | null>(null);
-  const [smtpAccounts, setSmtpAccounts] = useState<Array<{ id: string; host: string; from_email: string; from_name: string | null; imap_host: string | null; is_active: boolean }>>([]);
-  const [providerThrottles, setProviderThrottles] = useState<ProviderThrottle[]>([]);
+  const [initialCache] = useState(() => readMessagePageCache(session?.user.id));
+  const [messages, setMessages] = useState<EmailMessage[]>(initialCache?.messages ?? []);
+  const [lists, setLists] = useState<SavedList[]>(initialCache?.lists ?? []);
+  const [config, setConfig] = useState<SmtpSummary | null>(initialCache?.config ?? null);
+  const [smtpAccounts, setSmtpAccounts] = useState<MessagePageCache["smtpAccounts"]>(initialCache?.smtpAccounts ?? []);
+  const [providerThrottles, setProviderThrottles] = useState<ProviderThrottle[]>(initialCache?.providerThrottles ?? []);
   const [showThrottleDetails, setShowThrottleDetails] = useState(false);
-  const [queue, setQueue] = useState<CampaignQueueItem[]>([]);
-  const [threads, setThreads] = useState<EmailMessageThread[]>([]);
-  const [threadFolders, setThreadFolders] = useState<Record<string, string>>({});
-  const [deletedThreadIds, setDeletedThreadIds] = useState<Set<string>>(new Set());
+  const [queue, setQueue] = useState<CampaignQueueItem[]>(initialCache?.queue ?? []);
+  const [campaigns, setCampaigns] = useState<CampaignQueueItem[]>(initialCache?.campaigns ?? []);
+  const [threads, setThreads] = useState<EmailMessageThread[]>(initialCache?.threads ?? []);
+  const [campaignReplyCounts, setCampaignReplyCounts] = useState<Record<string, number>>(initialCache?.campaignReplyCounts ?? {});
+  const [deletedThreadIds, setDeletedThreadIds] = useState<Set<string>>(() => new Set(initialCache?.deletedThreadIds ?? []));
   const [mailboxMessages, setMailboxMessages] = useState<ImapMessage[]>([]);
   const [mailboxHasMore, setMailboxHasMore] = useState(false);
   const [loadingOlderMailboxMessages, setLoadingOlderMailboxMessages] = useState(false);
@@ -265,15 +489,20 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const [selectedMailboxFolder, setSelectedMailboxFolder] = useState("INBOX");
   const [selectedMailboxMessageId, setSelectedMailboxMessageId] = useState<string | null>(null);
   const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [conversationView, setConversationView] = useState<"campaigns" | "mailbox">("campaigns");
   const [threadReplies, setThreadReplies] = useState<EmailMessageReply[]>([]);
   const [threadEvents, setThreadEvents] = useState<EmailMessageEvent[]>([]);
+  const [deliveryLogOpen, setDeliveryLogOpen] = useState(false);
   const [replyDraft, setReplyDraft] = useState("");
   const [sendingReply, setSendingReply] = useState(false);
   const [section, setSection] = useState<MessageSection>("conversations");
-  const [deliveryAttempts, setDeliveryAttempts] = useState<DeliveryAttempt[]>([]);
-  const [deliveryMetrics, setDeliveryMetrics] = useState({ sent: 0, failed: 0, throttled: 0, bounces: 0 });
-  const [bounceEntries, setBounceEntries] = useState<BounceEntry[]>([]);
-  const [suppressedRecipients, setSuppressedRecipients] = useState<Set<string>>(new Set());
+  const [deliveryAttempts, setDeliveryAttempts] = useState<DeliveryAttempt[]>(initialCache?.deliveryAttempts ?? []);
+  const [deliveryMetrics, setDeliveryMetrics] = useState<DeliveryMetrics>(initialCache?.deliveryMetrics ?? {
+    sent: 0, failed: 0, throttled: 0, bounces: 0, replied: 0, queued: 0,
+  });
+  const [bounceEntries, setBounceEntries] = useState<BounceEntry[]>(initialCache?.bounceEntries ?? []);
+  const [suppressedRecipients, setSuppressedRecipients] = useState<Set<string>>(() => new Set(initialCache?.suppressedRecipients ?? []));
   const [messageOrganizations, setMessageOrganizations] = useState<MessageOrganizations>({});
   const [organizationMetadataReady, setOrganizationMetadataReady] = useState(false);
   const [contentSearch, setContentSearch] = useState("");
@@ -284,6 +513,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const [contentKind, setContentKind] = useState<LibraryKind>("template");
   const [category, setCategory] = useState("");
   const [tagInput, setTagInput] = useState("");
+  const [htmlPreviewMode, setHtmlPreviewMode] = useState<"code" | "preview">("code");
+  const [previewSavedTemplate, setPreviewSavedTemplate] = useState<EmailMessage | null>(null);
   const [subject, setSubject] = useState("");
   const [body, setBody] = useState("");
   const [format, setFormat] = useState<"text" | "html">("text");
@@ -315,54 +546,153 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const [loadingReminderId, setLoadingReminderId] = useState("");
   const [previewCount, setPreviewCount] = useState<number | null>(null);
   const [modalOpen, setModalOpen] = useState(false);
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(!initialCache);
+  const [cacheReady, setCacheReady] = useState(Boolean(initialCache));
   const [busy, setBusy] = useState(false);
   const [processingQueue, setProcessingQueue] = useState(false);
   const [syncingReplies, setSyncingReplies] = useState(false);
   const [feedback, setFeedback] = useState<{ success: boolean; message: string } | null>(null);
+  const [mailboxNotice, setMailboxNotice] = useState<{ success: boolean; message: string } | null>(null);
   const syncInProgressRef = useRef(false);
   const lastBackgroundSyncErrorRef = useRef("");
   const handledBatchId = useRef<string | null>(null);
   const handledReminderId = useRef<string | null>(null);
 
-  const loadData = useCallback(async (showLoading = true) => {
+  const loadData = useCallback(async (showLoading = true, refreshCampaignHistory = true) => {
     if (showLoading) setLoading(true);
-    const [messageResult, listResult, configResult, queueResult, attemptsResult, sentCount, failedCount, throttledCount, bounceResult, bounceCount, threadResult, mailboxMessageResult] = await Promise.all([
+    const [messageResult, listResult, configResult, queueResult, queuedCampaignResult, attemptsResult, sentCount, failedCount, throttledCount, bounceResult, bounceCount, replyTotal, threadResult, mailboxMessageResult] = await Promise.all([
       supabase.from("email_messages").select("*").order("updated_at", { ascending: false }),
       supabase.from("email_lists").select("id,name").order("name"),
       supabase.from("smtp_configs").select("id,host,from_email,from_name,imap_host,is_active").order("created_at", { ascending: false }),
-      supabase.from("campaign_queue").select("*").order("created_at", { ascending: false }).limit(25),
+      refreshCampaignHistory
+        ? supabase.from("campaign_queue").select("*").order("created_at", { ascending: false }).range(0, 999)
+        : supabase.from("campaign_queue").select("*").order("created_at", { ascending: false }).limit(25),
+      supabase.from("campaign_queue").select("recipients,total_sent,total_failed")
+        .in("status", ["queued", "sending"]).order("created_at", { ascending: false }).range(0, 999),
       supabase.from("smtp_dispatch_attempts").select("id,message_id,campaign_queue_id,recipient,outcome,provider_response,created_at").order("created_at", { ascending: false }).limit(100),
       supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("outcome", "sent"),
       supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("outcome", "failed"),
       supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("outcome", "throttled"),
       supabase.from("smtp_bounce_entries").select("id,campaign_queue_id,message_id,recipient,failure_reason,failure_count,status,first_failed_at,last_failed_at").order("last_failed_at", { ascending: false }).limit(100),
       supabase.from("smtp_bounce_entries").select("id", { count: "exact", head: true }),
-      supabase.from("email_message_threads").select("*").order("last_activity_at", { ascending: false }).limit(200),
-      supabase.from("email_imap_messages")
+      supabase.from("email_message_replies").select("id", { count: "exact", head: true }).eq("direction", "inbound"),
+      refreshCampaignHistory
+        ? supabase.from("email_message_threads").select("*").order("last_activity_at", { ascending: false }).range(0, 999)
+        : supabase.from("email_message_threads").select("*").order("last_activity_at", { ascending: false }).limit(200),
+      Promise.resolve(supabase.from("email_imap_messages")
         .select("id,smtp_config_id,thread_id,folder_path,sender_email,recipient_email,subject,body_text,received_at")
         .is("deleted_at", null)
         .order("received_at", { ascending: false })
         .order("id", { ascending: true })
-        .range(0, IMAP_MAILBOX_PAGE_SIZE - 1),
+        .range(0, IMAP_MAILBOX_PAGE_SIZE - 1))
+        .catch((error: unknown) => ({
+          data: null,
+          error: { message: error instanceof Error ? error.message : "The mailbox service could not be reached." },
+        })),
     ]);
+    const campaignRows = (queueResult.data as CampaignQueueItem[] | null) ?? [];
+    for (let offset = 1000; refreshCampaignHistory && campaignRows.length === offset; offset += 1000) {
+      const { data: nextPage, error: pageError } = await supabase.from("campaign_queue")
+        .select("*")
+        .order("created_at", { ascending: false })
+        .range(offset, offset + 999);
+      if (pageError) {
+        setFeedback({ success: false, message: `Could not load all campaigns: ${pageError.message}` });
+        break;
+      }
+      campaignRows.push(...(nextPage ?? []));
+      if ((nextPage ?? []).length < 1000) break;
+    }
+    const queuedCampaignRows = queuedCampaignResult.data ?? [];
+    for (let offset = 1000; queuedCampaignRows.length === offset; offset += 1000) {
+      const { data: nextPage, error: pageError } = await supabase.from("campaign_queue")
+        .select("recipients,total_sent,total_failed")
+        .in("status", ["queued", "sending"])
+        .order("created_at", { ascending: false })
+        .range(offset, offset + 999);
+      if (pageError) {
+        setFeedback({ success: false, message: `Could not load queued message totals: ${pageError.message}` });
+        break;
+      }
+      queuedCampaignRows.push(...(nextPage ?? []));
+      if ((nextPage ?? []).length < 1000) break;
+    }
+    if (queuedCampaignResult.error) {
+      setFeedback({ success: false, message: `Could not load queued message totals: ${queuedCampaignResult.error.message}` });
+    }
+    if (replyTotal.error) {
+      setFeedback({ success: false, message: `Could not load total reply count: ${replyTotal.error.message}` });
+    }
     const threadRows = (threadResult.data as EmailMessageThread[] | null) ?? [];
+    for (let offset = 1000; refreshCampaignHistory && threadRows.length === offset; offset += 1000) {
+      const { data: nextPage, error: pageError } = await supabase.from("email_message_threads")
+        .select("*")
+        .order("last_activity_at", { ascending: false })
+        .range(offset, offset + 999);
+      if (pageError) {
+        setFeedback({ success: false, message: `Could not load all campaign conversations: ${pageError.message}` });
+        break;
+      }
+      threadRows.push(...(nextPage ?? []));
+      if ((nextPage ?? []).length < 1000) break;
+    }
     const threadIds = threadRows.map((thread) => thread.id);
-    const mailboxEventResult = threadIds.length
-      ? await supabase.from("email_message_events")
+    const mailboxEventRows: Array<{ thread_id: string; event_type: string; detail: string | null; occurred_at: string }> = [];
+    let mailboxEventError: { message: string } | null = null;
+    for (let offset = 0; refreshCampaignHistory && offset < threadIds.length; offset += 200) {
+      const { data: eventRows, error: eventError } = await supabase.from("email_message_events")
         .select("thread_id,event_type,detail,occurred_at")
-        .in("thread_id", threadIds)
+        .in("thread_id", threadIds.slice(offset, offset + 200))
         .in("event_type", ["imap_folder", "user_deleted_thread"])
-        .order("occurred_at", { ascending: false })
-      : { data: [], error: null };
+        .order("occurred_at", { ascending: false });
+      if (eventError) {
+        mailboxEventError = eventError;
+        break;
+      }
+      mailboxEventRows.push(...(eventRows ?? []));
+    }
+    const replyCounts: Record<string, number> = {};
+    let replyCountLoadFailed = false;
+    for (let offset = 0; offset < threadIds.length; offset += 200) {
+      threadIds.slice(offset, offset + 200).forEach((threadId) => {
+        replyCounts[threadId] = 0;
+      });
+      for (let replyOffset = 0; ; replyOffset += 1000) {
+        const { data: replyRows, error: replyCountError } = await supabase.from("email_message_replies")
+          .select("thread_id")
+          .in("thread_id", threadIds.slice(offset, offset + 200))
+          .eq("direction", "inbound")
+          .order("created_at", { ascending: true })
+          .order("id", { ascending: true })
+          .range(replyOffset, replyOffset + 999);
+        if (replyCountError) {
+          setFeedback({ success: false, message: `Could not load campaign reply counts: ${replyCountError.message}` });
+          replyCountLoadFailed = true;
+          break;
+        }
+        (replyRows ?? []).forEach((reply) => {
+          replyCounts[reply.thread_id] = (replyCounts[reply.thread_id] ?? 0) + 1;
+        });
+        if ((replyRows ?? []).length < 1000) break;
+      }
+      if (replyCountLoadFailed) break;
+    }
+    if (!replyCountLoadFailed) {
+      if (refreshCampaignHistory) setCampaignReplyCounts(replyCounts);
+      else setCampaignReplyCounts((current) => ({ ...current, ...replyCounts }));
+    }
     const mailboxRows = (mailboxMessageResult.data as ImapMessage[] | null) ?? [];
     const foldersByPath = new Map<string, ImapFolder>([["INBOX", { path: "INBOX", specialUse: "\\Inbox" }]]);
     if (configResult.error) {
       setFeedback({ success: false, message: `Could not load SMTP accounts: ${configResult.error.message}` });
     }
     if (mailboxMessageResult.error) {
-      setFeedback({ success: false, message: `Could not load IMAP mailbox messages: ${mailboxMessageResult.error.message}. Apply the latest IMAP folder migration and refresh.` });
+      setMailboxNotice({
+        success: false,
+        message: `Mailbox messages are temporarily unavailable: ${mailboxMessageResult.error.message}. Campaign conversations are still available. Retry from Main IMAP Inbox, and ensure the IMAP folder migration is applied if this persists.`,
+      });
     } else {
+      setMailboxNotice((current) => current?.message.startsWith("Mailbox messages are temporarily unavailable") ? null : current);
       setMailboxHasMore(mailboxRows.length === IMAP_MAILBOX_PAGE_SIZE);
       setMailboxMessages((current) => {
         const merged = new Map(current.map((message) => [message.id, message]));
@@ -416,34 +746,41 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     ) ? current : smtpRows);
     const saved = smtpRows.find((row) => row.is_active) ?? smtpRows[0] ?? null;
     setConfig(saved ? { id: saved.id, from_email: saved.from_email, imap_host: saved.imap_host } : null);
-    setQueue((queueResult.data as CampaignQueueItem[]) ?? []);
+    if (queueResult.error) {
+      setFeedback({ success: false, message: `Could not load campaigns: ${queueResult.error.message}` });
+    } else {
+      if (refreshCampaignHistory) setCampaigns(campaignRows);
+      setQueue(campaignRows.slice(0, 25));
+    }
     if (threadResult.error) {
       setFeedback({ success: false, message: threadResult.error.message });
     } else {
-      setThreads(threadRows);
+      setThreads((current) => {
+        if (refreshCampaignHistory) return threadRows;
+        const merged = new Map(current.map((thread) => [thread.id, thread]));
+        threadRows.forEach((thread) => merged.set(thread.id, thread));
+        return [...merged.values()].sort((left, right) => right.last_activity_at.localeCompare(left.last_activity_at));
+      });
     }
-    if (mailboxEventResult.error) {
-      setFeedback({ success: false, message: `Could not load inbox folder and deletion state: ${mailboxEventResult.error.message}` });
+    if (mailboxEventError) {
+      setMailboxNotice({ success: false, message: `Inbox folder and deletion details are temporarily unavailable: ${mailboxEventError.message}` });
     } else {
-      const folderByThread: Record<string, string> = {};
       const deletedIds = new Set<string>();
-      for (const event of mailboxEventResult.data ?? []) {
+      for (const event of mailboxEventRows) {
         if (event.event_type === "user_deleted_thread") {
           deletedIds.add(event.thread_id);
-        } else if (event.event_type === "imap_folder" && !folderByThread[event.thread_id]) {
+        } else if (event.event_type === "imap_folder") {
           try {
             const detail = JSON.parse(event.detail ?? "{}") as { folder?: unknown };
             if (typeof detail.folder === "string" && detail.folder.trim()) {
-              folderByThread[event.thread_id] = detail.folder;
               foldersByPath.set(detail.folder, { path: detail.folder, specialUse: null });
             }
           } catch {
-            setFeedback({ success: false, message: "An inbox folder record could not be read. Refresh after checking the inbox sync configuration." });
+            setMailboxNotice({ success: false, message: "An inbox folder record could not be read. Refresh the Main IMAP Inbox or check the inbox sync configuration." });
           }
         }
       }
-      setThreadFolders(folderByThread);
-      setDeletedThreadIds(deletedIds);
+      setDeletedThreadIds((current) => refreshCampaignHistory ? deletedIds : new Set([...current, ...deletedIds]));
     }
     setMailboxFolders((current) => {
       const merged = new Map(current.map((folder) => [folder.path, folder]));
@@ -454,7 +791,17 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       return [...merged.values()];
     });
     setDeliveryAttempts((attemptsResult.data as DeliveryAttempt[]) ?? []);
-    setDeliveryMetrics({ sent: sentCount.count ?? 0, failed: failedCount.count ?? 0, throttled: throttledCount.count ?? 0, bounces: bounceCount.count ?? 0 });
+    setDeliveryMetrics((current) => ({
+      sent: sentCount.error ? current.sent : sentCount.count ?? 0,
+      failed: failedCount.error ? current.failed : failedCount.count ?? 0,
+      throttled: throttledCount.error ? current.throttled : throttledCount.count ?? 0,
+      bounces: bounceCount.error ? current.bounces : bounceCount.count ?? 0,
+      replied: replyTotal.error ? current.replied : replyTotal.count ?? 0,
+      queued: queuedCampaignResult.error
+        ? current.queued
+        : queuedCampaignRows.reduce((total, campaign) =>
+          total + Math.max(0, campaign.recipients.length - campaign.total_sent - campaign.total_failed), 0),
+    }));
     const latestBounces = (bounceResult.data as BounceEntry[]) ?? [];
     setBounceEntries(latestBounces);
     const failureEmails = [...new Set([
@@ -477,6 +824,21 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     } else {
       setSuppressedRecipients(new Set());
     }
+    if (
+      !messageResult.error &&
+      !listResult.error &&
+      !configResult.error &&
+      !queueResult.error &&
+      !queuedCampaignResult.error &&
+      !attemptsResult.error &&
+      !sentCount.error &&
+      !failedCount.error &&
+      !throttledCount.error &&
+      !bounceResult.error &&
+      !bounceCount.error &&
+      !replyTotal.error &&
+      !threadResult.error
+    ) setCacheReady(true);
     if (showLoading) setLoading(false);
   }, []);
 
@@ -522,6 +884,53 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     }
   }, [savedReminders, session?.user.id]);
 
+  useEffect(() => {
+    if (!session?.user.id || !cacheReady) return;
+    const cache: MessagePageCache = {
+      version: MESSAGE_PAGE_CACHE_VERSION,
+      userId: session.user.id,
+      messages,
+      lists,
+      config,
+      smtpAccounts,
+      providerThrottles,
+      queue,
+      campaigns,
+      threads,
+      campaignReplyCounts,
+      deletedThreadIds: [...deletedThreadIds],
+      deliveryAttempts,
+      deliveryMetrics,
+      bounceEntries,
+      suppressedRecipients: [...suppressedRecipients],
+    };
+    try {
+      localStorage.setItem(messagePageCacheKey(session.user.id), JSON.stringify(cache));
+    } catch (error) {
+      setFeedback({
+        success: false,
+        message: error instanceof Error ? `Messages are available, but this browser could not cache them: ${error.message}` : "Messages are available, but this browser could not cache them.",
+      });
+    }
+  }, [
+    campaignReplyCounts,
+    campaigns,
+    config,
+    deliveryAttempts,
+    deliveryMetrics,
+    deletedThreadIds,
+    bounceEntries,
+    cacheReady,
+    lists,
+    messages,
+    providerThrottles,
+    queue,
+    session?.user.id,
+    smtpAccounts,
+    suppressedRecipients,
+    threads,
+  ]);
+
   const loadThreadReplies = useCallback(async (threadId: string) => {
     const { data: markedRead, error: readError } = await supabase.from("email_message_replies")
       .update({ read_at: new Date().toISOString() })
@@ -535,13 +944,19 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       window.dispatchEvent(new Event("unread-messages-changed"));
     }
 
-    const [repliesResult, eventsResult] = await Promise.all([
+    const [repliesResult, eventsResult, replyCountResult] = await Promise.all([
       supabase.from("email_message_replies").select("*").eq("thread_id", threadId).order("created_at", { ascending: true }),
       supabase.from("email_message_events").select("id,thread_id,event_type,detail,occurred_at").eq("thread_id", threadId).order("occurred_at", { ascending: true }),
+      supabase.from("email_message_replies").select("id", { count: "exact", head: true }).eq("thread_id", threadId).eq("direction", "inbound"),
     ]);
     if (repliesResult.error || eventsResult.error) {
       setFeedback({ success: false, message: repliesResult.error?.message ?? eventsResult.error?.message ?? "Could not load conversation history." });
       return;
+    }
+    if (replyCountResult.error) {
+      setFeedback({ success: false, message: `Could not refresh this conversation's reply count: ${replyCountResult.error.message}` });
+    } else {
+      setCampaignReplyCounts((current) => ({ ...current, [threadId]: replyCountResult.count ?? 0 }));
     }
     setThreadReplies((repliesResult.data as EmailMessageReply[]) ?? []);
     setThreadEvents(((eventsResult.data as EmailMessageEvent[]) ?? []).filter((event) =>
@@ -550,14 +965,20 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   }, []);
 
   useEffect(() => {
-    void loadData();
+    void loadData(!initialCache);
     const refresh = () => {
       if (document.visibilityState === "visible") {
-        void loadData(false);
+        void loadData(false, true);
         if (selectedThreadId) void loadThreadReplies(selectedThreadId);
       }
     };
-    const timer = window.setInterval(refresh, 10000);
+    const poll = () => {
+      if (document.visibilityState === "visible") {
+        void loadData(false, false);
+        if (selectedThreadId) void loadThreadReplies(selectedThreadId);
+      }
+    };
+    const timer = window.setInterval(poll, 10000);
     window.addEventListener("focus", refresh);
     document.addEventListener("visibilitychange", refresh);
     return () => {
@@ -565,13 +986,23 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       window.removeEventListener("focus", refresh);
       document.removeEventListener("visibilitychange", refresh);
     };
-  }, [loadData, loadThreadReplies, selectedThreadId]);
+  }, [initialCache, loadData, loadThreadReplies, selectedThreadId]);
 
   const selectThread = (threadId: string) => {
     setSelectedThreadId(threadId);
     setThreadReplies([]);
     setThreadEvents([]);
+    setDeliveryLogOpen(false);
     void loadThreadReplies(threadId);
+  };
+
+  const copyMessageId = async (messageId: string) => {
+    try {
+      await navigator.clipboard.writeText(messageId);
+      setFeedback({ success: true, message: "Message ID copied." });
+    } catch (error) {
+      setFeedback({ success: false, message: error instanceof Error ? `Could not copy the Message ID: ${error.message}` : "Could not copy the Message ID." });
+    }
   };
 
   const deleteConversation = async (thread: EmailMessageThread) => {
@@ -588,7 +1019,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setSelectedThreadId(null);
     setThreadReplies([]);
     setThreadEvents([]);
-    setFeedback({ success: true, message: "Conversation deleted from the inbox." });
+    setDeliveryLogOpen(false);
+    setFeedback({ success: true, message: "Campaign conversation deleted." });
   };
 
   const deleteMailboxMessage = async (message: ImapMessage) => {
@@ -597,12 +1029,12 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       body: { action: "delete_message", message_id: message.id },
     });
     if (error || !data?.success) {
-      setFeedback({ success: false, message: error?.message ?? data?.error ?? "Could not delete this inbox message." });
+      setMailboxNotice({ success: false, message: error?.message ?? data?.error ?? "Could not delete this inbox message." });
       return;
     }
     setMailboxMessages((current) => current.filter((item) => item.id !== message.id));
     setSelectedMailboxMessageId(null);
-    setFeedback({ success: true, message: "Inbox message deleted." });
+    setMailboxNotice({ success: true, message: "Inbox message deleted." });
   };
 
   const loadOlderMailboxMessages = async () => {
@@ -616,7 +1048,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       .range(offset, offset + IMAP_MAILBOX_PAGE_SIZE - 1);
     setLoadingOlderMailboxMessages(false);
     if (error) {
-      setFeedback({ success: false, message: `Could not load older inbox messages: ${error.message}` });
+      setMailboxNotice({ success: false, message: `Could not load older inbox messages: ${error.message}` });
       return;
     }
     const rows = (data as ImapMessage[]) ?? [];
@@ -858,6 +1290,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setSubject("");
     setBody("");
     setFormat("text");
+    setHtmlPreviewMode("code");
     setCategory("");
     setTagInput("");
     await loadData();
@@ -869,6 +1302,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setSubject("");
     setBody("");
     setFormat("text");
+    setHtmlPreviewMode("code");
     setCategory("");
     setTagInput("");
     setEditorOpen(true);
@@ -882,6 +1316,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setSubject(message.subject);
     setBody(message.body);
     setFormat(message.format ?? "text");
+    setHtmlPreviewMode("code");
     setCategory(organization.category === "Uncategorized" ? "" : organization.category);
     setTagInput(organization.tags.join(", "));
     setEditorOpen(true);
@@ -894,6 +1329,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setSubject("");
     setBody("");
     setFormat("text");
+    setHtmlPreviewMode("code");
     setCategory("");
     setTagInput("");
   };
@@ -965,6 +1401,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setSubject(message.subject);
     setBody(message.body);
     setFormat("text");
+    setHtmlPreviewMode("code");
     setCategory(organization.category);
     setTagInput(organization.tags.join(", "));
     setEditorOpen(true);
@@ -1248,7 +1685,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     if (!accounts.length) return true;
     syncInProgressRef.current = true;
     setSyncingReplies(true);
-    if (manual) setFeedback(null);
+    if (manual) setMailboxNotice(null);
     let messagesChecked = 0;
     const failures: string[] = [];
     const discoveredFolders = new Map<string, ImapFolder>();
@@ -1282,14 +1719,14 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       if (failures.length) {
         const message = `${manual ? "Inbox sync failed" : "Background inbox sync is retrying"}: ${failures.join(" · ")}`;
         if (manual || lastBackgroundSyncErrorRef.current !== message) {
-          setFeedback({ success: false, message });
+          setMailboxNotice({ success: false, message });
         }
         lastBackgroundSyncErrorRef.current = message;
         return false;
       }
       lastBackgroundSyncErrorRef.current = "";
-      if (manual) setFeedback({ success: true, message: `Inbox checked; ${messagesChecked.toLocaleString()} new messages processed.` });
-      else setFeedback((current) => current?.message.startsWith("Background inbox sync is retrying") ? null : current);
+      if (manual) setMailboxNotice({ success: true, message: `Inbox checked; ${messagesChecked.toLocaleString()} new messages processed.` });
+      else setMailboxNotice((current) => current?.message.startsWith("Background inbox sync is retrying") ? null : current);
       if (messagesChecked > 0) {
         await Promise.all([
           loadData(false),
@@ -1300,7 +1737,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     } catch (error) {
       const detail = error instanceof Error ? error.message : "An unexpected inbox sync error occurred.";
       const message = `${manual ? "Inbox sync failed" : "Background inbox sync is retrying"}: ${detail}`;
-      setFeedback({ success: false, message });
+      setMailboxNotice({ success: false, message });
       lastBackgroundSyncErrorRef.current = message;
       return false;
     } finally {
@@ -1331,12 +1768,12 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       });
       if (!detail.success) {
         const message = `Background inbox sync is retrying: ${detail.errors.join(" · ")}`;
-        if (lastBackgroundSyncErrorRef.current !== message) setFeedback({ success: false, message });
+        if (lastBackgroundSyncErrorRef.current !== message) setMailboxNotice({ success: false, message });
         lastBackgroundSyncErrorRef.current = message;
         return;
       }
       lastBackgroundSyncErrorRef.current = "";
-      setFeedback((current) => current?.message.startsWith("Background inbox sync is retrying") ? null : current);
+      setMailboxNotice((current) => current?.message.startsWith("Background inbox sync is retrying") ? null : current);
       if (detail.messagesChecked > 0) {
         void Promise.all([
           loadData(false),
@@ -1386,9 +1823,14 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     return folder.path;
   };
   const visibleFolders = [...new Map(mailboxFolders.map((folder) => [folder.path, folder])).values()];
-  const visibleThreads = threads.filter((thread) =>
-    !deletedThreadIds.has(thread.id) &&
-    (selectedMailboxFolder === "all" || (threadFolders[thread.id] ?? "INBOX") === selectedMailboxFolder)
+  const campaignThreads = threads.filter((thread) => !deletedThreadIds.has(thread.id));
+  const selectedCampaign = campaigns.find((campaign) => campaign.id === selectedCampaignId) ?? null;
+  const selectedCampaignThreads = selectedCampaign
+    ? campaignThreads.filter((thread) => thread.campaign_queue_id === selectedCampaign.id)
+    : [];
+  const campaignReplyCount = selectedCampaignThreads.reduce(
+    (total, thread) => total + (campaignReplyCounts[thread.id] ?? 0),
+    0,
   );
   const visibleMailboxMessages = mailboxMessages.filter((message) =>
     selectedMailboxFolder === "all" || message.folder_path === selectedMailboxFolder
@@ -1409,11 +1851,13 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
           <div><p className="flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wider text-primary-700"><BarChart3 size={14} />Delivery Dashboard</p><h2 className="mt-1 text-lg font-semibold">Campaign health at a glance</h2></div>
           <button onClick={() => openDispatch()} className="inline-flex items-center gap-2 rounded-xl bg-primary-600 px-5 py-3 text-sm font-semibold text-white shadow-md transition hover:bg-primary-700 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-primary-600"><Send size={17} />Send Message</button>
         </div>
-        <div className="grid grid-cols-2 gap-3 xl:grid-cols-4">
+        <div className="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
           {[
             ["Sent", deliveryMetrics.sent, "text-green-700"],
             ["Failed", deliveryMetrics.failed, "text-red-700"],
-            ["Bounce entries", deliveryMetrics.bounces, "text-neutral-800"],
+            ["Bounced", deliveryMetrics.bounces, "text-neutral-800"],
+            ["Replies", deliveryMetrics.replied, "text-primary-700"],
+            ["Queued", deliveryMetrics.queued, "text-amber-700"],
             ["Provider throttles", deliveryMetrics.throttled, "text-amber-700"],
           ].map(([label, count, color]) => <div key={label} className="rounded-xl border border-neutral-200 bg-neutral-50 p-4">
             <p className="text-xs text-neutral-500">{label}</p><p className={`mt-2 text-2xl font-semibold ${color}`}>{Number(count).toLocaleString()}</p>
@@ -1458,14 +1902,36 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
           {(section === "templates" || section === "saved") && editorOpen && (
           <div className="message-card rounded-2xl border border-neutral-200 bg-white p-6 shadow-sm">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-3"><h2 className="flex items-center gap-2 font-semibold"><FileText size={17} />{editing ? `Edit ${contentKind === "snippet" ? "saved content" : "template"}` : `New ${contentKind === "snippet" ? "saved content" : "template"}`}</h2>{contentKind === "template" && <div className="inline-flex rounded-lg bg-neutral-100 p-1" role="group" aria-label="Message format">
-              <button onClick={() => setFormat("text")} aria-pressed={format === "text"} className={`rounded-md px-3 py-1.5 text-xs font-medium ${format === "text" ? "bg-white text-primary-700 shadow-sm" : "text-neutral-500"}`}>Plain text</button>
-              <button onClick={() => setFormat("html")} aria-pressed={format === "html"} className={`rounded-md px-3 py-1.5 text-xs font-medium ${format === "html" ? "bg-white text-primary-700 shadow-sm" : "text-neutral-500"}`}>HTML</button>
+              <button onClick={() => { setFormat("text"); setHtmlPreviewMode("code"); }} aria-pressed={format === "text"} className={`rounded-md px-3 py-1.5 text-xs font-medium ${format === "text" ? "bg-white text-primary-700 shadow-sm" : "text-neutral-500"}`}>Plain text</button>
+              <button onClick={() => { setFormat("html"); setHtmlPreviewMode("code"); }} aria-pressed={format === "html"} className={`rounded-md px-3 py-1.5 text-xs font-medium ${format === "html" ? "bg-white text-primary-700 shadow-sm" : "text-neutral-500"}`}>HTML</button>
             </div>}{editing && <button onClick={cancelEdit} title="Cancel editing" aria-label="Cancel editing"><X size={17} /></button>}</div>
             <div className="space-y-3">
               <label className="block text-sm font-medium">{contentKind === "snippet" ? "Content name" : "Template name"}<input value={subject} onChange={(event) => setSubject(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
               <label className="block text-sm font-medium">Category<input value={category} onChange={(event) => setCategory(event.target.value)} placeholder="e.g. Follow-up, Introduction, Product update" className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
               <label className="block text-sm font-medium">Tags<input value={tagInput} onChange={(event) => setTagInput(event.target.value)} placeholder="Comma-separated tags" className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
-              <label className="block text-sm font-medium">{contentKind === "snippet" ? "Reusable content" : format === "html" ? "HTML code" : "Message body"}<textarea name={format === "html" && contentKind === "template" ? "htmlCode" : "messageBody"} aria-label={format === "html" && contentKind === "template" ? "HTML code" : contentKind === "snippet" ? "Reusable content" : "Message body"} spellCheck={format !== "html" || contentKind === "snippet"} placeholder={format === "html" && contentKind === "template" ? "<!doctype html>\n<html>\n  <body>\n    <p>Your message</p>\n  </body>\n</html>" : contentKind === "snippet" ? "Write reusable text content" : "Write your message"} rows={format === "html" && contentKind === "template" ? 14 : 7} value={body} onChange={(event) => setBody(event.target.value)} className={`mt-1.5 w-full resize-y rounded-lg border border-neutral-200 px-3 py-2.5 text-sm ${format === "html" && contentKind === "template" ? "font-mono" : ""}`} /></label>
+              {contentKind === "template" && format === "html" ? (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <label htmlFor="template-html-code" className="text-sm font-medium">HTML code</label>
+                    <div role="group" aria-label="HTML template view" className="inline-flex rounded-lg border border-neutral-200 bg-white p-1">
+                      <button type="button" onClick={() => setHtmlPreviewMode("code")} aria-pressed={htmlPreviewMode === "code"} className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium ${htmlPreviewMode === "code" ? "bg-primary-50 text-primary-700" : "text-neutral-600 hover:bg-neutral-50"}`}>
+                        <FileText size={14} />Code / Edit
+                      </button>
+                      <button type="button" onClick={() => setHtmlPreviewMode("preview")} aria-pressed={htmlPreviewMode === "preview"} className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1.5 text-xs font-medium ${htmlPreviewMode === "preview" ? "bg-primary-50 text-primary-700" : "text-neutral-600 hover:bg-neutral-50"}`}>
+                        <Eye size={14} />Preview
+                      </button>
+                    </div>
+                  </div>
+                  {htmlPreviewMode === "code" ? (
+                    <textarea id="template-html-code" name="htmlCode" aria-label="HTML code" spellCheck={false} placeholder={"<!doctype html>\n<html>\n  <body>\n    <p>Your message</p>\n  </body>\n</html>"} rows={14} value={body} onChange={(event) => setBody(event.target.value)} className="w-full resize-y rounded-lg border border-neutral-200 px-3 py-2.5 font-mono text-sm" />
+                  ) : <HtmlEmailPreview html={body} subject={subject} />}
+                </div>
+              ) : (
+                <label className="block text-sm font-medium">
+                  {contentKind === "snippet" ? "Reusable content" : "Message body"}
+                  <textarea name="messageBody" aria-label={contentKind === "snippet" ? "Reusable content" : "Message body"} spellCheck rows={7} placeholder={contentKind === "snippet" ? "Write reusable text content" : "Write your message"} value={body} onChange={(event) => setBody(event.target.value)} className="mt-1.5 w-full resize-y rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" />
+                </label>
+              )}
               <button onClick={() => void saveTemplate()} disabled={busy} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">{busy ? <Loader2 className="animate-spin" size={16} /> : editing ? <Check size={16} /> : <Plus size={16} />}{editing ? "Save changes" : `Save ${contentKind === "snippet" ? "content" : "template"}`}</button>
             </div>
           </div>
@@ -1502,7 +1968,10 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
               {moduleMessages.map((message) => {
                 const organization = organizationFor(message);
                 return <article key={message.id} className="p-5">
-                  <div className="flex items-start justify-between gap-4"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="truncate font-medium">{message.subject}</h3><span className="shrink-0 rounded bg-neutral-100 px-2 py-0.5 text-[10px] uppercase text-neutral-500">{message.format ?? "text"}</span><span className="inline-flex items-center gap-1 rounded-full bg-primary-50 px-2 py-0.5 text-[10px] font-medium text-primary-700"><Tag size={11} />{organization.category}</span></div><p className="mt-2 line-clamp-3 whitespace-pre-wrap text-sm text-neutral-500">{message.body}</p><div className="mt-2 flex flex-wrap gap-1.5">{organization.tags.map((tag) => <span key={tag} className="rounded-full border border-neutral-200 px-2 py-0.5 text-[10px] text-neutral-500">{tag}</span>)}</div><p className="mt-2 text-xs text-neutral-400">Updated {new Date(message.updated_at).toLocaleString()}</p></div><div className="flex gap-1"><button onClick={() => editTemplate(message)} aria-label="Edit template" title="Edit template" className="p-2 text-neutral-500 hover:text-primary-600"><Edit2 size={16} /></button><button onClick={() => void deleteTemplate(message.id)} aria-label="Delete template" title="Delete template" className="p-2 text-neutral-500 hover:text-red-600"><Trash2 size={16} /></button></div></div>
+                  <div className="flex items-start justify-between gap-4"><div className="min-w-0"><div className="flex flex-wrap items-center gap-2"><h3 className="truncate font-medium">{message.subject}</h3><span className="shrink-0 rounded bg-neutral-100 px-2 py-0.5 text-[10px] uppercase text-neutral-500">{message.format ?? "text"}</span><span className="inline-flex items-center gap-1 rounded-full bg-primary-50 px-2 py-0.5 text-[10px] font-medium text-primary-700"><Tag size={11} />{organization.category}</span></div><p className="mt-2 line-clamp-3 whitespace-pre-wrap text-sm text-neutral-500">{message.body}</p><div className="mt-2 flex flex-wrap gap-1.5">{organization.tags.map((tag) => <span key={tag} className="rounded-full border border-neutral-200 px-2 py-0.5 text-[10px] text-neutral-500">{tag}</span>)}</div><p className="mt-2 text-xs text-neutral-400">Updated {new Date(message.updated_at).toLocaleString()}</p></div><div className="flex shrink-0 flex-wrap gap-1">
+                    {message.format?.toLowerCase() === "html" && <button type="button" onClick={() => setPreviewSavedTemplate(message)} aria-label={`Preview template ${message.subject || "without a name"}`} title="Preview template" className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-2.5 py-2 text-xs font-medium text-neutral-700 hover:border-primary-300 hover:text-primary-700"><Eye size={14} />Preview</button>}
+                    <button onClick={() => editTemplate(message)} aria-label="Edit template" title="Edit template" className="p-2 text-neutral-500 hover:text-primary-600"><Edit2 size={16} /></button><button onClick={() => void deleteTemplate(message.id)} aria-label="Delete template" title="Delete template" className="p-2 text-neutral-500 hover:text-red-600"><Trash2 size={16} /></button>
+                  </div></div>
                   <button onClick={() => openDispatch(message.id)} className="mt-4 inline-flex items-center gap-2 rounded-lg bg-primary-600 px-3.5 py-2 text-sm font-medium text-white"><Send size={15} />Send message</button>
                 </article>;
               })}
@@ -1565,76 +2034,59 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
           </section>}
 
           {section === "conversations" && <section className="message-card overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm">
-            {!selectedThreadId && !selectedMailboxMessageId ? <>
-              <header className="flex items-center justify-between gap-3 border-b border-neutral-200 p-5">
-                <div><h2 className="font-semibold">Message conversations</h2><p className="mt-1 text-xs text-neutral-500">Campaign-linked replies are synced automatically across configured IMAP folders.</p></div>
-                <div className="flex items-center gap-2">
-                  {smtpAccounts.some((account) => account.imap_host?.trim()) && <button onClick={() => void syncRepliesNow()} disabled={syncingReplies} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium disabled:opacity-50">{syncingReplies ? <Loader2 className="animate-spin" size={14} /> : <RefreshCw size={14} />}Sync inbox</button>}
-                  <button onClick={() => void loadData(false)} title="Refresh conversations" aria-label="Refresh conversations" className="rounded-lg border border-neutral-200 p-2"><RefreshCw size={16} /></button>
-                </div>
-              </header>
-              {!smtpAccounts.some((account) => account.imap_host?.trim()) && <p role="status" className="border-b border-amber-200 bg-amber-50 p-4 text-sm text-amber-900">Incoming replies cannot sync yet because no SMTP account has an IMAP inbox configured. Add an IMAP host in SMTP settings, or configure the internal webhook if your mail host supports HTTP forwarding.</p>}
-              <nav aria-label="Inbox folders" className="flex flex-wrap gap-2 border-b border-neutral-200 p-3">
-                <button type="button" onClick={() => setSelectedMailboxFolder("all")} aria-pressed={selectedMailboxFolder === "all"} className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${selectedMailboxFolder === "all" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}><FolderOpen size={13} />All folders</button>
-                {visibleFolders.map((folder) => <button key={folder.path} type="button" onClick={() => setSelectedMailboxFolder(folder.path)} aria-pressed={selectedMailboxFolder === folder.path} className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${selectedMailboxFolder === folder.path ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}><Inbox size={13} />{folderLabel(folder)}</button>)}
-              </nav>
-              <section aria-label="IMAP mailbox messages">
-                <header className="border-b border-neutral-200 px-5 py-4"><h3 className="text-sm font-semibold">Mailbox messages <span className="text-neutral-400">({visibleMailboxMessages.length})</span></h3><p className="mt-1 text-xs text-neutral-500">Messages from the selected IMAP folder, including mail not linked to a campaign.</p></header>
-                {visibleMailboxMessages.length === 0 ? <p className="border-b border-neutral-200 p-5 text-sm text-neutral-500">No synced messages in this folder yet.</p> : <div className="divide-y divide-neutral-100 border-b border-neutral-200">
-                  {visibleMailboxMessages.map((message) => <article key={message.id} className="flex items-center gap-2 p-4">
-                    <button type="button" onClick={() => setSelectedMailboxMessageId(message.id)} className="min-w-0 flex-1 text-left hover:text-primary-700">
-                      <span className="flex flex-wrap items-center justify-between gap-2"><span className="truncate text-sm font-medium text-neutral-800">{message.subject || "(No subject)"}</span><time className="text-[11px] text-neutral-400">{new Date(message.received_at).toLocaleString()}</time></span>
-                      <span className="mt-1 block truncate font-mono text-xs text-neutral-500">{message.sender_email || "Unknown sender"}{message.recipient_email ? ` → ${message.recipient_email}` : ""}</span>
-                      <span className="mt-1 block truncate text-xs text-neutral-500">{message.body_text.slice(0, 180)}</span>
-                    </button>
-                    <button type="button" onClick={() => void deleteMailboxMessage(message)} aria-label={`Delete inbox message ${message.subject || "without a subject"}`} title="Delete inbox message" className="shrink-0 rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
-                  </article>)}
-                </div>}
-                {mailboxHasMore && <div className="border-b border-neutral-200 p-4 text-center"><button type="button" onClick={() => void loadOlderMailboxMessages()} disabled={loadingOlderMailboxMessages} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3.5 py-2 text-sm font-medium disabled:opacity-50">{loadingOlderMailboxMessages && <Loader2 size={14} className="animate-spin" />}Load older messages</button></div>}
-              </section>
-              <header className="border-b border-neutral-200 px-5 py-4"><h3 className="text-sm font-semibold">Campaign conversations</h3><p className="mt-1 text-xs text-neutral-500">Recipient-specific send history, linked replies, and delivery context.</p></header>
-              {visibleThreads.length === 0 ? <p className="p-8 text-center text-sm text-neutral-500">{threads.length === 0 ? "Sent recipient conversations will appear here." : `No conversations are currently assigned to ${selectedMailboxFolder === "all" ? "this folder" : folderLabel(visibleFolders.find((folder) => folder.path === selectedMailboxFolder) ?? { path: selectedMailboxFolder, specialUse: null })}.`}</p> : <div className="divide-y divide-neutral-100">
-                {visibleThreads.map((thread) => {
-                  const latestAttempt = latestAttemptForThread(thread);
-                  return <article key={thread.id} className="flex items-center gap-2 border-b border-neutral-100 p-4 last:border-b-0">
-                    <button onClick={() => selectThread(thread.id)} className="flex min-w-0 flex-1 items-start justify-between gap-4 text-left hover:text-primary-700">
-                      <span className="min-w-0 flex-1">
-                        <span className="flex flex-wrap items-center gap-2"><span className="truncate text-sm font-medium text-neutral-800">{thread.subject}</span><span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${thread.status === "delivered" ? "bg-green-50 text-green-700" : thread.status === "failed" || thread.status === "bounced" || thread.status === "complained" ? "bg-red-50 text-red-700" : thread.status === "replied" ? "bg-primary-50 text-primary-700" : "bg-neutral-100 text-neutral-600"}`}>{thread.status}</span><span className="rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] font-medium text-neutral-600">{folderLabel(visibleFolders.find((folder) => folder.path === (threadFolders[thread.id] ?? "INBOX")) ?? { path: threadFolders[thread.id] ?? "INBOX", specialUse: null })}</span>{latestAttempt && <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${latestAttempt.outcome === "sent" ? "bg-green-50 text-green-700" : latestAttempt.outcome === "failed" ? "bg-red-50 text-red-700" : "bg-amber-50 text-amber-800"}`}>Latest attempt: {latestAttempt.outcome}</span>}</span>
-                        <span className="mt-1 block truncate font-mono text-xs text-neutral-500">{thread.recipient_email}</span>
-                        <span className="mt-1 block truncate text-xs text-neutral-500">{thread.body.replace(/<[^>]*>/g, " ").slice(0, 180)}</span>
-                      </span>
-                      <time className="shrink-0 text-right text-[11px] text-neutral-400">{new Date(thread.last_activity_at).toLocaleString()}</time>
-                    </button>
-                    <button type="button" onClick={() => void deleteConversation(thread)} aria-label={`Delete conversation with ${thread.recipient_email}`} title="Delete conversation" className="shrink-0 rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
-                  </article>;
-                })}
-              </div>}
-            </> : selectedThreadId ? (() => {
+            <nav aria-label="Conversation view" className="flex flex-wrap gap-2 border-b border-neutral-200 p-3">
+              <button type="button" onClick={() => { setConversationView("campaigns"); setSelectedMailboxMessageId(null); }} aria-pressed={conversationView === "campaigns"} className={`flex-1 rounded-lg px-4 py-3 text-sm font-semibold transition-colors sm:flex-none ${conversationView === "campaigns" ? "bg-primary-600 text-white shadow-sm" : "bg-neutral-100 text-neutral-600 hover:bg-neutral-200"}`}>Campaign Conversations</button>
+              <button type="button" onClick={() => { setConversationView("mailbox"); setSelectedThreadId(null); setSelectedCampaignId(null); }} aria-pressed={conversationView === "mailbox"} className={`flex-1 rounded-lg px-4 py-3 text-sm font-semibold transition-colors sm:flex-none ${conversationView === "mailbox" ? "bg-primary-600 text-white shadow-sm" : "bg-neutral-100 text-neutral-600 hover:bg-neutral-200"}`}>Main IMAP Inbox</button>
+            </nav>
+            {selectedThreadId ? (() => {
               const thread = threads.find((item) => item.id === selectedThreadId);
               if (!thread) return <p className="p-5 text-sm text-neutral-500">Conversation not found. Refresh the history and try again.</p>;
+              const threadAttempts = attemptsForThread(thread);
+              const threadReplyCount = campaignReplyCounts[thread.id] ?? 0;
+              const providerMessageId = thread.provider_message_id ?? thread.id;
               return <>
-                <header className="flex items-center gap-3 border-b border-neutral-200 p-5">
-                  <button onClick={() => setSelectedThreadId(null)} aria-label="Back to conversations" className="rounded-lg border border-neutral-200 p-2"><ArrowLeft size={16} /></button>
-                  <div className="min-w-0 flex-1"><h2 className="truncate font-semibold">{thread.subject}</h2><p className="mt-1 truncate font-mono text-xs text-neutral-500">{thread.recipient_email}</p></div>
-                  <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-xs font-medium text-neutral-700">{thread.status}</span>
-                  <button type="button" onClick={() => void deleteConversation(thread)} aria-label={`Delete conversation with ${thread.recipient_email}`} title="Delete conversation" className="rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
+                <header className="flex flex-col gap-3 border-b border-neutral-200 p-3 sm:flex-row sm:items-center sm:justify-between sm:p-5">
+                  <div className="flex min-w-0 items-center gap-3">
+                    <button onClick={() => { setSelectedThreadId(null); setDeliveryLogOpen(false); }} aria-label="Back to conversations" className="shrink-0 rounded-lg border border-neutral-200 p-2"><ArrowLeft size={16} /></button>
+                    <div className="min-w-0 flex-1"><h2 className="truncate font-semibold">{thread.subject}</h2><p className="mt-1 truncate font-mono text-xs text-neutral-500">{thread.recipient_email}</p></div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <ReplyCountBadge count={threadReplyCount} />
+                    <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-xs font-medium text-neutral-700">{thread.status}</span>
+                    {threadAttempts.length > 0 && <button
+                      type="button"
+                      onClick={() => setDeliveryLogOpen((open) => !open)}
+                      aria-expanded={deliveryLogOpen}
+                      aria-controls={`delivery-log-${thread.id}`}
+                      className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-3 py-1 text-xs font-medium text-neutral-700 hover:border-primary-300 hover:text-primary-700"
+                    ><Clock size={13} />Delivery log ({threadAttempts.length})</button>}
+                    <button type="button" onClick={() => void deleteConversation(thread)} aria-label={`Delete conversation with ${thread.recipient_email}`} title="Delete conversation" className="rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
+                  </div>
                 </header>
-                <div className="max-h-[55vh] space-y-4 overflow-y-auto p-5">
-                  <article className="rounded-xl border border-primary-100 bg-primary-50/50 p-5 shadow-sm">
-                    <div className="flex flex-wrap justify-between gap-2 text-xs text-neutral-500"><span>Sent from {thread.sender_email}</span><time>{thread.sent_at ? new Date(thread.sent_at).toLocaleString() : "Send pending"}</time></div>
-                    <h3 className="mt-2 text-sm font-semibold text-neutral-800">{thread.subject}</h3>
-                    <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-sm text-neutral-700">{thread.body}</pre>
-                    <p className="mt-3 break-all font-mono text-[10px] text-neutral-400">Message ID: {thread.provider_message_id ?? thread.id}</p>
-                  </article>
-                  {attemptsForThread(thread).length > 0 && <section className="space-y-2 rounded-xl border border-neutral-200 bg-neutral-50 p-4">
-                    <h3 className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Delivery attempt history</h3>
-                    {attemptsForThread(thread).map((attempt) => <article key={attempt.id} className="flex flex-wrap items-start justify-between gap-2 border-t border-neutral-200 pt-2 text-xs">
+                {threadAttempts.length > 0 && <section id={`delivery-log-${thread.id}`} aria-label="Delivery log" hidden={!deliveryLogOpen} className="border-b border-neutral-200 bg-neutral-50 p-4 sm:px-5">
+                  <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-neutral-600">Delivery attempt history</h3>
+                  <div className="space-y-2">
+                    {threadAttempts.map((attempt) => <article key={attempt.id} className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-neutral-200 bg-white p-3 text-xs">
                       <span className={`font-medium ${attempt.outcome === "sent" ? "text-green-700" : attempt.outcome === "failed" ? "text-red-700" : "text-amber-700"}`}>{attempt.outcome}</span>
                       <time className="text-neutral-500">{new Date(attempt.created_at).toLocaleString()}</time>
                       {attempt.provider_response && <p className="w-full break-words text-neutral-700">{attempt.provider_response}</p>}
                     </article>)}
-                  </section>}
-                  {threadReplies.map((reply) => <article key={reply.id} className={`rounded-xl border p-5 shadow-sm ${reply.direction === "inbound" ? "border-neutral-200 bg-white" : "ml-4 border-accent-100 bg-accent-50/40"}`}>
+                  </div>
+                </section>}
+                <div className="max-h-[55vh] space-y-3 overflow-y-auto p-3 sm:max-h-[65vh] sm:space-y-4 sm:p-5">
+                  <article className="message-thread-sent rounded-xl border border-primary-200 border-l-4 border-l-primary-600 bg-primary-50 p-4 shadow-sm sm:p-5">
+                    <div className="flex flex-wrap justify-between gap-2 text-xs text-neutral-500"><span>Sent from {thread.sender_email}</span><time>{thread.sent_at ? new Date(thread.sent_at).toLocaleString() : "Send pending"}</time></div>
+                    <h3 className="mt-2 text-sm font-semibold text-neutral-800">{thread.subject}</h3>
+                    <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-sm text-neutral-700">{thread.body}</pre>
+                    <details className="mt-3 border-t border-primary-200/70 pt-2 text-xs">
+                      <summary className="cursor-pointer select-none text-neutral-500 hover:text-neutral-700">Technical details</summary>
+                      <div className="mt-2 flex min-w-0 items-center gap-2">
+                        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-neutral-500" title={providerMessageId}>Message-ID: {providerMessageId}</span>
+                        <button type="button" onClick={() => void copyMessageId(providerMessageId)} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-neutral-200 px-2 py-1 text-[10px] font-medium text-neutral-600 hover:text-primary-700"><Copy size={12} />Copy</button>
+                      </div>
+                    </details>
+                  </article>
+                  {threadReplies.map((reply) => <article key={reply.id} className={`message-thread-${reply.direction === "inbound" ? "reply" : "sent"} max-w-full rounded-xl border border-l-4 p-4 shadow-sm sm:p-5 ${reply.direction === "inbound" ? "mr-0 border-green-200 border-l-green-600 bg-green-50 sm:mr-10" : "ml-0 border-primary-200 border-l-primary-600 bg-primary-50 sm:ml-10"}`}>
                     <div className="flex flex-wrap justify-between gap-2 text-xs text-neutral-500"><span>{reply.direction === "inbound" ? `Lead: ${reply.sender_email}` : `You: ${reply.sender_email}`}</span><time>{new Date(reply.created_at).toLocaleString()}</time></div>
                     {reply.subject && <h3 className="mt-2 text-sm font-semibold text-neutral-800">{reply.subject}</h3>}
                     <pre className="mt-2 whitespace-pre-wrap break-words font-sans text-sm text-neutral-700">{reply.body_text}</pre>
@@ -1645,14 +2097,14 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     {event.event_type} · {new Date(event.occurred_at).toLocaleString()}{event.detail ? ` · ${event.detail}` : ""}
                   </p>)}
                 </div>
-                <form onSubmit={(event) => { event.preventDefault(); void sendReply(); }} className="border-t border-neutral-200 p-4">
+                <form onSubmit={(event) => { event.preventDefault(); void sendReply(); }} className="message-reply-composer border-t border-neutral-200 bg-white p-3 sm:p-4">
                   <label className="block text-sm font-medium text-neutral-700">Reply to {thread.recipient_email}
                     <textarea value={replyDraft} onChange={(event) => setReplyDraft(event.target.value)} rows={4} maxLength={20000} placeholder="Write a reply..." className="mt-2 w-full resize-y rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" />
                   </label>
-                  <div className="mt-3 flex items-center justify-between gap-3"><p className="text-xs text-neutral-500">Replies use your SMTP account and are logged in this conversation.</p><button disabled={sendingReply || !replyDraft.trim()} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50">{sendingReply ? <Loader2 className="animate-spin" size={15} /> : <Send size={15} />}Send reply</button></div>
+                  <div className="mt-3 flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between"><p className="text-xs text-neutral-500">Replies use your SMTP account and are logged in this conversation.</p><button disabled={sendingReply || !replyDraft.trim()} className="inline-flex min-h-11 w-full items-center justify-center gap-2 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50 sm:w-auto">{sendingReply ? <Loader2 className="animate-spin" size={15} /> : <Send size={15} />}Send reply</button></div>
                 </form>
               </>;
-            })() : (() => {
+            })() : conversationView === "mailbox" ? selectedMailboxMessageId ? (() => {
               const message = mailboxMessages.find((item) => item.id === selectedMailboxMessageId);
               if (!message) return <p className="p-5 text-sm text-neutral-500">Inbox message not found. Refresh the mailbox and try again.</p>;
               const linkedThread = message.thread_id ? threads.find((thread) => thread.id === message.thread_id) : null;
@@ -1670,10 +2122,82 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     <p className="sm:col-span-2"><span className="font-medium">Received:</span> {new Date(message.received_at).toLocaleString()}</p>
                   </div>
                   <pre className="max-h-[55vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-neutral-200 bg-neutral-50 p-5 font-sans text-sm text-neutral-700">{message.body_text || "No plain-text body is available for this message."}</pre>
-                  {linkedThread && <button type="button" onClick={() => { setSelectedMailboxMessageId(null); selectThread(linkedThread.id); }} className="inline-flex items-center gap-2 rounded-lg border border-primary-200 px-3 py-2 text-sm font-medium text-primary-700 hover:bg-primary-50"><MessageSquare size={15} />Open campaign conversation</button>}
+                  {linkedThread && <button type="button" onClick={() => { setConversationView("campaigns"); setSelectedMailboxMessageId(null); setSelectedCampaignId(linkedThread.campaign_queue_id); selectThread(linkedThread.id); }} className="inline-flex items-center gap-2 rounded-lg border border-primary-200 px-3 py-2 text-sm font-medium text-primary-700 hover:bg-primary-50"><MessageSquare size={15} />Open campaign conversation</button>}
                 </article>
               </>;
-            })()}
+            })() : <>
+              <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-5">
+                <div><h2 className="font-semibold">Main IMAP Inbox</h2><p className="mt-1 text-xs text-neutral-500">General mailbox messages across all synced folders, separate from campaign conversations.</p></div>
+                <div className="flex items-center gap-2">
+                  {smtpAccounts.some((account) => account.imap_host?.trim()) && <button onClick={() => void syncRepliesNow()} disabled={syncingReplies} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium disabled:opacity-50">{syncingReplies ? <Loader2 className="animate-spin" size={14} /> : <RefreshCw size={14} />}Sync inbox</button>}
+                  <button onClick={() => void loadData(false)} title="Refresh inbox" aria-label="Refresh inbox" className="rounded-lg border border-neutral-200 p-2"><RefreshCw size={16} /></button>
+                </div>
+              </header>
+              {mailboxNotice && <p role={mailboxNotice.success ? "status" : "alert"} className={`mx-4 mt-4 rounded-lg border p-3 text-sm sm:mx-5 ${mailboxNotice.success ? "border-green-200 bg-green-50 text-green-800" : "border-amber-300 bg-amber-50 text-amber-900"}`}>{mailboxNotice.message}</p>}
+              {!smtpAccounts.some((account) => account.imap_host?.trim()) && <p role="status" className="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 sm:mx-5">Incoming replies cannot sync yet because no SMTP account has an IMAP inbox configured. Add an IMAP host in SMTP settings, or configure the internal webhook if your mail host supports HTTP forwarding.</p>}
+              <nav aria-label="Inbox folders" className="flex flex-wrap gap-2 border-b border-neutral-200 p-3">
+                <button type="button" onClick={() => setSelectedMailboxFolder("all")} aria-pressed={selectedMailboxFolder === "all"} className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${selectedMailboxFolder === "all" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}><FolderOpen size={13} />All folders</button>
+                {visibleFolders.map((folder) => <button key={folder.path} type="button" onClick={() => setSelectedMailboxFolder(folder.path)} aria-pressed={selectedMailboxFolder === folder.path} className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${selectedMailboxFolder === folder.path ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}><Inbox size={13} />{folderLabel(folder)}</button>)}
+              </nav>
+              <section aria-label="IMAP mailbox messages">
+                <header className="border-b border-neutral-200 px-5 py-4"><h3 className="text-sm font-semibold">Mailbox messages <span className="text-neutral-400">({visibleMailboxMessages.length})</span></h3><p className="mt-1 text-xs text-neutral-500">Messages from the selected IMAP folder, including mail not linked to a campaign.</p></header>
+                {loading && mailboxMessages.length === 0 && !mailboxNotice ? <p className="p-8 text-center text-sm text-neutral-500"><Loader2 className="mr-2 inline animate-spin" size={16} />Loading inbox messages...</p> : visibleMailboxMessages.length === 0 ? <p className="border-b border-neutral-200 p-5 text-sm text-neutral-500">{mailboxNotice ? "Inbox messages could not be loaded. Retry the mailbox refresh or sync." : "No synced messages in this folder yet."}</p> : <div className="divide-y divide-neutral-100 border-b border-neutral-200">
+                  {visibleMailboxMessages.map((message) => <article key={message.id} className="flex items-center gap-2 p-4">
+                    <button type="button" onClick={() => setSelectedMailboxMessageId(message.id)} className="min-w-0 flex-1 text-left hover:text-primary-700">
+                      <span className="flex flex-wrap items-center justify-between gap-2"><span className="truncate text-sm font-medium text-neutral-800">{message.subject || "(No subject)"}</span><time className="text-[11px] text-neutral-400">{new Date(message.received_at).toLocaleString()}</time></span>
+                      <span className="mt-1 block truncate font-mono text-xs text-neutral-500">{message.sender_email || "Unknown sender"}{message.recipient_email ? ` → ${message.recipient_email}` : ""}</span>
+                      <span className="mt-1 block truncate text-xs text-neutral-500">{message.body_text.slice(0, 180)}</span>
+                    </button>
+                    <button type="button" onClick={() => void deleteMailboxMessage(message)} aria-label={`Delete inbox message ${message.subject || "without a subject"}`} title="Delete inbox message" className="shrink-0 rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
+                  </article>)}
+                </div>}
+                {mailboxHasMore && <div className="border-b border-neutral-200 p-4 text-center"><button type="button" onClick={() => void loadOlderMailboxMessages()} disabled={loadingOlderMailboxMessages} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3.5 py-2 text-sm font-medium disabled:opacity-50">{loadingOlderMailboxMessages && <Loader2 size={14} className="animate-spin" />}Load older messages</button></div>}
+              </section>
+            </> : selectedCampaignId ? <>
+              <header className="flex flex-wrap items-center gap-3 border-b border-neutral-200 p-5">
+                <button type="button" onClick={() => setSelectedCampaignId(null)} aria-label="Back to campaigns" className="rounded-lg border border-neutral-200 p-2"><ArrowLeft size={16} /></button>
+                <div className="min-w-0 flex-1"><h2 className="truncate font-semibold">{messages.find((message) => message.id === selectedCampaign?.message_id)?.subject ?? selectedCampaignThreads[0]?.subject ?? "Campaign conversations"}</h2><p className="mt-1 text-xs text-neutral-500">{selectedCampaign ? new Date(selectedCampaign.created_at).toLocaleString() : ""} · {selectedCampaign?.total_sent ?? 0} sent</p></div>
+                <ReplyCountBadge count={campaignReplyCount} />
+                {selectedCampaign && <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-xs font-medium capitalize text-neutral-700">{selectedCampaign.status}</span>}
+              </header>
+              {!selectedCampaign ? <p className="p-8 text-center text-sm text-neutral-500">Campaign not found. Refresh the campaign list and try again.</p> : selectedCampaignThreads.length === 0 ? <p className="p-8 text-center text-sm text-neutral-500">{selectedCampaign.total_sent > 0 ? "Recipient conversation records for this campaign are not available yet." : "This campaign has no sent recipient conversations yet."}</p> : <div className="divide-y divide-neutral-100">
+                {selectedCampaignThreads.map((thread) => {
+                  const latestAttempt = latestAttemptForThread(thread);
+                  return <article key={thread.id} className="flex items-center gap-2 p-4">
+                    <button type="button" onClick={() => selectThread(thread.id)} className="flex min-w-0 flex-1 items-start justify-between gap-4 text-left hover:text-primary-700">
+                      <span className="min-w-0 flex-1">
+                        <span className="flex flex-wrap items-center gap-2"><span className="truncate text-sm font-medium text-neutral-800">{thread.subject}</span><ReplyCountBadge count={campaignReplyCounts[thread.id] ?? 0} /><span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${thread.status === "delivered" ? "bg-green-50 text-green-700" : thread.status === "failed" || thread.status === "bounced" || thread.status === "complained" ? "bg-red-50 text-red-700" : thread.status === "replied" ? "bg-primary-50 text-primary-700" : "bg-neutral-100 text-neutral-600"}`}>{thread.status}</span>{latestAttempt && <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${latestAttempt.outcome === "sent" ? "bg-green-50 text-green-700" : latestAttempt.outcome === "failed" ? "bg-red-50 text-red-700" : "bg-amber-50 text-amber-800"}`}>Latest attempt: {latestAttempt.outcome}</span>}</span>
+                        <span className="mt-1 block truncate font-mono text-xs text-neutral-500">{thread.recipient_email}</span>
+                        <span className="mt-1 block truncate text-xs text-neutral-500">{thread.body.replace(/<[^>]*>/g, " ").slice(0, 180)}</span>
+                      </span>
+                      <time className="shrink-0 text-right text-[11px] text-neutral-400">{new Date(thread.last_activity_at).toLocaleString()}</time>
+                    </button>
+                    <button type="button" onClick={() => void deleteConversation(thread)} aria-label={`Delete conversation with ${thread.recipient_email}`} title="Delete conversation" className="shrink-0 rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
+                  </article>;
+                })}
+              </div>}
+            </> : <>
+              <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-5">
+                <div><h2 className="font-semibold">Campaign Conversations</h2><p className="mt-1 text-xs text-neutral-500">Campaign delivery and recipient threads stay separate from general mailbox mail.</p></div>
+                <button type="button" onClick={() => void loadData(false)} title="Refresh campaigns" aria-label="Refresh campaigns" className="rounded-lg border border-neutral-200 p-2"><RefreshCw size={16} /></button>
+              </header>
+              {loading ? <p className="p-8 text-center text-sm text-neutral-500"><Loader2 className="mr-2 inline animate-spin" size={16} />Loading campaigns...</p> : campaigns.length === 0 ? <p className="p-8 text-center text-sm text-neutral-500">Campaigns will appear here after messages are queued.</p> : <div className="divide-y divide-neutral-100">
+                {campaigns.map((campaign) => {
+                  const campaignThreadsForSummary = campaignThreads.filter((thread) => thread.campaign_queue_id === campaign.id);
+                  const campaignMessage = messages.find((message) => message.id === campaign.message_id);
+                  const replies = campaignThreadsForSummary.reduce((total, thread) => total + (campaignReplyCounts[thread.id] ?? 0), 0);
+                  const latestAttempt = deliveryAttempts.find((attempt) => attempt.campaign_queue_id === campaign.id);
+                  const latestStatus = latestAttempt?.outcome ?? campaignThreadsForSummary[0]?.status ?? campaign.status;
+                  return <button key={campaign.id} type="button" onClick={() => setSelectedCampaignId(campaign.id)} className="block w-full border-b border-neutral-100 p-4 text-left transition-colors last:border-b-0 hover:bg-neutral-50">
+                    <span className="flex flex-wrap items-start justify-between gap-3">
+                      <span className="min-w-0 flex-1"><span className="block truncate text-sm font-semibold text-neutral-800">{campaignMessage?.subject ?? campaignThreadsForSummary[0]?.subject ?? "Untitled campaign"}</span><time className="mt-1 block text-xs text-neutral-500">{new Date(campaign.created_at).toLocaleString()}</time></span>
+                      <span className={`rounded-full px-2.5 py-1 text-[10px] font-semibold capitalize ${latestStatus === "sent" || latestStatus === "delivered" || latestStatus === "completed" ? "bg-green-50 text-green-700" : latestStatus === "failed" || latestStatus === "bounced" ? "bg-red-50 text-red-700" : "bg-neutral-100 text-neutral-600"}`}>Latest: {latestStatus}</span>
+                    </span>
+                    <span className="mt-3 flex flex-wrap items-center gap-x-5 gap-y-2 text-xs text-neutral-600"><span><strong className="text-neutral-800">{campaign.total_sent.toLocaleString()}</strong> sent</span>{replies > 0 && <span className="inline-flex items-center gap-1.5"><ReplyCountBadge count={replies} /><span>replies</span></span>}<span>{campaign.total_failed.toLocaleString()} failed</span></span>
+                  </button>;
+                })}
+              </div>}
+            </>}
           </section>}
         </section>
 
@@ -1783,6 +2307,19 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             <p className="text-xs text-neutral-500">Delivery follows the selected SMTP provider’s adaptive sending limits and pauses when credits are unavailable.</p>
             <footer className="flex flex-wrap gap-2 pt-2"><button onClick={() => void dispatch()} disabled={busy || !config || previewCount === null || previewCount === 0 || (sendTiming === "scheduled" && (!scheduledAt || new Date(scheduledAt).getTime() <= Date.now())) || (isReminder && (!reminderSubject.trim() || !reminderBody.trim()))} className="inline-flex items-center gap-2 px-4 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium disabled:opacity-50">{sendTiming === "now" ? <Send size={15} /> : <Clock size={15} />}{sendTiming === "now" ? (isReminder ? "Send reminder now" : "Send now") : (isReminder ? "Schedule reminder" : "Schedule email")}</button></footer>
           </div>
+        </section>
+      </div>}
+      {previewSavedTemplate && <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6" onClick={() => setPreviewSavedTemplate(null)}>
+        <button type="button" aria-label="Close template preview" className="absolute inset-0 bg-black/70" onClick={() => setPreviewSavedTemplate(null)} />
+        <section role="dialog" aria-modal="true" aria-labelledby="saved-template-preview-title" className="relative max-h-[94vh] w-full max-w-5xl overflow-y-auto rounded-2xl border border-neutral-200 bg-white p-4 shadow-2xl sm:p-6" onClick={(event) => event.stopPropagation()}>
+          <header className="mb-4 flex items-center justify-between gap-3">
+            <div className="min-w-0">
+              <p className="text-xs font-semibold uppercase tracking-wide text-neutral-500">HTML email preview</p>
+              <h2 id="saved-template-preview-title" className="mt-1 truncate text-lg font-semibold">{previewSavedTemplate.subject || "Untitled template"}</h2>
+            </div>
+            <button type="button" onClick={() => setPreviewSavedTemplate(null)} aria-label="Close template preview" className="shrink-0 rounded-lg border border-neutral-200 p-2 text-neutral-600 hover:bg-neutral-100"><X size={17} /></button>
+          </header>
+          <HtmlEmailPreview html={previewSavedTemplate.body} subject={previewSavedTemplate.subject} />
         </section>
       </div>}
     </div>

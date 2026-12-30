@@ -16,6 +16,16 @@ export interface ScrapeOptions {
   intent?: string;
 }
 
+export function uniqueScrapedEmails(emails: readonly string[]): string[] {
+  const unique = new Map<string, string>();
+  for (const rawEmail of emails) {
+    const email = rawEmail.trim();
+    const key = email.toLowerCase();
+    if (key && !unique.has(key)) unique.set(key, email);
+  }
+  return [...unique.values()];
+}
+
 export async function scrapeDomains(
   domains: string[],
   accessToken: string,

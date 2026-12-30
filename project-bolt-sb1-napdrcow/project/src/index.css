@@ -67,6 +67,11 @@
     @apply inline-flex min-w-5 items-center justify-center rounded-full bg-red-100 px-1.5 py-0.5 text-[10px] font-bold leading-none text-red-700;
   }
 
+  .domain-preloader-ring {
+    border-color: #d9edff;
+    border-top-color: #1d72f4;
+  }
+
   .message-manager button {
     @apply transition-colors duration-150;
   }
@@ -77,6 +82,11 @@
 
   .message-manager button:disabled {
     @apply cursor-not-allowed;
+  }
+
+  .email-template-preview-canvas {
+    background-color: #fff !important;
+    color: #111827 !important;
   }
 }
 
@@ -121,6 +131,12 @@
 }
 
 .theme-black .bg-white { background-color: #050505 !important; }
+.theme-black .email-scraper-page .bg-white,
+.theme-black .domain-scraping-page .bg-white { background-color: #000 !important; }
+.theme-black .message-manager .email-template-preview-canvas {
+  background-color: #fff !important;
+  color: #111827 !important;
+}
 .theme-black .bg-neutral-50 { background-color: #000 !important; }
 .theme-black .bg-neutral-100 { background-color: #090d14 !important; }
 .theme-black .bg-neutral-200 { background-color: #111827 !important; }
@@ -230,6 +246,28 @@
   box-shadow: 0 12px 28px rgb(0 0 0 / 35%);
 }
 
+.theme-black .message-thread-sent {
+  background-color: #071626 !important;
+  border-color: #1e40af !important;
+  border-left-color: #60a5fa !important;
+}
+
+.theme-black .message-thread-reply {
+  background-color: #062618 !important;
+  border-color: #166534 !important;
+  border-left-color: #4ade80 !important;
+}
+
+.theme-black .reply-count-badge {
+  background-color: #062618 !important;
+  border-color: #166534 !important;
+  color: #86efac !important;
+}
+
+.theme-black .message-reply-composer {
+  background-color: #050505 !important;
+}
+
 .theme-black .nav-item-active {
   background-color: #071626 !important;
   color: #8ecdff !important;
@@ -242,6 +280,50 @@
 .theme-black .nav-unread-badge {
   background-color: #7f1d1d !important;
   color: #fecaca !important;
+}
+
+.theme-black .domain-preloader-ring {
+  border-color: #1e3a8a;
+  border-top-color: #8ecdff;
+  box-shadow: 0 0 18px rgb(59 130 246 / 28%);
+}
+
+.theme-black .email-extraction-dashboard .bg-blue-100 { background-color: #071626 !important; }
+.theme-black .email-extraction-dashboard .bg-green-100 { background-color: #062618 !important; }
+.theme-black .email-extraction-dashboard .bg-amber-100 { background-color: #2b1d05 !important; }
+.theme-black .email-scraper-page .bg-blue-50 { background-color: #071626 !important; }
+.theme-black .email-scraper-page .text-blue-800 { color: #bfdbfe !important; }
+.theme-black .email-extraction-dashboard .text-blue-800,
+.theme-black .email-extraction-dashboard .text-blue-900,
+.theme-black .email-extraction-dashboard .text-blue-200 { color: #bfdbfe !important; }
+.theme-black .email-extraction-dashboard .text-violet-800,
+.theme-black .email-extraction-dashboard .text-violet-900,
+.theme-black .email-extraction-dashboard .text-violet-200 { color: #ddd6fe !important; }
+.theme-black .email-extraction-dashboard .text-green-800,
+.theme-black .email-extraction-dashboard .text-green-900,
+.theme-black .email-extraction-dashboard .text-green-200 { color: #86efac !important; }
+.theme-black .email-extraction-dashboard .text-amber-800,
+.theme-black .email-extraction-dashboard .text-amber-200 { color: #fbbf24 !important; }
+.theme-black .email-extraction-dashboard .border-blue-200,
+.theme-black .email-extraction-dashboard .border-blue-800 { border-color: #1e40af !important; }
+.theme-black .email-extraction-dashboard .border-violet-200,
+.theme-black .email-extraction-dashboard .border-violet-800 { border-color: #5b21b6 !important; }
+.theme-black .email-extraction-dashboard .border-green-200,
+.theme-black .email-extraction-dashboard .border-green-800 { border-color: #166534 !important; }
+
+.theme-black .maps-scraper-page [class~="hover:bg-neutral-50"]:hover,
+.theme-black .maps-scraper-page [class~="hover:bg-neutral-100"]:hover,
+.theme-black .maps-scrape-history [class~="hover:bg-neutral-50"]:hover,
+.theme-black .maps-scrape-history [class~="hover:bg-neutral-100"]:hover {
+  background-color: #111827 !important;
+}
+
+.theme-black .maps-scraper-page [class~="hover:bg-primary-50"]:hover {
+  background-color: #071626 !important;
+}
+
+.theme-black .maps-scrape-history [class~="hover:bg-red-50"]:hover {
+  background-color: #2b0b0b !important;
 }
 
 .theme-black ::-webkit-scrollbar-thumb { background: #374151; }

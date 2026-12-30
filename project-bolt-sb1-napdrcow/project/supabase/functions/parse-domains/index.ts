@@ -1,5 +1,4 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { filterRelevantCompanies } from "../_shared/company-intent.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -22,37 +21,52 @@ const DISTRIBUTOR_LISTING_MARKERS = [
   "vendor search results", "seller search results",
 ];
 
-const TARGET_URL_ENTITIES = [
-  "exhibitor", "exhibitors", "participant", "participants", "supplier", "suppliers",
-  "vendor", "vendors", "seller", "sellers", "manufacturer", "manufacturers",
-  "distributor", "distributors",
+const ASSOCIATION_LISTING_MARKERS = [
+  "association members", "members directory", "member directory", "member list",
+  "membership directory", "find a member", "find a supplier", "professional directory",
+  "industry association", "trade association", "chamber of commerce", "chamber members",
+  "registered members", "our members", "member companies",
+];
+
+const REGISTRY_LISTING_MARKERS = [
+  "commercial registry", "business registry", "company register", "business register",
+  "registered companies", "registered businesses", "company records", "registry search",
+  "corporate registry", "public register", "official register",
+];
+
+const GENERAL_DIRECTORY_MARKERS = [
+  "business directory", "company directory", "business listings", "company listings",
+  "local businesses", "business search", "company search", "directory of businesses",
+  "directory of companies", "resource directory", "service providers",
 ];
 
 const TARGET_URL_DIRECTORY_MARKERS = [
   "directory", "directories", "list", "lists", "catalog", "catalogue", "catalogues",
-  "companies", "results", "exhibitor", "exhibitors", "participant", "participants",
-  "supplier", "suppliers", "vendor", "vendors", "seller", "sellers", "distributor",
-  "distributors", "manufacturer", "manufacturers",
+  "companies", "results", "member", "members", "registry", "registries", "register",
+  "registers", "associations", "chambers", "dealers", "partners", "agencies", "sponsors",
+  "professionals", "providers", "resources", "exhibitors", "participants", "suppliers",
+  "vendors", "sellers", "distributors", "manufacturers",
 ];
-
-const BLOCKED_URL_SEGMENTS = new Set([
-  "affiliate", "affiliates", "career", "careers", "cookie", "cookies", "job", "jobs",
-  "legal", "partner", "partners", "partnership", "partnerships", "policy", "policies",
-  "privacy", "terms",
-]);
 
 const LISTING_ELEMENT_MARKERS = /(?:^|[-_\s])(?:card|item|listing|result|company|profile|entry|record)(?:$|[-_\s])/i;
 const LISTING_WRAPPER_MARKERS = /(?:^|[-_\s])(?:description|wrapper|container|main|grid|pagination|category|categories|filters|header|footer|navigation|body)(?:$|[-_\s])/i;
-const NON_PROFILE_ACTION_MARKERS = /(?:^|[/\s_-])(?:application|apply|stand|ticket|registration|register|enquiry|enquire|sponsor|sponsorship)(?:$|[/\s_-])/i;
-const GENERIC_LINK_LABELS = new Set(["website", "visit", "visit website", "details", "more", "learn more", "view", "click here"]);
+const NON_PROFILE_ACTION_MARKERS = /(?:^|[/\s_-])(?:application|apply|stand|ticket|registration|register|enquiry|enquire)(?:$|[/\s_-])/i;
+const GENERIC_LINK_LABELS = new Set([
+  "website", "web site", "homepage", "home page", "official website", "company website",
+  "visit", "visit website", "details", "more", "learn more", "view", "click here",
+]);
 const WEBSITE_LINK_LABELS = /(?:website|web site|homepage|home page|official site|company site|visit site)/i;
-const PROFILE_PATH_MARKERS = /(?:company|profile|exhibitor|participant|supplier|vendor|seller|distributor|manufacturer|about|contact|team|organization|organisation)/i;
-const MAX_DIRECTORY_PAGES = 100;
+const PROFILE_PATH_MARKERS = /(?:company|profile|exhibitor|participant|supplier|vendor|seller|distributor|manufacturer|member|business|dealer|partner|agency|sponsor|professional|organization|organisation)/i;
+const MAX_DIRECTORY_PAGES = 250;
+const MAX_DIRECTORY_ENTRIES = 5000;
+const SITE_CRAWL_BATCH_SIZE = 4;
+const PREVIEW_CRAWL_BATCH_TIMEOUT_MS = 9000;
+const MAX_STORED_CRAWL_FAILURES = 50;
 const PROFILE_FETCH_BATCH_SIZE = 4;
 const MAX_PROFILE_PAGES_PER_EXHIBITOR = 10;
-const MAX_EXTERNAL_HREFS_PER_EXHIBITOR = 20;
 const MAX_EXTERNAL_REDIRECTS = 5;
-const MAX_EXHIBITOR_PROCESSING_MS = 25000;
+const MAX_LISTING_PROCESSING_MS = 9000;
+const NON_PAGE_EXTENSIONS = /\.(?:css|js|mjs|map|png|jpe?g|gif|svg|webp|ico|woff2?|ttf|eot|pdf|zip|mp4|webm)$/i;
 
 const CATEGORY_KEYWORDS: Record<string, string[]> = {
   "Technology & IT": ["tech", "technology", "software", "it", "digital", "cloud", "data", "ai", "cyber", "saas", "app"],
@@ -60,6 +74,7 @@ const CATEGORY_KEYWORDS: Record<string, string[]> = {
   "Energy": ["energy", "solar", "wind", "power", "renewable", "electric", "battery"],
   "Healthcare": ["health", "medical", "pharma", "biotech", "clinic", "hospital", "med"],
   "Food & Beverage": ["food", "beverage", "drink", "catering", "restaurant", "gastronomy", "wine"],
+  "Plumbing": ["plumb", "pipefitter", "drain cleaning", "sewer service"],
   "Construction": ["construct", "building", "architect", "engineering", "infra"],
   "Automotive": ["auto", "car", "vehicle", "mobility", "transport"],
   "Fashion & Apparel": ["fashion", "apparel", "clothing", "textile", "garment", "wear"],
@@ -77,6 +92,10 @@ const COMMON_PUBLIC_SUFFIXES = new Set([
   "info", "biz", "shop", "store", "online", "site", "tech", "app",
   "dev", "ai", "cloud", "agency", "world", "hub", "group", "global",
   "inc", "ltd", "industries", "systems", "solutions", "services",
+  "co.uk", "org.uk", "com.au", "net.au", "org.au", "com.br", "com.cn", "com.hk",
+  "com.sg", "co.in", "co.jp", "co.za", "com.mx", "com.tr", "com.tw", "co.kr",
+  "com.kr", "co.nz", "co.id", "co.th", "co.ke", "com.ng", "com.pk", "com.ph",
+  "com.ar", "com.co", "com.ua", "co.il", "com.sa",
 ]);
 
 function categorize(text: string): string {
@@ -84,7 +103,7 @@ function categorize(text: string): string {
   for (const [category, keywords] of Object.entries(CATEGORY_KEYWORDS)) {
     if (keywords.some((k) => lower.includes(k))) return category;
   }
-  return "Other";
+  return "General";
 }
 
 function stripNonContentHtml(html: string): string {
@@ -93,26 +112,34 @@ function stripNonContentHtml(html: string): string {
     .replace(/<(script|style|noscript|nav|header|footer|aside)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
 }
 
-function detectSourceType(html: string): string {
+function detectSourceType(html: string, sourceUrl?: URL): string {
   const content = html.replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").toLowerCase();
-  if (EXHIBITION_LISTING_MARKERS.some((marker) => content.includes(marker))) return "exhibition";
+  const location = `${sourceUrl?.hostname ?? ""} ${sourceUrl?.pathname ?? ""} ${sourceUrl?.search ?? ""}`
+    .toLowerCase().replace(/[^a-z0-9]+/g, " ");
+  const context = `${location} ${content}`;
+  if (REGISTRY_LISTING_MARKERS.some((marker) => context.includes(marker)) || /\b(?:registry|registries|register|registers)\b/.test(location)) return "registry";
+  if (ASSOCIATION_LISTING_MARKERS.some((marker) => context.includes(marker)) || /\b(?:association|associations|chamber|chambers)\b/.test(location)) return "association";
+  if (/\b(?:member|members|membership)\b/.test(location) && /\b(?:directory|directories|list|lists|search)\b/.test(location)) return "association";
+  if (EXHIBITION_LISTING_MARKERS.some((marker) => content.includes(marker)) || /\b(?:exhibitor|exhibitors|participant|participants)\b/.test(location)) return "exhibition";
   if (DISTRIBUTOR_LISTING_MARKERS.some((marker) => content.includes(marker))) return "b2b";
+  if (GENERAL_DIRECTORY_MARKERS.some((marker) => context.includes(marker))) return "directory";
+  if (sourceUrl && TARGET_URL_DIRECTORY_MARKERS.some((marker) =>
+    `${sourceUrl.hostname} ${sourceUrl.pathname}`.toLowerCase().split(/[^a-z0-9]+/).includes(marker)
+  )) return "general_list";
+  if (/<(?:table|ul|ol|article|dl)\b/i.test(html) &&
+    (html.match(/<a\b[^>]*href\s*=/gi) ?? []).length >= 2) return "general_list";
   return "generic";
-}
-
-function isDesignatedTargetUrl(url: URL): boolean {
-  const pathTokens = `${url.pathname} ${url.search}`.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-  if (pathTokens.some((token) => BLOCKED_URL_SEGMENTS.has(token))) return false;
-  const tokens = `${url.hostname} ${url.pathname}`.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-  const hasTargetEntity = TARGET_URL_ENTITIES.some((marker) => tokens.includes(marker));
-  const hasDirectoryMarker = TARGET_URL_DIRECTORY_MARKERS.some((marker) => tokens.includes(marker));
-  return hasTargetEntity && hasDirectoryMarker;
 }
 
 function extractRootDomain(host: string): string {
   const parts = host.split(".");
   if (parts.length <= 2) return host;
-  const twoPartTlds = ["co.uk", "co.jp", "com.au", "com.br", "co.nz", "com.cn", "co.in"];
+  const twoPartTlds = [
+    "co.uk", "org.uk", "com.au", "net.au", "org.au", "com.br", "com.cn", "com.hk",
+    "com.sg", "co.in", "co.jp", "co.za", "com.mx", "com.tr", "com.tw", "co.kr",
+    "com.kr", "co.nz", "co.id", "co.th", "co.ke", "com.ng", "com.pk", "com.ph",
+    "com.ar", "com.co", "com.ua", "co.il", "com.sa",
+  ];
   const lastTwo = parts.slice(-2).join(".");
   if (twoPartTlds.includes(lastTwo)) {
     return parts.slice(-3).join(".");
@@ -126,7 +153,7 @@ interface ExtractedDomain {
   business_name: string;
   service_summary: string;
   category: string;
-  source: "exhibition" | "b2b";
+  source: "exhibition" | "b2b" | "website";
   source_page_url: string | null;
   directory_href: string | null;
   directory_hrefs: string[];
@@ -144,6 +171,19 @@ const SOCIAL_UTILITY_DOMAINS = [
   "bootstrapcdn.com", "fontawesome.com",
   "wordpress.com", "wp.com", "gravatar.com", "addtoany.com",
   "addthis.com", "sharethis.com",
+  "bit.ly", "tinyurl.com", "t.co", "ow.ly", "buff.ly", "lnkd.in", "linktr.ee",
+  "rebrand.ly", "shorturl.at", "rb.gy",
+  "yelp.com", "yellowpages.com", "whitepages.com", "superpages.com", "bbb.org",
+  "crunchbase.com", "zoominfo.com", "kompass.com", "europages.com", "thomasnet.com",
+  "alibaba.com", "made-in-china.com", "globalsources.com", "tradeindia.com", "indiamart.com",
+  "manta.com", "mapquest.com", "opencorporates.com", "dnb.com", "bloomberg.com",
+  "foursquare.com", "cylex.com", "bizapedia.com", "merchantcircle.com", "yellowbook.com",
+  "chamberofcommerce.com", "trustpilot.com", "tripadvisor.com", "globaltradefairs.com",
+  "10times.com", "eventseye.com", "tradefairdates.com", "tradekey.com", "ec21.com",
+  "ecplaza.net", "dhgate.com", "exporthub.com", "etsy.com", "ebay.com", "amazon.com",
+  "stripe.com", "paypal.com", "adyen.com", "checkout.com", "klarna.com",
+  "squareup.com", "braintreepayments.com", "authorize.net", "worldpay.com",
+  "razorpay.com", "payoneer.com", "2checkout.com",
 ];
 
 function isSocialOrUtility(host: string): boolean {
@@ -152,6 +192,17 @@ function isSocialOrUtility(host: string): boolean {
 
 function isCommonPublicSuffix(domain: string): boolean {
   return COMMON_PUBLIC_SUFFIXES.has(domain);
+}
+
+function getEntryCategory(entry: DirectoryEntry, additionalContext = ""): string {
+  if (entry.category && entry.category !== "General") return entry.category;
+  return categorize(`${entry.name} ${entry.service_summary} ${additionalContext}`);
+}
+
+function resultSourceForType(sourceType: string): ExtractedDomain["source"] {
+  if (sourceType === "exhibition") return "exhibition";
+  if (sourceType === "b2b") return "b2b";
+  return "website";
 }
 
 interface HrefLink {
@@ -165,6 +216,7 @@ interface HrefLink {
 interface DirectoryEntry {
   name: string;
   service_summary: string;
+  category?: string;
   directory_href: string | null;
   directory_hrefs: string[];
   source_page_url: string;
@@ -181,6 +233,7 @@ interface StoredDirectoryEntry extends Omit<DirectoryEntry, "profile_url" | "hre
 function storeDirectoryEntry(entry: DirectoryEntry): StoredDirectoryEntry {
   return {
     ...entry,
+    directory_hrefs: entry.directory_hrefs.filter((href): href is string => typeof href === "string"),
     profile_url: entry.profile_url?.toString() ?? null,
     href_links: entry.href_links.map((link) => ({
       ...link,
@@ -189,11 +242,16 @@ function storeDirectoryEntry(entry: DirectoryEntry): StoredDirectoryEntry {
   };
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
 function isStoredDirectoryEntry(value: unknown): value is StoredDirectoryEntry {
   if (!value || typeof value !== "object") return false;
   const entry = value as Record<string, unknown>;
   return typeof entry.name === "string" &&
     typeof entry.service_summary === "string" &&
+    (entry.category === undefined || typeof entry.category === "string") &&
     (typeof entry.directory_href === "string" || entry.directory_href === null) &&
     Array.isArray(entry.directory_hrefs) &&
     entry.directory_hrefs.every((href) => typeof href === "string") &&
@@ -232,7 +290,7 @@ function isExtractedDomain(value: unknown): value is ExtractedDomain {
     typeof entry.business_name === "string" &&
     typeof entry.service_summary === "string" &&
     typeof entry.category === "string" &&
-    (entry.source === "exhibition" || entry.source === "b2b") &&
+    (entry.source === "exhibition" || entry.source === "b2b" || entry.source === "website") &&
     (typeof entry.source_page_url === "string" || entry.source_page_url === null) &&
     (typeof entry.directory_href === "string" || entry.directory_href === null) &&
     Array.isArray(entry.directory_hrefs) &&
@@ -287,19 +345,31 @@ function extractHrefLinks(html: string, baseUrl: URL): HrefLink[] {
   while ((tagMatch = tagPattern.exec(html)) !== null) {
     const tagName = tagMatch[1].toLowerCase();
     const attributes = tagMatch[2];
-    const href = getAttributeValue(attributes, "href");
-    if (href === null) continue;
+    const inlineNavigation = getAttributeValue(attributes, "onclick")
+      ?.match(/(?:location(?:\.href)?\s*=|window\.open\s*\()\s*["']([^"']+)["']/i)?.[1];
+    const href = getAttributeValue(attributes, "href") ?? (tagName === "button" || tagName === "form"
+      ? getAttributeValue(attributes, "action") ??
+        getAttributeValue(attributes, "data-href") ??
+        getAttributeValue(attributes, "data-url") ??
+        getAttributeValue(attributes, "data-next-url") ??
+        getAttributeValue(attributes, "data-load-more-url") ??
+        getAttributeValue(attributes, "data-endpoint") ??
+        getAttributeValue(attributes, "data-api-url") ??
+        getAttributeValue(attributes, "formaction") ??
+        inlineNavigation
+      : inlineNavigation);
+    if (typeof href !== "string" || !href.trim()) continue;
     let label = getAttributeValue(attributes, "aria-label") ||
       getAttributeValue(attributes, "title") || getAttributeValue(attributes, "alt") || "";
     let imageAlt = "";
-    if (tagName === "a") {
+    if (tagName === "a" || tagName === "button") {
       const contentStart = tagPattern.lastIndex;
-      const closingAnchor = html.toLowerCase().indexOf("</a", contentStart);
-      const nextAnchorMatch = /<a\b/i.exec(html.slice(contentStart));
-      const nextAnchor = nextAnchorMatch ? contentStart + nextAnchorMatch.index : -1;
-      const contentEnd = closingAnchor >= 0 && (nextAnchor < 0 || closingAnchor < nextAnchor)
-        ? closingAnchor
-        : nextAnchor >= 0 ? nextAnchor : contentStart;
+      const closingTag = html.toLowerCase().indexOf(`</${tagName}`, contentStart);
+      const nextTagMatch = new RegExp(`<${tagName}\\b`, "i").exec(html.slice(contentStart));
+      const nextTag = nextTagMatch ? contentStart + nextTagMatch.index : -1;
+      const contentEnd = closingTag >= 0 && (nextTag < 0 || closingTag < nextTag)
+        ? closingTag
+        : nextTag >= 0 ? nextTag : contentStart;
       const anchorHtml = html.slice(contentStart, contentEnd);
       const imageAttributes = anchorHtml.match(/<img\b([^>]*)>/i)?.[1] ?? "";
       imageAlt = getAttributeValue(imageAttributes, "alt") ?? "";
@@ -324,30 +394,259 @@ function extractHrefLinks(html: string, baseUrl: URL): HrefLink[] {
   return links;
 }
 
+interface HtmlBlock {
+  tag: string;
+  attributes: string;
+  html: string;
+}
+
+function extractHtmlBlocks(html: string): HtmlBlock[] {
+  const tagPattern = /<\/?([a-z][a-z0-9:-]*)\b([^>]*)>/gi;
+  const voidTags = new Set(["area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"]);
+  const candidateTags = new Set(["tr", "li", "article", "dl", "div", "section"]);
+  const stack: Array<{ tag: string; attributes: string; start: number }> = [];
+  const blocks: HtmlBlock[] = [];
+  let match: RegExpExecArray | null;
+  while ((match = tagPattern.exec(html)) !== null) {
+    const tag = match[1].toLowerCase();
+    if (match[0][1] === "/") {
+      let index = stack.length - 1;
+      while (index >= 0 && stack[index].tag !== tag) index--;
+      if (index < 0) continue;
+      for (let frameIndex = stack.length - 1; frameIndex >= index; frameIndex--) {
+        const frame = stack[frameIndex];
+        if (candidateTags.has(frame.tag)) {
+          blocks.push({
+            tag: frame.tag,
+            attributes: frame.attributes,
+            html: html.slice(frame.start, tagPattern.lastIndex),
+          });
+        }
+      }
+      stack.length = index;
+      continue;
+    }
+
+    if (!voidTags.has(tag) && !/\/\s*>$/.test(match[0])) {
+      stack.push({ tag, attributes: match[2], start: match.index });
+    }
+  }
+  return blocks;
+}
+
+function extractJsonLdDirectoryEntries(html: string, sourceUrl: URL, pageNumber: number): DirectoryEntry[] {
+  const entries: DirectoryEntry[] = [];
+  const scripts = html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi);
+  for (const script of scripts) {
+    const attributes = script[1];
+    const scriptType = getAttributeValue(attributes, "type")?.toLowerCase() ?? "";
+    const scriptId = getAttributeValue(attributes, "id")?.toLowerCase() ?? "";
+    if (scriptType !== "application/ld+json" && scriptType !== "application/json" &&
+      !/(?:next_data|nuxt|initial_state|state_data)/i.test(scriptId)) continue;
+    let data: unknown;
+    try {
+      data = JSON.parse(script[2].replace(/^\s*<!--|-->\s*$/g, "").trim());
+    } catch (error) {
+      console.warn("Skipping invalid JSON-LD in a directory page:", error instanceof Error ? error.message : "invalid JSON");
+      continue;
+    }
+
+    const visit = (value: unknown) => {
+      if (Array.isArray(value)) {
+        value.forEach(visit);
+        return;
+      }
+      if (!value || typeof value !== "object") return;
+      const record = value as Record<string, unknown>;
+      const item = record.item && typeof record.item === "object" ? record.item as Record<string, unknown> : record;
+      const name = typeof item.name === "string" ? cleanHtmlText(item.name) : "";
+      if (name) {
+        const urls = [
+          ...["url", "website", "websiteUrl", "homepage", "homePage", "officialWebsite"]
+            .flatMap((key) => typeof item[key] === "string" ? [item[key] as string] : []),
+          ...(typeof item.sameAs === "string" ? [item.sameAs] : []),
+          ...(Array.isArray(item.sameAs) ? item.sameAs.filter((url): url is string => typeof url === "string") : []),
+        ];
+        const hrefLinks = urls.flatMap((href): HrefLink[] => {
+          const url = resolveHref(href, sourceUrl);
+          if (!url) return [];
+          const preferredWebsite = [
+            item.url, item.website, item.websiteUrl, item.homepage, item.homePage, item.officialWebsite,
+          ].includes(href);
+          return [{
+            href,
+            url,
+            label: preferredWebsite ? "Official website" : "Related profile",
+            tag_name: "a",
+            preferred_website: preferredWebsite,
+          }];
+        });
+        const profileUrl = hrefLinks.find((link) =>
+          link.url && isSameSite(link.url, sourceUrl.hostname) && !isSamePagePath(link.url, sourceUrl)
+        )?.url ?? null;
+        if (hrefLinks.length > 0) {
+          const description = typeof item.description === "string" ? cleanHtmlText(item.description) : "";
+          const category = typeof item.category === "string" ? cleanHtmlText(item.category)
+            : typeof item.industry === "string" ? cleanHtmlText(item.industry) : "";
+          entries.push({
+            name: name.slice(0, 120),
+            service_summary: [category, description].filter(Boolean).join(" · ").slice(0, 240) || "Core services not listed in source.",
+            category: category || inferDirectoryIntent(`${name} ${description}`, sourceUrl) || "General",
+            directory_href: profileUrl?.toString() ?? null,
+            directory_hrefs: urls,
+            source_page_url: sourceUrl.toString(),
+            source_page_number: pageNumber,
+            profile_url: profileUrl,
+            href_links,
+          });
+        }
+      }
+      Object.values(record).forEach(visit);
+    };
+    visit(data);
+  }
+  return entries;
+}
+
+function extractRawJsonDirectoryEntries(content: string, sourceUrl: URL, pageNumber: number): DirectoryEntry[] {
+  const trimmed = content.trim();
+  if (!trimmed.startsWith("{") && !trimmed.startsWith("[")) return [];
+  let data: unknown;
+  try {
+    data = JSON.parse(trimmed);
+  } catch {
+    return [];
+  }
+
+  const entries: DirectoryEntry[] = [];
+  const visit = (value: unknown) => {
+    if (Array.isArray(value)) {
+      value.forEach(visit);
+      return;
+    }
+    if (!value || typeof value !== "object") return;
+    const record = value as Record<string, unknown>;
+    const firstString = (keys: string[]) => keys
+      .map((key) => record[key])
+      .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0)
+      ?.trim() ?? "";
+    const name = cleanHtmlText(firstString(["name", "companyName", "businessName", "organizationName", "title"]));
+    const urlFields = [
+      "url", "website", "websiteUrl", "homepage", "homePage", "officialWebsite",
+      "companyUrl", "domain", "href", "website_url",
+    ];
+    const rawUrls = urlFields.flatMap((key) => typeof record[key] === "string" ? [record[key] as string] : []);
+    const relatedUrls = [
+      ...(typeof record.sameAs === "string" ? [record.sameAs] : []),
+      ...(Array.isArray(record.sameAs) ? record.sameAs.filter((item): item is string => typeof item === "string") : []),
+    ];
+    const hrefLinks = [...rawUrls, ...relatedUrls].flatMap((rawUrl): HrefLink[] => {
+      const value = rawUrl.trim();
+      const candidate = /^(?:https?:\/\/|\/|\.\/|\.\.\/)/i.test(value)
+        ? value
+        : /^[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:[/:?#]|$)/i.test(value)
+          ? `https://${value}`
+          : value;
+      const url = resolveHref(candidate, sourceUrl);
+      if (!url || !isSafePublicWebUrl(url)) return [];
+      const preferredWebsite = urlFields.some((key) => record[key] === rawUrl);
+      return [{
+        href: rawUrl,
+        url,
+        label: preferredWebsite ? "Official website" : "Related profile",
+        tag_name: "a",
+        preferred_website: preferredWebsite,
+      }];
+    });
+    const externalDomain = hrefLinks.some((link) =>
+      link.url && !isSameSite(link.url, sourceUrl.hostname) && !isSocialOrUtility(link.url.hostname.toLowerCase())
+    );
+    const profileUrl = hrefLinks.find((link) =>
+      link.url && isSameSite(link.url, sourceUrl.hostname) && !isSamePagePath(link.url, sourceUrl)
+    )?.url ?? null;
+    if (name && hrefLinks.length > 0 && (externalDomain || profileUrl)) {
+      const category = firstString(["category", "industry", "specialty", "sector", "primaryCategory"]);
+      const description = firstString(["description", "summary", "tagline"]);
+      entries.push({
+        name: name.slice(0, 120),
+        service_summary: description.slice(0, 240) || "Core services not listed in source.",
+        category: category || inferDirectoryIntent(`${name} ${description}`, sourceUrl) || "General",
+        directory_href: profileUrl?.toString() ?? null,
+        directory_hrefs: rawUrls,
+        source_page_url: sourceUrl.toString(),
+        source_page_number: pageNumber,
+        profile_url: profileUrl,
+        href_links,
+      });
+    }
+    Object.values(record).forEach(visit);
+  };
+  visit(data);
+  return entries;
+}
+
 function extractDirectoryEntriesFromHtml(html: string, sourceUrl: URL, pageNumber: number): DirectoryEntry[] {
   const entries = new Map<string, DirectoryEntry>();
-  const recordPattern = /<(tr|li)\b[^>]*>[\s\S]*?<\/\1\s*>|<div\b[^>]*(?:class|id)=["'][^"']*["'][^>]*>[\s\S]*?<\/div\s*>|<a\b[^>]*>[\s\S]*?<\/a\s*>/gi;
-  let recordMatch: RegExpExecArray | null;
-  while ((recordMatch = recordPattern.exec(html)) !== null) {
-    const record = recordMatch[0];
-    const openingTag = record.slice(0, record.indexOf(">") + 1);
-    const isListRecord = /<(tr|li)\b/i.test(openingTag);
-    const containerMarker = getAttributeValue(openingTag, "class") ?? getAttributeValue(openingTag, "id") ?? "";
-    const isMarkedContainer = /^<div\b/i.test(openingTag) &&
-      LISTING_ELEMENT_MARKERS.test(containerMarker) &&
-      !LISTING_WRAPPER_MARKERS.test(containerMarker);
-    const anchorHref = /^<a\b/i.test(openingTag) ? getAttributeValue(openingTag, "href") : null;
-    const anchorUrl = anchorHref ? resolveHref(anchorHref, sourceUrl) : null;
-    const isProfileAnchor = /^<a\b/i.test(openingTag) && anchorUrl !== null &&
-      isSameSite(anchorUrl, sourceUrl.hostname) && !isSamePagePath(anchorUrl, sourceUrl) &&
-      PROFILE_PATH_MARKERS.test(anchorUrl.pathname);
-    if (!isListRecord && !isMarkedContainer && !isProfileAnchor) continue;
+  const visibleHtml = stripNonContentHtml(html);
+  const linkHtml = html.replace(/<!--([\s\S]*?)-->/g, " ")
+    .replace(/<(script|style|noscript)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ");
+  const pageCategory = inferDirectoryIntent(visibleHtml, sourceUrl) || "General";
+  const blocks = extractHtmlBlocks(visibleHtml);
+  const repeatedDivClasses = new Set<string>();
+  const classCounts = new Map<string, number>();
+  const structureCounts = new Map<string, number>();
+  const structureSignature = (value: string) =>
+    Array.from(value.matchAll(/<\/?([a-z][a-z0-9:-]*)\b[^>]*>/gi), (match) => match[1].toLowerCase()).join(",");
+  for (const block of blocks) {
+    if (block.tag !== "div") continue;
+    const className = getAttributeValue(block.attributes, "class")?.trim().toLowerCase();
+    if (className) classCounts.set(className, (classCounts.get(className) ?? 0) + 1);
+    if (block.html.length > 20000) continue;
+    const signature = structureSignature(block.html);
+    structureCounts.set(signature, (structureCounts.get(signature) ?? 0) + 1);
+  }
+  for (const [className, count] of classCounts) if (count > 1) repeatedDivClasses.add(className);
+  const repeatedDivStructures = new Set(
+    Array.from(structureCounts).filter(([, count]) => count > 1).map(([signature]) => signature),
+  );
+
+  const candidates = blocks.filter((block) => {
+    if (["tr", "li", "article", "dl"].includes(block.tag)) return true;
+    if (block.tag !== "div" && block.tag !== "section") return false;
+    const marker = `${getAttributeValue(block.attributes, "class") ?? ""} ${getAttributeValue(block.attributes, "id") ?? ""}`;
+    return LISTING_ELEMENT_MARKERS.test(marker) ||
+      (!LISTING_WRAPPER_MARKERS.test(marker) && (
+        repeatedDivClasses.has((getAttributeValue(block.attributes, "class") ?? "").trim().toLowerCase()) ||
+        (block.html.length <= 20000 && repeatedDivStructures.has(structureSignature(block.html)))
+      ));
+  }).sort((left, right) => left.html.length - right.html.length);
+
+  for (const candidate of candidates) {
+    const record = candidate.html;
     const hrefLinks = extractHrefLinks(record, sourceUrl);
+    const recordText = cleanHtmlText(record);
+    const textDomainPattern = /(?:https?:\/\/|www\.)[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:\/[^\s,;)]*)?|(?:^|\s)[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:\/[^\s,;)]*)?/gi;
+    for (const match of recordText.matchAll(textDomainPattern)) {
+      const href = match[0].trim();
+      const url = resolveHref(/^https?:\/\//i.test(href) ? href : `https://${href.replace(/^www\./i, "")}`, sourceUrl);
+      if (!url || !isSafePublicWebUrl(url) || isSameSite(url, sourceUrl.hostname)) continue;
+      if (hrefLinks.some((link) => link.url?.hostname.toLowerCase() === url.hostname.toLowerCase())) continue;
+      hrefLinks.push({
+        href,
+        url,
+        label: "Website",
+        tag_name: "text",
+        preferred_website: true,
+      });
+    }
     if (hrefLinks.length === 0) continue;
     const internalLinks = hrefLinks.filter((link) =>
       (link.tag_name === "a" || link.tag_name === "area") &&
       link.url && isSameSite(link.url, sourceUrl.hostname) &&
-      !isSamePagePath(link.url, sourceUrl)
+      !isSamePagePath(link.url, sourceUrl) &&
+      !/(?:^|\s)(?:facebook|instagram|linkedin|twitter|x|youtube|tiktok|pinterest|yelp|social)(?:\s|$)/i.test(link.label) &&
+      !/(?:^|\/)referral(?:\.aspx?)?(?:\/|$)/i.test(link.url.pathname) &&
+      !Array.from(link.url.searchParams.keys()).some((key) => /^(?:url|target|dest|destination|redirect_url)$/i.test(key))
     );
     const hasPotentialCompanyLink = internalLinks.some((link) =>
       !NON_PROFILE_ACTION_MARKERS.test(`${link.url!.pathname} ${link.label}`)
@@ -355,8 +654,10 @@ function extractDirectoryEntriesFromHtml(html: string, sourceUrl: URL, pageNumbe
       (link.tag_name === "a" || link.tag_name === "area") &&
       link.url && !isSameSite(link.url, sourceUrl.hostname) &&
       !NON_PROFILE_ACTION_MARKERS.test(`${link.url.pathname} ${link.label}`)
+    ) || hrefLinks.some((link) =>
+      link.tag_name === "text" && link.url && !isSameSite(link.url, sourceUrl.hostname)
     );
-    if (isListRecord && !hasPotentialCompanyLink) continue;
+    if (!hasPotentialCompanyLink) continue;
     const profileLink = internalLinks.find((link) =>
       PROFILE_PATH_MARKERS.test(link.url!.pathname) &&
       !NON_PROFILE_ACTION_MARKERS.test(`${link.url!.pathname} ${link.label}`)
@@ -367,19 +668,33 @@ function extractDirectoryEntriesFromHtml(html: string, sourceUrl: URL, pageNumbe
       !GENERIC_LINK_LABELS.has(link.label.toLowerCase()) &&
       !NON_PROFILE_ACTION_MARKERS.test(`${link.url!.pathname} ${link.label}`)
     ) ?? null;
+    const firstTableCell = Array.from(record.matchAll(/<t[dh]\b[^>]*>([\s\S]*?)<\/t[dh]\s*>/gi), (match) => cleanHtmlText(match[1]))
+      .find((text) => text && !/^(?:https?:\/\/|www\.)/i.test(text) && !GENERIC_LINK_LABELS.has(text.toLowerCase()));
+    const plainName = recordText
+      .replace(/(?:https?:\/\/|www\.)\S+|(?:\b[a-z0-9-]+\.)+[a-z]{2,}(?:\/[^\s]*)?/gi, "")
+      .replace(/\s+/g, " ")
+      .trim();
     const name = (profileLink?.label && !GENERIC_LINK_LABELS.has(profileLink.label.toLowerCase())
       ? profileLink.label
       : hrefLinks.find((link) => link.label && !GENERIC_LINK_LABELS.has(link.label.toLowerCase()))?.label)
       || cleanHtmlText(record.match(/<h[1-6]\b[^>]*>([\s\S]*?)<\/h[1-6]\s*>/i)?.[1] ?? "")
-      || "Unnamed exhibitor";
-    const recordText = cleanHtmlText(record);
+      || cleanHtmlText(record.match(/<dt\b[^>]*>([\s\S]*?)<\/dt\s*>/i)?.[1] ?? "")
+      || firstTableCell
+      || (candidate.tag === "a" ? cleanHtmlText(record) : "")
+      || plainName.slice(0, 120)
+      || "Unnamed business";
     const serviceSummary = recordText.replace(name, "").trim().slice(0, 240) || "Core services not listed in source.";
+    const category = inferDirectoryIntent(record, sourceUrl) || pageCategory;
     const rawHrefs = hrefLinks.map((link) => link.href);
-    const key = `${profileLink?.url?.toString() ?? ""}|${name}|${rawHrefs.join("|")}`;
+    const externalWebsite = hrefLinks.find((link) =>
+      link.url && !isSameSite(link.url, sourceUrl.hostname) && !isSocialOrUtility(link.url.hostname.toLowerCase())
+    )?.url?.hostname.toLowerCase();
+    const key = `${name.toLowerCase()}|${externalWebsite ?? profileLink?.url?.toString() ?? rawHrefs.join("|")}`;
     if (!entries.has(key)) {
       entries.set(key, {
         name: name.slice(0, 120),
         service_summary: serviceSummary,
+        category,
         directory_href: profileLink?.href ?? null,
         directory_hrefs: rawHrefs,
         source_page_url: sourceUrl.toString(),
@@ -389,12 +704,88 @@ function extractDirectoryEntriesFromHtml(html: string, sourceUrl: URL, pageNumbe
       });
     }
   }
+  for (const entry of extractJsonLdDirectoryEntries(html, sourceUrl, pageNumber)) {
+    const externalWebsite = entry.href_links.find((link) =>
+      link.url && !isSameSite(link.url, sourceUrl.hostname) && !isSocialOrUtility(link.url.hostname.toLowerCase())
+    )?.url?.hostname.toLowerCase();
+    const key = `${entry.name.toLowerCase()}|${externalWebsite ?? entry.profile_url?.toString() ?? entry.directory_hrefs.join("|")}`;
+    if (!entries.has(key)) entries.set(key, entry);
+  }
+  for (const entry of extractRawJsonDirectoryEntries(html, sourceUrl, pageNumber)) {
+    const externalWebsite = entry.href_links.find((link) =>
+      link.url && !isSameSite(link.url, sourceUrl.hostname) && !isSocialOrUtility(link.url.hostname.toLowerCase())
+    )?.url?.hostname.toLowerCase();
+    const key = `${entry.name.toLowerCase()}|${externalWebsite ?? entry.profile_url?.toString() ?? entry.directory_hrefs.join("|")}`;
+    if (!entries.has(key)) entries.set(key, entry);
+  }
+
+  for (const link of extractHrefLinks(linkHtml, sourceUrl)) {
+    if (!link.url || isSameSite(link.url, sourceUrl.hostname) ||
+      isSocialOrUtility(link.url.hostname.toLowerCase()) ||
+      !isSafePublicWebUrl(link.url)) continue;
+    const name = cleanHtmlText(link.label).slice(0, 120) || link.url.hostname.replace(/^www\./i, "");
+    const key = `${name.toLowerCase()}|${link.url.hostname.toLowerCase()}`;
+    if (entries.has(key)) continue;
+    entries.set(key, {
+      name,
+      service_summary: "Listed as an external company website.",
+      category: pageCategory,
+      directory_href: null,
+      directory_hrefs: [link.href],
+      source_page_url: sourceUrl.toString(),
+      source_page_number: pageNumber,
+      profile_url: null,
+      href_links: [link],
+    });
+  }
+  const plainText = cleanHtmlText(linkHtml);
+  const textDomainPattern = /(?:https?:\/\/|www\.)[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:\/[^\s,;)]*)?|(?:^|\s)[a-z0-9][a-z0-9.-]*\.[a-z]{2,}(?:\/[^\s,;)]*)?/gi;
+  const linkedDomains = new Set(Array.from(entries.values()).flatMap((entry) =>
+    entry.href_links.flatMap((link) =>
+      link.url && !isSameSite(link.url, sourceUrl.hostname)
+        ? [extractRootDomain(link.url.hostname.toLowerCase())]
+        : []
+    )
+  ));
+  for (const match of plainText.matchAll(textDomainPattern)) {
+    const href = match[0].trim();
+    const url = resolveHref(/^https?:\/\//i.test(href) ? href : `https://${href.replace(/^www\./i, "")}`, sourceUrl);
+    if (!url || !isSafePublicWebUrl(url) || isSameSite(url, sourceUrl.hostname) ||
+      isSocialOrUtility(url.hostname.toLowerCase())) continue;
+    const rootDomain = extractRootDomain(url.hostname.toLowerCase().replace(/^www\./i, ""));
+    if (linkedDomains.has(rootDomain)) continue;
+    linkedDomains.add(rootDomain);
+    const name = rootDomain;
+    const key = `${name.toLowerCase()}|${url.hostname.toLowerCase()}`;
+    if (entries.has(key)) continue;
+    const link: HrefLink = {
+      href,
+      url,
+      label: "Referenced domain",
+      tag_name: "text",
+      preferred_website: true,
+    };
+    entries.set(key, {
+      name,
+      service_summary: "Referenced on the source page.",
+      category: pageCategory,
+      directory_href: null,
+      directory_hrefs: [href],
+      source_page_url: sourceUrl.toString(),
+      source_page_number: pageNumber,
+      profile_url: null,
+      href_links: [link],
+    });
+  }
   return Array.from(entries.values());
 }
 
 function isSafePublicWebUrl(url: URL): boolean {
   const host = url.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  if (!/^https?:$/.test(url.protocol) || url.username || url.password) return false;
+  const allowedPort = !url.port ||
+    (url.protocol === "https:" && url.port === "443") ||
+    (url.protocol === "http:" && url.port === "80");
+  if (!/^https?:$/.test(url.protocol) || !allowedPort || url.username || url.password) return false;
   if (!host.includes(".") || host.includes(":") || /^\d{1,3}(?:\.\d{1,3}){3}$/.test(host)) return false;
   return !/(?:^|\.)(?:localhost|local|internal|test|invalid|onion|lan|home|corp|intranet|private)$/.test(host);
 }
@@ -404,7 +795,12 @@ function looksLikeRedirectUrl(url: URL): boolean {
     Array.from(url.searchParams.keys()).some((key) => /^(?:url|target|dest|destination|redirect|redirect_url|to)$/i.test(key));
 }
 
-async function followPublicRedirects(url: URL, intermediateHrefs: Set<string>, deadline?: number): Promise<URL | null> {
+async function followPublicRedirects(
+  url: URL,
+  intermediateHrefs: Set<string>,
+  deadline?: number,
+  requestId = "unknown",
+): Promise<URL | null> {
   let currentUrl = new URL(url.toString());
   for (let redirectCount = 0; redirectCount <= MAX_EXTERNAL_REDIRECTS; redirectCount++) {
     const remainingMs = deadline === undefined ? 8000 : deadline - Date.now();
@@ -416,17 +812,37 @@ async function followPublicRedirects(url: URL, intermediateHrefs: Set<string>, d
     try {
       response = await fetch(currentUrl.toString(), {
         signal: controller.signal,
-        headers: { "User-Agent": "Mozilla/5.0 (compatible; MailHarvestDomainParser/1.0; +https://mailharvest.app/bot)", Accept: "text/html,application/xhtml+xml" },
+        headers: { "User-Agent": "NetVantageDomainParser/1.0", Accept: "text/html,application/xhtml+xml" },
         redirect: "manual",
       });
-    } catch {
+    } catch (error) {
+      logUpstreamFailure(requestId, currentUrl, {
+        status: null,
+        code: error instanceof Error ? error.name : "UPSTREAM_FETCH_ERROR",
+        reason: error instanceof Error ? error.message : "The upstream request failed.",
+      });
       return null;
     } finally {
       clearTimeout(timeout);
     }
 
     if (response.status < 300 || response.status >= 400) {
-      await response.body?.cancel();
+      if (response.status >= 400) {
+        const snippet = await responseDiagnosticSnippet(response);
+        logUpstreamFailure(requestId, currentUrl, {
+          status: response.status,
+          code: `HTTP_${response.status}`,
+          reason: response.statusText || `HTTP ${response.status}`,
+          headers: {
+            "content-type": response.headers.get("content-type") ?? "",
+            server: response.headers.get("server") ?? "",
+          },
+          snippet,
+        });
+      } else {
+        await response.body?.cancel();
+      }
+      if (response.status >= 400 && response.status !== 401 && response.status !== 403 && response.status !== 429) return null;
       return currentUrl;
     }
     const location = response.headers.get("Location");
@@ -463,8 +879,8 @@ function extractVisibleCompanyDomain(html: string, entry: DirectoryEntry, source
     name: entry.name,
     business_name: entry.name,
     service_summary: entry.service_summary,
-    category: categorize(`${entry.name} ${entry.service_summary} ${domain}`),
-    source: sourceType === "exhibition" ? "exhibition" : "b2b",
+    category: getEntryCategory(entry, domain),
+    source: resultSourceForType(sourceType),
     source_page_url: entry.source_page_url,
     directory_href: entry.directory_href,
     directory_hrefs: entry.directory_hrefs,
@@ -480,32 +896,24 @@ async function resolveCompanyHref(
   intermediateHrefs: Set<string>,
   preferredOnly = false,
   deadline?: number,
+  requestId = "unknown",
 ): Promise<ExtractedDomain | null> {
   const sourceUrl = new URL(entry.source_page_url);
   const candidates = links
     .filter((link) =>
-      (link.tag_name === "a" || link.tag_name === "area") &&
+      (link.tag_name === "a" || link.tag_name === "area" || link.tag_name === "text") &&
       link.url && (!isSameSite(link.url, sourceUrl.hostname) || looksLikeRedirectUrl(link.url)) &&
       (!preferredOnly || link.preferred_website)
     )
     .sort((left, right) =>
       Number(right.preferred_website) - Number(left.preferred_website)
     );
-  if (candidates.length > MAX_EXTERNAL_HREFS_PER_EXHIBITOR) {
-    console.warn(`Inspecting only the first ${MAX_EXTERNAL_HREFS_PER_EXHIBITOR} outbound links for exhibitor:`, entry.name);
-    candidates.length = MAX_EXTERNAL_HREFS_PER_EXHIBITOR;
-  }
-
   for (const link of candidates) {
     if (deadline !== undefined && Date.now() >= deadline) break;
     const candidateUrl = link.url!;
     if (isSocialOrUtility(candidateUrl.hostname.toLowerCase())) continue;
     intermediateHrefs.add(link.href);
-    let destination = await followPublicRedirects(candidateUrl, intermediateHrefs, deadline);
-    if (!destination && (!deadline || Date.now() < deadline) &&
-      !looksLikeRedirectUrl(candidateUrl) && isSafePublicWebUrl(candidateUrl)) {
-      destination = candidateUrl;
-    }
+    const destination = await followPublicRedirects(candidateUrl, intermediateHrefs, deadline, requestId);
     if (!destination || isSameSite(destination, sourceUrl.hostname) || isSocialOrUtility(destination.hostname.toLowerCase())) continue;
     const domain = extractRootDomain(destination.hostname.toLowerCase().replace(/^www\./, ""));
     if (isCommonPublicSuffix(domain)) continue;
@@ -514,8 +922,8 @@ async function resolveCompanyHref(
       name: entry.name,
       business_name: entry.name,
       service_summary: entry.service_summary,
-      category: categorize(`${entry.name} ${entry.service_summary} ${domain}`),
-      source: sourceType === "exhibition" ? "exhibition" : "b2b",
+      category: getEntryCategory(entry, domain),
+      source: resultSourceForType(sourceType),
       source_page_url: entry.source_page_url,
       directory_href: entry.directory_href,
       directory_hrefs: entry.directory_hrefs,
@@ -526,8 +934,8 @@ async function resolveCompanyHref(
   return null;
 }
 
-async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Promise<ExtractedDomain> {
-  const deadline = Date.now() + MAX_EXHIBITOR_PROCESSING_MS;
+async function extractEntryDomain(entry: DirectoryEntry, sourceType: string, requestId = "unknown"): Promise<ExtractedDomain> {
+  const deadline = Date.now() + MAX_LISTING_PROCESSING_MS;
   const intermediateHrefs = new Set<string>();
   const visitedPages = new Set<string>();
   const pendingPages: URL[] = [];
@@ -558,10 +966,10 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
     const pageKey = pageUrl.toString();
     if (visitedPages.has(pageKey)) continue;
     visitedPages.add(pageKey);
-    const html = await fetchPage(pageUrl, deadline);
+    const html = await fetchPage(pageUrl, deadline, requestId);
     if (!html) {
       if (Date.now() >= deadline) break;
-      console.warn(`Skipping unavailable exhibitor profile: ${pageKey}`);
+      console.warn(`Skipping unavailable company profile: ${pageKey}`);
       continue;
     }
     const links = extractHrefLinks(stripNonContentHtml(html), pageUrl);
@@ -571,7 +979,7 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
       visibleDomain.intermediate_hrefs = Array.from(intermediateHrefs);
       return visibleDomain;
     }
-    const companyDomain = await resolveCompanyHref(links, entry, sourceType, intermediateHrefs, true, deadline);
+    const companyDomain = await resolveCompanyHref(links, entry, sourceType, intermediateHrefs, true, deadline, requestId);
     if (companyDomain) return companyDomain;
 
     for (const link of links) {
@@ -589,16 +997,16 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
   }
 
   if (Date.now() >= deadline) {
-    console.warn(`Reached the processing time limit for exhibitor:`, entry.name);
+    console.warn(`Reached the processing time limit for company listing:`, entry.name);
   } else if (pendingPages.some((pageUrl) => !visitedPages.has(pageUrl.toString()))) {
-    console.warn(`Reached the profile page limit for exhibitor:`, entry.name);
+    console.warn(`Reached the profile page limit for company listing:`, entry.name);
   }
 
-  const cardDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs, true, deadline);
+  const cardDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs, true, deadline, requestId);
   if (cardDomain) return cardDomain;
-  const outboundDomain = await resolveCompanyHref(outboundLinks, entry, sourceType, intermediateHrefs, false, deadline);
+  const outboundDomain = await resolveCompanyHref(outboundLinks, entry, sourceType, intermediateHrefs, false, deadline, requestId);
   if (outboundDomain) return outboundDomain;
-  const cardOutboundDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs, false, deadline);
+  const cardOutboundDomain = await resolveCompanyHref(entry.href_links, entry, sourceType, intermediateHrefs, false, deadline, requestId);
   if (cardOutboundDomain) return cardOutboundDomain;
 
   const socialCandidates = [...socialLinks, ...entry.href_links.filter((link) =>
@@ -609,14 +1017,14 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
     if (Date.now() >= deadline) break;
     if (!socialLink.url || !isSafePublicWebUrl(socialLink.url)) continue;
     intermediateHrefs.add(socialLink.href);
-    const html = await fetchPage(socialLink.url, deadline);
+    const html = await fetchPage(socialLink.url, deadline, requestId);
     if (!html) continue;
     const socialPageLinks = extractHrefLinks(stripNonContentHtml(html), socialLink.url);
     for (const link of socialPageLinks) intermediateHrefs.add(link.href);
     const websiteLinks = socialPageLinks.filter((link) =>
       link.url && !isSocialOrUtility(link.url.hostname.toLowerCase())
     );
-    const socialDomain = await resolveCompanyHref(websiteLinks, entry, sourceType, intermediateHrefs, false, deadline);
+    const socialDomain = await resolveCompanyHref(websiteLinks, entry, sourceType, intermediateHrefs, false, deadline, requestId);
     if (socialDomain) return socialDomain;
   }
   return {
@@ -624,8 +1032,8 @@ async function extractEntryDomain(entry: DirectoryEntry, sourceType: string): Pr
     name: entry.name,
     business_name: entry.name,
     service_summary: entry.service_summary,
-    category: categorize(`${entry.name} ${entry.service_summary}`),
-    source: sourceType === "exhibition" ? "exhibition" : "b2b",
+    category: getEntryCategory(entry),
+    source: resultSourceForType(sourceType),
     source_page_url: entry.source_page_url,
     directory_href: entry.directory_href,
     directory_hrefs: entry.directory_hrefs,
@@ -647,22 +1055,39 @@ function findNextPageUrl(html: string, currentUrl: URL): URL | null {
     }
   }
 
-  const linkPattern = /<a\b([^>]*)>([\s\S]*?)<\/a>/gi;
+  const linkPattern = /<(a|button)\b([^>]*)>([\s\S]*?)<\/\1>/gi;
   let linkMatch: RegExpExecArray | null;
   while ((linkMatch = linkPattern.exec(html)) !== null) {
-    const attributes = linkMatch[1];
-    const href = getAttributeValue(attributes, "href");
+    const tagName = linkMatch[1].toLowerCase();
+    const attributes = linkMatch[2];
+    const href = getAttributeValue(attributes, "href") ?? (tagName === "button"
+      ? getAttributeValue(attributes, "data-href") ??
+        getAttributeValue(attributes, "data-url") ??
+        getAttributeValue(attributes, "data-next-url")
+      : null);
     if (!href || getAttributeValue(attributes, "aria-disabled")?.toLowerCase() === "true" || /(?:^|\s)disabled(?:\s|$)/i.test(attributes)) continue;
-    const text = linkMatch[2].replace(/<[^>]*>/g, " ").replace(/&nbsp;|&#160;/gi, " ")
+    const text = linkMatch[3].replace(/<[^>]*>/g, " ").replace(/&nbsp;|&#160;/gi, " ")
       .replace(/&raquo;|&#187;/gi, "»").replace(/&rsaquo;|&#8250;/gi, "›")
       .replace(/\s+/g, " ").trim().toLowerCase();
     const rel = getAttributeValue(attributes, "rel") ?? "";
     const label = getAttributeValue(attributes, "aria-label") ?? getAttributeValue(attributes, "title") ?? "";
     const className = getAttributeValue(attributes, "class") ?? "";
+    const paginationContext = `${className} ${getAttributeValue(attributes, "aria-label") ?? ""} ${label}`;
+    const numberedUrl = resolveHref(href, currentUrl);
+    const pageParameter = ["page", "p", "pg"].find((key) =>
+      currentUrl.searchParams.has(key) || numberedUrl?.searchParams.has(key)
+    );
+    const currentPageNumber = pageParameter ? Number(currentUrl.searchParams.get(pageParameter) ?? 1) : NaN;
+    const targetPageNumber = pageParameter ? Number(numberedUrl?.searchParams.get(pageParameter)) : NaN;
+    const numberedNext = Number.isInteger(currentPageNumber) && Number.isInteger(targetPageNumber) &&
+      targetPageNumber === currentPageNumber + 1 && /pagination|page|pager/i.test(paginationContext);
     const isNext = /(?:^|\s)next(?:\s|$)/i.test(rel)
       || /^(?:next|next page|›|»|→)$/.test(text)
       || /^(?:next|next page)$/i.test(label.trim())
-      || /(?:^|[\s_-])next(?:$|[\s_-])/i.test(className);
+      || /(?:^|[\s_-])next(?:$|[\s_-])/i.test(className)
+      || /^(?:load more|show more|more results|older entries)$/i.test(text)
+      || /(?:load|show)[\s_-]?more/i.test(paginationContext)
+      || numberedNext;
     if (!isNext) continue;
 
     try {
@@ -675,35 +1100,242 @@ function findNextPageUrl(html: string, currentUrl: URL): URL | null {
   return null;
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 12000): Promise<string | null> {
+interface PageFetchResult {
+  html: string | null;
+  status: number | null;
+  code: string | null;
+  reason: string | null;
+  retryable: boolean;
+}
+
+const MAX_UPSTREAM_FETCH_ATTEMPTS = 2;
+const UPSTREAM_REQUEST_TIMEOUT_MS = 8000;
+const MAX_HTML_RESPONSE_BYTES = 5 * 1024 * 1024;
+
+function safeDiagnosticUrl(value: URL): string {
+  return `${value.origin}${value.pathname.slice(0, 180)}`;
+}
+
+function sanitizeDiagnosticText(value: string): string {
+  return value
+    .replace(/<[^>]*>/g, " ")
+    .replace(/[\r\n\t]+/g, " ")
+    .replace(/https?:\/\/[^\s"'<>]+/gi, (rawUrl) => {
+      try {
+        return safeDiagnosticUrl(new URL(rawUrl));
+      } catch {
+        return "[url]";
+      }
+    })
+    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[email]")
+    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]+=*/gi, "Bearer [redacted]")
+    .replace(/\b(password|secret|token|api[_-]?key|authorization)\b\s*[:=]\s*["']?[^"'\s,;]+/gi, "$1=[redacted]")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 280);
+}
+
+async function responseDiagnosticSnippet(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  try {
+    const { value } = await reader.read();
+    await reader.cancel();
+    return value ? sanitizeDiagnosticText(new TextDecoder().decode(value)) : "";
+  } catch {
+    return "";
+  } finally {
+    reader.releaseLock();
+  }
+}
+
+async function readHtmlResponse(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (!reader) return "";
+  const chunks: Uint8Array[] = [];
+  let totalBytes = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (!value) continue;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_HTML_RESPONSE_BYTES) {
+        await reader.cancel();
+        throw new Error(`The HTML response exceeded the ${MAX_HTML_RESPONSE_BYTES} byte scan limit.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    reader.releaseLock();
+  }
+  const htmlBytes = new Uint8Array(totalBytes);
+  let offset = 0;
+  for (const chunk of chunks) {
+    htmlBytes.set(chunk, offset);
+    offset += chunk.byteLength;
+  }
+  return new TextDecoder().decode(htmlBytes);
+}
+
+function logUpstreamFailure(
+  requestId: string,
+  target: URL,
+  details: {
+    status: number | null;
+    code: string;
+    reason: string;
+    headers?: Record<string, string>;
+    snippet?: string;
+    attempt?: number;
+  },
+): void {
+  console.warn("Domain parser upstream fetch failure:", JSON.stringify({
+    request_id: requestId,
+    target: safeDiagnosticUrl(target),
+    status: details.status,
+    code: details.code,
+    reason: sanitizeDiagnosticText(details.reason),
+    headers: details.headers,
+    response_snippet: details.snippet ? sanitizeDiagnosticText(details.snippet) : undefined,
+    attempt: details.attempt,
+  }));
+}
+
+class DomainParseError extends Error {
+  constructor(
+    message: string,
+    readonly code: string,
+    readonly status: number,
+    readonly retryable: boolean,
+    readonly target: string,
+  ) {
+    super(message);
+    this.name = "DomainParseError";
+  }
+}
+
+function retryableFetchStatus(status: number): boolean {
+  return status === 408 || status === 429 || status >= 500;
+}
+
+async function fetchWithTimeout(url: string, timeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS, requestId = "unknown"): Promise<PageFetchResult> {
+  const originalUrl = new URL(url);
+  const originalHost = originalUrl.hostname;
+  let currentUrl = originalUrl;
   const controller = new AbortController();
   const t = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const res = await fetch(url, {
-      signal: controller.signal,
-      headers: { "User-Agent": "Mozilla/5.0 (compatible; MailHarvestDomainParser/1.0; +https://mailharvest.app/bot)", Accept: "text/html,application/xhtml+xml" },
-      redirect: "follow",
-    });
-    if (!res.ok) return null;
-    const requestedHost = new URL(url).hostname.toLowerCase();
-    const finalHost = new URL(res.url).hostname.toLowerCase();
-    if (finalHost !== requestedHost && !finalHost.endsWith(`.${requestedHost}`)) return null;
-    return await res.text();
-  } catch { return null; } finally { clearTimeout(t); }
+    for (let redirectCount = 0; redirectCount <= MAX_EXTERNAL_REDIRECTS; redirectCount += 1) {
+      const res = await fetch(currentUrl.toString(), {
+        signal: controller.signal,
+        headers: {
+          "User-Agent": "NetVantageDomainParser/1.0",
+          Accept: "text/html,application/xhtml+xml",
+        },
+        redirect: "manual",
+      });
+      if ([301, 302, 303, 307, 308].includes(res.status)) {
+        const location = res.headers.get("Location");
+        await res.body?.cancel();
+        const redirectedUrl = location ? resolveHref(location, currentUrl) : null;
+        if (!redirectedUrl || !isSafePublicWebUrl(redirectedUrl) ||
+          !isSameSite(redirectedUrl, originalHost) || redirectCount === MAX_EXTERNAL_REDIRECTS) {
+          const reason = !location ? "Redirect response did not include a destination." : "Redirect destination was not a safe same-site public URL.";
+          logUpstreamFailure(requestId, currentUrl, {
+            status: res.status,
+            code: "UNSAFE_REDIRECT",
+            reason,
+            headers: { "content-type": res.headers.get("content-type") ?? "" },
+          });
+          return { html: null, status: res.status, code: "UNSAFE_REDIRECT", reason, retryable: false };
+        }
+        currentUrl = redirectedUrl;
+        continue;
+      }
+
+      if (!res.ok) {
+        const snippet = await responseDiagnosticSnippet(res);
+        const reason = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+        const headers = {
+          "content-type": res.headers.get("content-type") ?? "",
+          server: res.headers.get("server") ?? "",
+          "retry-after": res.headers.get("retry-after") ?? "",
+        };
+        logUpstreamFailure(requestId, currentUrl, {
+          status: res.status,
+          code: `HTTP_${res.status}`,
+          reason,
+          headers,
+          snippet,
+        });
+        return {
+          html: null,
+          status: res.status,
+          code: `HTTP_${res.status}`,
+          reason,
+          retryable: retryableFetchStatus(res.status),
+        };
+      }
+
+      try {
+        return { html: await readHtmlResponse(res), status: res.status, code: null, reason: null, retryable: false };
+      } catch (error) {
+        const timedOut = controller.signal.aborted;
+        const oversized = error instanceof Error && error.message.startsWith("The HTML response exceeded");
+        const code = timedOut ? "UPSTREAM_BODY_TIMEOUT" : oversized ? "UPSTREAM_RESPONSE_TOO_LARGE" : "UPSTREAM_BODY_ERROR";
+        const reason = timedOut
+          ? "The upstream response body timed out."
+          : error instanceof Error ? error.message : "The upstream response body could not be read.";
+        logUpstreamFailure(requestId, currentUrl, { status: res.status, code, reason });
+        return { html: null, status: res.status, code, reason, retryable: timedOut || !oversized };
+      }
+    }
+    return { html: null, status: null, code: "REDIRECT_LIMIT", reason: "Redirect limit reached.", retryable: false };
+  } catch (error) {
+    const timedOut = controller.signal.aborted;
+    const code = timedOut ? "UPSTREAM_TIMEOUT" : error instanceof Error ? error.name : "UPSTREAM_FETCH_ERROR";
+    const reason = timedOut ? "The upstream request timed out." :
+      error instanceof Error ? error.message : "The upstream request failed.";
+    logUpstreamFailure(requestId, currentUrl, { status: null, code, reason });
+    return { html: null, status: null, code, reason, retryable: true };
+  } finally {
+    clearTimeout(t);
+  }
 }
 
-interface ListingInspection {
+interface PreviewCrawlFailure {
+  url: string;
+  status: number | null;
+  code: string;
+  reason: string;
+  retryable: boolean;
+}
+
+interface PreviewCrawlState {
   source_url: string;
   source_type: string;
   intent: string;
-  domains: DirectoryEntry[];
+  pending_urls: string[];
+  scheduled_urls: string[];
+  entries: StoredDirectoryEntry[];
+  entry_keys: string[];
+  fetch_failures: PreviewCrawlFailure[];
+  failure_count: number;
+  warnings: string[];
+  page_count: number;
+  page_limit_reached: boolean;
+  entry_limit_reached: boolean;
 }
 
 function inferDirectoryIntent(html: string, sourceUrl?: URL): string {
+  const contextHtml = html.slice(0, 20000);
+  const headings = Array.from(contextHtml.matchAll(/<h[1-4]\b[^>]*>([\s\S]*?)<\/h[1-4]\s*>/gi), (match) => match[1]).slice(0, 8);
   const metadata = [
-    html.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1],
-    html.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i)?.[1],
-    html.match(/<h1\b[^>]*>([\s\S]*?)<\/h1>/i)?.[1],
+    contextHtml.match(/<title[^>]*>([\s\S]*?)<\/title>/i)?.[1],
+    contextHtml.match(/<meta[^>]+name=["']description["'][^>]+content=["']([^"']*)["']/i)?.[1],
+    ...headings,
+    cleanHtmlText(stripNonContentHtml(contextHtml)).slice(0, 1200),
   ].filter(Boolean).join(" ").replace(/<[^>]*>/g, " ").toLowerCase();
   const urlContext = sourceUrl ? `${sourceUrl.hostname} ${sourceUrl.pathname} ${sourceUrl.search}`.toLowerCase() : "";
   const context = ` ${`${urlContext} ${metadata}`.replace(/&/g, " and ").replace(/[^a-z0-9]+/g, " ").trim()} `;
@@ -717,7 +1349,11 @@ function inferDirectoryIntent(html: string, sourceUrl?: URL): string {
 }
 
 function isSameSite(url: URL, siteHost: string): boolean {
-  return url.hostname === siteHost || url.hostname.endsWith(`.${siteHost}`);
+  const hostname = url.hostname.toLowerCase();
+  const normalizedSiteHost = siteHost.toLowerCase();
+  return hostname === normalizedSiteHost ||
+    hostname.endsWith(`.${normalizedSiteHost}`) ||
+    extractRootDomain(hostname) === extractRootDomain(normalizedSiteHost);
 }
 
 function isSamePagePath(url: URL, baseUrl: URL): boolean {
@@ -725,123 +1361,336 @@ function isSamePagePath(url: URL, baseUrl: URL): boolean {
   return url.origin === baseUrl.origin && normalizedPath(url) === normalizedPath(baseUrl);
 }
 
-function findDirectoryLinks(html: string, siteUrl: URL): URL[] {
-  const found = new Map<string, URL>();
-  for (const candidate of extractHrefLinks(html, siteUrl)) {
-    const link = candidate.url;
-    if ((candidate.tag_name !== "a" && candidate.tag_name !== "area") ||
-      !link || !isSameSite(link, siteUrl.hostname) || !isDesignatedTargetUrl(link)) continue;
-    link.hash = "";
-    found.set(link.toString(), link);
+async function fetchPageResult(url: URL, deadline?: number, requestId = "unknown"): Promise<PageFetchResult> {
+  let latest: PageFetchResult = {
+    html: null,
+    status: null,
+    code: "UPSTREAM_TIMEOUT",
+    reason: "The crawl deadline expired before the request started.",
+    retryable: true,
+  };
+  for (let attempt = 1; attempt <= MAX_UPSTREAM_FETCH_ATTEMPTS; attempt += 1) {
+    const remainingMs = deadline === undefined ? UPSTREAM_REQUEST_TIMEOUT_MS : deadline - Date.now();
+    if (remainingMs <= 0) break;
+    latest = await fetchWithTimeout(url.toString(), Math.min(UPSTREAM_REQUEST_TIMEOUT_MS, remainingMs), requestId);
+    if (latest.html || !latest.retryable || attempt === MAX_UPSTREAM_FETCH_ATTEMPTS) return latest;
+    const retryDelayMs = 250 * attempt;
+    if (deadline !== undefined && Date.now() + retryDelayMs >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
   }
-  return Array.from(found.values());
+  return latest;
 }
 
-async function fetchPage(url: URL, deadline?: number): Promise<string | null> {
-  const remainingMs = deadline === undefined ? 12000 : deadline - Date.now();
-  if (remainingMs <= 0) return null;
-  const timeoutMs = Math.min(12000, remainingMs);
-  const html = await fetchWithTimeout(url.toString(), timeoutMs);
-  if (html) return html;
-  if (url.protocol !== "https:" || (deadline !== undefined && Date.now() >= deadline)) return null;
-  const httpUrl = new URL(url.toString());
-  httpUrl.protocol = "http:";
-  return await fetchWithTimeout(
-    httpUrl.toString(),
-    deadline === undefined ? 12000 : Math.min(12000, deadline - Date.now()),
-  );
+async function fetchPage(url: URL, deadline?: number, requestId = "unknown"): Promise<string | null> {
+  return (await fetchPageResult(url, deadline, requestId)).html;
 }
 
-async function inspectListing(url: URL, requestedIntent = "", allowContentDetection = false): Promise<ListingInspection | null> {
-  if (!allowContentDetection && !isDesignatedTargetUrl(url)) return null;
-  const firstHtml = await fetchPage(url);
-  if (!firstHtml) return null;
-  const firstListingHtml = stripNonContentHtml(firstHtml);
-  const sourceType = detectSourceType(firstListingHtml);
-  if (sourceType === "generic") return null;
-  const intent = requestedIntent.trim().slice(0, 200) || inferDirectoryIntent(firstListingHtml, url);
-  const pages = new Map<string, { url: URL; html: string; page_number: number }>();
-  const visited = new Set<string>();
-  let currentUrl = new URL(url.toString());
-  let currentHtml = firstHtml;
-  let pageNumber = 1;
-  while (true) {
-    currentUrl.hash = "";
-    const currentKey = currentUrl.toString();
-    if (visited.has(currentKey)) break;
-    visited.add(currentKey);
-    pages.set(currentKey, { url: currentUrl, html: currentHtml, page_number: pageNumber });
-
-    const nextUrl = findNextPageUrl(currentHtml, currentUrl);
-    if (!nextUrl || visited.has(nextUrl.toString())) break;
-    if (pages.size >= MAX_DIRECTORY_PAGES) {
-      throw new Error(`The directory has more than ${MAX_DIRECTORY_PAGES} pages; no partial extraction was saved.`);
-    }
-    const nextHtml = await fetchPage(nextUrl);
-    if (!nextHtml) {
-      throw new Error(`Could not load the next directory page at ${nextUrl.toString()}; no partial extraction was saved.`);
-    }
-    currentUrl = nextUrl;
-    currentHtml = nextHtml;
-    pageNumber++;
+function normalizeCrawlUrl(url: URL): URL {
+  const normalized = new URL(url.toString());
+  normalized.hash = "";
+  for (const key of [...normalized.searchParams.keys()]) {
+    if (/^(?:utm_.+|gclid|fbclid|msclkid|mc_cid|mc_eid)$/i.test(key)) normalized.searchParams.delete(key);
   }
-
-  const entries: DirectoryEntry[] = [];
-  const seenEntries = new Set<string>();
-  for (const { url: pageUrl, html, page_number: sourcePageNumber } of pages.values()) {
-    const listingHtml = stripNonContentHtml(html);
-    for (const entry of extractDirectoryEntriesFromHtml(listingHtml, pageUrl, sourcePageNumber)) {
-      const identity = entry.profile_url?.toString() ?? `${entry.name}|${entry.directory_hrefs.join("|")}`;
-      if (seenEntries.has(identity)) continue;
-      seenEntries.add(identity);
-      entries.push(entry);
-    }
-  }
-  if (entries.length === 0) return null;
-  return { source_url: url.toString(), source_type: sourceType, intent, domains: entries };
+  return normalized;
 }
 
-async function locateDirectories(inputUrl: URL, intent: string): Promise<ListingInspection[]> {
-  const candidates = new Map<string, URL>();
-  const inferredIntent = intent || inferDirectoryIntent("", inputUrl);
-  let directInspection: ListingInspection | null = null;
-  if (isDesignatedTargetUrl(inputUrl)) {
-    inputUrl.hash = "";
-    candidates.set(inputUrl.toString(), inputUrl);
-  } else {
-    const siteUrl = new URL("/", inputUrl.origin);
-    const discoveryPages = new Map([[siteUrl.toString(), siteUrl]]);
-    if (inputUrl.pathname !== "/") discoveryPages.set(inputUrl.toString(), inputUrl);
-    const discoveryResults = await Promise.all(Array.from(discoveryPages.values()).map(async (page) => ({
-      page,
-      html: await fetchPage(page),
-    })));
-    for (const { page, html } of discoveryResults) {
-      if (!html) continue;
-      for (const link of findDirectoryLinks(stripNonContentHtml(html), page)) {
-        candidates.set(link.toString(), link);
+function extractSitemapUrls(content: string, baseUrl: URL): URL[] {
+  const urls = new Map<string, URL>();
+  for (const match of content.matchAll(/<loc\b[^>]*>([\s\S]*?)<\/loc\s*>/gi)) {
+    const url = resolveHref(cleanHtmlText(match[1]), baseUrl);
+    if (!url || !isSafePublicWebUrl(url) || !isSameSite(url, baseUrl.hostname)) continue;
+    const normalized = normalizeCrawlUrl(url);
+    urls.set(normalized.toString(), normalized);
+  }
+  return Array.from(urls.values());
+}
+
+function extractEmbeddedNavigationUrls(html: string, baseUrl: URL): URL[] {
+  const urls = new Map<string, URL>();
+  const patterns = [
+    /fetch\s*\(\s*["'`]([^"'`]+)["'`]/gi,
+    /(?:nextPage|nextUrl|loadMore|moreResults|apiUrl|endpoint|ajaxUrl)[\w]*\s*[:=]\s*["'`]([^"'`]+)["'`]/gi,
+  ];
+  for (const pattern of patterns) {
+    for (const match of html.matchAll(pattern)) {
+      const href = match[1].replace(/\\\//g, "/").replace(/&amp;/gi, "&");
+      const url = resolveHref(href, baseUrl);
+      if (!url || !isSafePublicWebUrl(url) || !isSameSite(url, baseUrl.hostname)) continue;
+      const normalized = normalizeCrawlUrl(url);
+      urls.set(normalized.toString(), normalized);
+    }
+  }
+  return Array.from(urls.values());
+}
+
+function enqueueCrawlUrl(state: PreviewCrawlState, candidate: URL | null): void {
+  if (!candidate || !isSafePublicWebUrl(candidate) || !isSameSite(candidate, new URL(state.source_url).hostname) ||
+    NON_PAGE_EXTENSIONS.test(candidate.pathname)) return;
+  const normalized = normalizeCrawlUrl(candidate).toString();
+  if (state.scheduled_urls.includes(normalized)) return;
+  if (state.scheduled_urls.length >= MAX_DIRECTORY_PAGES) {
+    state.page_limit_reached = true;
+    return;
+  }
+  state.scheduled_urls.push(normalized);
+  state.pending_urls.push(normalized);
+}
+
+function createPreviewCrawlState(inputUrl: URL, requestedIntent: string): PreviewCrawlState {
+  const sourceUrl = normalizeCrawlUrl(inputUrl);
+  const state: PreviewCrawlState = {
+    source_url: sourceUrl.toString(),
+    source_type: detectSourceType("", sourceUrl),
+    intent: requestedIntent.trim().slice(0, 200),
+    pending_urls: [],
+    scheduled_urls: [],
+    entries: [],
+    entry_keys: [],
+    fetch_failures: [],
+    failure_count: 0,
+    warnings: [],
+    page_count: 0,
+    page_limit_reached: false,
+    entry_limit_reached: false,
+  };
+  enqueueCrawlUrl(state, sourceUrl);
+  enqueueCrawlUrl(state, new URL("/", sourceUrl.origin));
+  enqueueCrawlUrl(state, new URL("/sitemap.xml", sourceUrl.origin));
+  enqueueCrawlUrl(state, new URL("/sitemap_index.xml", sourceUrl.origin));
+  return state;
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function normalizeStoredDirectoryEntryArray(value: unknown): StoredDirectoryEntry[] | null {
+  if (!Array.isArray(value)) return null;
+  const entries: StoredDirectoryEntry[] = [];
+  for (const candidate of value) {
+    if (!isRecord(candidate) || !Array.isArray(candidate.directory_hrefs)) return null;
+    const normalized = {
+      ...candidate,
+      directory_hrefs: candidate.directory_hrefs.filter((href): href is string => typeof href === "string"),
+    };
+    if (!isStoredDirectoryEntry(normalized)) return null;
+    entries.push(normalized);
+  }
+  return entries;
+}
+
+function isPreviewCrawlFailureArray(value: unknown): value is PreviewCrawlFailure[] {
+  return Array.isArray(value) && value.every((item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return false;
+    const failure = item as Record<string, unknown>;
+    return typeof failure.url === "string" &&
+      (typeof failure.status === "number" || failure.status === null) &&
+      typeof failure.code === "string" &&
+      typeof failure.reason === "string" &&
+      typeof failure.retryable === "boolean";
+  });
+}
+
+function restorePreviewCrawlState(value: unknown): PreviewCrawlState {
+  if (!value || typeof value !== "object" || Array.isArray(value)) {
+    throw new Error("The saved directory crawl state is invalid.");
+  }
+  const state = value as Record<string, unknown>;
+  const entries = normalizeStoredDirectoryEntryArray(state.entries);
+  if (
+    typeof state.source_url !== "string" ||
+    typeof state.source_type !== "string" ||
+    typeof state.intent !== "string" ||
+    !isStringArray(state.pending_urls) ||
+    !isStringArray(state.scheduled_urls) ||
+    !entries ||
+    !isStringArray(state.entry_keys) ||
+    !isPreviewCrawlFailureArray(state.fetch_failures) ||
+    typeof state.failure_count !== "number" ||
+    !isStringArray(state.warnings) ||
+    typeof state.page_count !== "number" ||
+    typeof state.page_limit_reached !== "boolean" ||
+    typeof state.entry_limit_reached !== "boolean"
+  ) {
+    throw new Error("The saved directory crawl state is invalid.");
+  }
+  return {
+    source_url: state.source_url,
+    source_type: state.source_type,
+    intent: state.intent,
+    pending_urls: state.pending_urls,
+    scheduled_urls: state.scheduled_urls,
+    entries,
+    entry_keys: state.entry_keys,
+    fetch_failures: state.fetch_failures,
+    failure_count: state.failure_count,
+    warnings: state.warnings,
+    page_count: state.page_count,
+    page_limit_reached: state.page_limit_reached,
+    entry_limit_reached: state.entry_limit_reached,
+  };
+}
+
+async function crawlPreviewBatch(state: PreviewCrawlState, requestId: string): Promise<void> {
+  const deadline = Date.now() + PREVIEW_CRAWL_BATCH_TIMEOUT_MS;
+  const batch = state.pending_urls.splice(0, SITE_CRAWL_BATCH_SIZE);
+  const entryKeys = new Set(state.entry_keys);
+  const pages = await Promise.all(batch.map(async (href) => {
+    const url = new URL(href);
+    try {
+      return { url, result: await fetchPageResult(url, deadline, requestId) };
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "The page fetch failed.";
+      logUpstreamFailure(requestId, url, {
+        status: null,
+        code: "UPSTREAM_FETCH_EXCEPTION",
+        reason,
+      });
+      return {
+        url,
+        result: { html: null, status: null, code: "UPSTREAM_FETCH_EXCEPTION", reason, retryable: true } satisfies PageFetchResult,
+      };
+    }
+  }));
+  for (const { url, result } of pages) {
+    if (!result.html) {
+      state.failure_count += 1;
+      state.fetch_failures.push({
+        url: safeDiagnosticUrl(url),
+        status: result.status,
+        code: result.code ?? "UPSTREAM_FETCH_FAILED",
+        reason: sanitizeDiagnosticText(result.reason ?? "The page could not be retrieved."),
+        retryable: result.retryable,
+      });
+      if (state.fetch_failures.length > MAX_STORED_CRAWL_FAILURES) state.fetch_failures.shift();
+      continue;
+    }
+
+    try {
+      const html = result.html;
+      state.page_count += 1;
+      const pageType = detectSourceType(stripNonContentHtml(html), url);
+      if (pageType !== "generic" && (state.source_type === "generic" || state.source_type === "general_list")) {
+        state.source_type = pageType;
+      }
+      if (!state.intent) state.intent = inferDirectoryIntent(html, url);
+
+      const isKnownProfilePage = state.entries.some((entry) => {
+        if (!entry.profile_url) return false;
+        const profileUrl = resolveHref(entry.profile_url, sourceUrl);
+        return !!profileUrl && normalizeCrawlUrl(profileUrl).toString() === url.toString();
+      });
+      if (!isKnownProfilePage) {
+        for (const entry of extractDirectoryEntriesFromHtml(html, url, state.page_count)) {
+          if (state.entries.length >= MAX_DIRECTORY_ENTRIES) {
+            state.entry_limit_reached = true;
+            break;
+          }
+          const externalDomain = entry.href_links.find((link) =>
+            link.url && !isSameSite(link.url, url.hostname) && !isSocialOrUtility(link.url.hostname.toLowerCase())
+          )?.url?.hostname.toLowerCase();
+          const identity = entry.profile_url?.toString() ??
+            `${entry.name.toLowerCase()}|${externalDomain ?? entry.directory_hrefs.join("|")}`;
+          if (entryKeys.has(identity)) continue;
+          entryKeys.add(identity);
+          state.entry_keys.push(identity);
+          state.entries.push(storeDirectoryEntry(entry));
+        }
+      }
+      if (state.entry_limit_reached) break;
+
+      enqueueCrawlUrl(state, findNextPageUrl(html, url));
+      if (/<(?:urlset|sitemapindex)\b/i.test(html)) {
+        for (const sitemapUrl of extractSitemapUrls(html, url)) enqueueCrawlUrl(state, sitemapUrl);
+      }
+      for (const link of extractHrefLinks(html, url)) {
+        if (
+          link.tag_name !== "a" && link.tag_name !== "area" && link.tag_name !== "button" &&
+          link.tag_name !== "form" && !(link.tag_name === "link" && /\.xml(?:$|\?)/i.test(link.href))
+        ) continue;
+        enqueueCrawlUrl(state, link.url);
+      }
+      for (const embeddedUrl of extractEmbeddedNavigationUrls(html, url)) {
+        enqueueCrawlUrl(state, embeddedUrl);
+      }
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : "The page could not be parsed.";
+      console.error("Directory parser page parsing failure:", JSON.stringify({
+        request_id: requestId,
+        target: safeDiagnosticUrl(url),
+        status: result.status,
+        code: "HTML_PARSE_ERROR",
+        reason: sanitizeDiagnosticText(reason),
+      }));
+      state.failure_count += 1;
+      state.fetch_failures.push({
+        url: safeDiagnosticUrl(url),
+        status: result.status,
+        code: "HTML_PARSE_ERROR",
+        reason: sanitizeDiagnosticText(reason),
+        retryable: false,
+      });
+      if (state.fetch_failures.length > MAX_STORED_CRAWL_FAILURES) state.fetch_failures.shift();
+    }
+  }
+
+  if (state.page_limit_reached) {
+    state.pending_urls = [];
+    if (!state.warnings.includes(`The scan reached its ${MAX_DIRECTORY_PAGES}-page limit; reachable results found so far are included.`)) {
+      state.warnings.push(`The scan reached its ${MAX_DIRECTORY_PAGES}-page limit; reachable results found so far are included.`);
+    }
+    if (state.entry_limit_reached) {
+      state.pending_urls = [];
+      if (!state.warnings.includes(`The scan reached its ${MAX_DIRECTORY_ENTRIES}-listing limit; reachable results found so far are included.`)) {
+        state.warnings.push(`The scan reached its ${MAX_DIRECTORY_ENTRIES}-listing limit; reachable results found so far are included.`);
       }
     }
-    if (inputUrl.pathname !== "/") directInspection = await inspectListing(inputUrl, inferredIntent, true);
-
-    const knownPaths = [
-      "/exhibitors", "/exhibitor-list", "/exhibitor-directory", "/participants",
-      "/participant-list", "/vendors", "/vendor-directory", "/sellers",
-      "/seller-directory", "/suppliers", "/supplier-directory", "/distributors",
-      "/distributor-directory",
-    ];
-    for (const path of knownPaths) {
-      const candidate = new URL(path, siteUrl);
-      if (isDesignatedTargetUrl(candidate)) candidates.set(candidate.toString(), candidate);
-    }
   }
+  if (state.pending_urls.length > 0 && state.failure_count > 0 && !state.warnings.includes("Some pages were inaccessible; results may be partial.")) {
+    state.warnings.push("Some pages were inaccessible; results may be partial.");
+  }
+  if (state.source_type === "generic") state.source_type = "general_list";
+  if (!state.intent) state.intent = "General";
+}
 
-  const inspections = await Promise.all(
-    Array.from(candidates.values()).slice(0, 16).map((candidate) => inspectListing(candidate, inferredIntent))
-  );
-  return [...(directInspection ? [directInspection] : []), ...inspections]
-    .filter((inspection): inspection is ListingInspection => inspection !== null)
-    .sort((left, right) => right.domains.length - left.domains.length);
+function previewJobFailure(state: PreviewCrawlState): {
+  error: string;
+  code: string;
+  upstream_status: number | null;
+  target: string;
+  retryable: boolean;
+} {
+  const actionableFailures = state.fetch_failures.filter((failure) => failure.status !== 404);
+  if (state.entries.length === 0 && actionableFailures.length > 0) {
+    const failure = actionableFailures.find(({ status }) => [401, 403, 405, 429].includes(status ?? 0)) ??
+      actionableFailures[0];
+    const status = failure.status && failure.status >= 400
+      ? failure.status
+      : failure.code.includes("TIMEOUT") ? 504 : failure.status ?? 502;
+    const blocked = [401, 403, 405].includes(status);
+    const error = blocked
+      ? `The submitted site denied automated access (HTTP ${status}). Try a publicly accessible listing URL or retry later.`
+      : status === 504
+        ? "The site did not respond before the page timeout. Retry the scan or submit a narrower page."
+        : failure.code === "HTML_PARSE_ERROR"
+          ? "The site responded, but its page structure could not be parsed. Try another listing page or retry later."
+        : `The site could not be retrieved${status ? ` (HTTP ${status})` : ""}. Retry the scan or try a different public page.`;
+    return {
+      error,
+      code: blocked ? "UPSTREAM_ACCESS_DENIED" : status === 504 ? "UPSTREAM_TIMEOUT"
+        : failure.code === "HTML_PARSE_ERROR" ? failure.code : "UPSTREAM_FETCH_FAILED",
+      upstream_status: failure.status,
+      target: failure.url,
+      retryable: blocked ? false : failure.retryable,
+    };
+  }
+  return {
+    error: "No external business or organization domains were found on the pages reachable from this URL. The site may require JavaScript, authentication, or access may be restricted.",
+    code: "NO_DOMAINS_FOUND",
+    upstream_status: null,
+    target: safeDiagnosticUrl(new URL(state.source_url)),
+    retryable: true,
+  };
 }
 
 async function kickDirectoryParseWorker(supabaseUrl: string, dispatcherSecret: string) {
@@ -854,6 +1703,158 @@ async function kickDirectoryParseWorker(supabaseUrl: string, dispatcherSecret: s
     if (!response.ok) console.error("Directory parser dispatch failed with status:", response.status);
   } catch (error) {
     console.error("Could not kick directory parser:", error instanceof Error ? error.message : "unknown error");
+  }
+}
+
+interface DomainPreviewJobRecord {
+  id: string;
+  user_id: string;
+  source_url: string;
+  requested_intent: string;
+  crawl_state: unknown;
+  failure_attempts: number;
+}
+
+async function updatePreviewJobFailure(
+  supabase: ReturnType<typeof createClient>,
+  job: DomainPreviewJobRecord,
+  error: unknown,
+): Promise<void> {
+  const message = sanitizeDiagnosticText(error instanceof Error ? error.message : "The directory preview worker failed.");
+  const retryable = job.failure_attempts < 3;
+  const { error: updateError } = await supabase.from("domain_parse_preview_jobs").update({
+    failure_attempts: job.failure_attempts + 1,
+    status: retryable ? "queued" : "failed",
+    error: message,
+    error_code: "PREVIEW_WORKER_FAILED",
+    error_retryable: retryable,
+    locked_until: null,
+    updated_at: new Date().toISOString(),
+  }).eq("id", job.id);
+  if (updateError) {
+    console.error("Could not save directory preview worker failure:", JSON.stringify({
+      job_id: job.id,
+      retryable,
+      reason: sanitizeDiagnosticText(updateError.message),
+    }));
+    return;
+  }
+  const supabaseUrl = Deno.env.get("SUPABASE_URL");
+  const dispatcherSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
+  if (supabaseUrl && dispatcherSecret) await kickDirectoryParseWorker(supabaseUrl, dispatcherSecret);
+}
+
+async function finishDirectoryPreviewJob(
+  supabase: ReturnType<typeof createClient>,
+  job: DomainPreviewJobRecord,
+  state: PreviewCrawlState,
+): Promise<void> {
+  if (state.failure_count > 0 && state.entries.length > 0) {
+    const failureCount = state.failure_count;
+    const warning = `${failureCount} page${failureCount === 1 ? " was" : "s were"} inaccessible or malformed; reachable results are included.`;
+    if (!state.warnings.includes(warning)) state.warnings.push(warning);
+  }
+  if (state.page_limit_reached && !state.warnings.some((warning) => warning.includes(`${MAX_DIRECTORY_PAGES}-page limit`))) {
+    state.warnings.push(`The scan reached its ${MAX_DIRECTORY_PAGES}-page limit; reachable results found so far are included.`);
+  }
+  if (state.entries.length === 0) {
+    const failure = previewJobFailure(state);
+    console.error("Directory preview scan completed without listings:", JSON.stringify({
+      job_id: job.id,
+      target: failure.target,
+      status: failure.upstream_status,
+      code: failure.code,
+      reason: failure.error,
+      pages_processed: state.page_count,
+      pages_failed: state.failure_count,
+    }));
+    const { error } = await supabase.from("domain_parse_preview_jobs").update({
+      status: "failed",
+      error: failure.error,
+      error_code: failure.code,
+      error_retryable: failure.retryable,
+      upstream_status: failure.upstream_status,
+      error_target: failure.target,
+      page_count: state.page_count,
+      entry_count: 0,
+      pending_count: 0,
+      crawl_state: state,
+      locked_until: null,
+      updated_at: new Date().toISOString(),
+    }).eq("id", job.id);
+    if (error) throw error;
+    return;
+  }
+
+  const { error: expiredPreviewError } = await supabase.from("domain_parse_previews")
+    .delete().eq("user_id", job.user_id).is("used_at", null).lt("expires_at", new Date().toISOString());
+  if (expiredPreviewError) throw expiredPreviewError;
+  const { error: previewError } = await supabase.from("domain_parse_previews").upsert({
+    id: job.id,
+    user_id: job.user_id,
+    source_url: state.source_url,
+    source_type: state.source_type,
+    intent: state.intent,
+    domains: state.entries,
+  }, { onConflict: "id" });
+  if (previewError) throw previewError;
+
+  const { error } = await supabase.from("domain_parse_preview_jobs").update({
+    status: "completed",
+    result_preview_id: job.id,
+    error: null,
+    error_code: null,
+    error_retryable: false,
+    upstream_status: null,
+    error_target: null,
+    page_count: state.page_count,
+    entry_count: state.entries.length,
+    pending_count: 0,
+    crawl_state: state,
+    locked_until: null,
+    updated_at: new Date().toISOString(),
+  }).eq("id", job.id);
+  if (error) throw error;
+}
+
+async function processDirectoryPreviewJob(
+  supabase: ReturnType<typeof createClient>,
+  job: DomainPreviewJobRecord,
+  supabaseUrl: string,
+  dispatcherSecret: string,
+): Promise<void> {
+  try {
+    const state = restorePreviewCrawlState(job.crawl_state);
+    await crawlPreviewBatch(state, job.id);
+    const finished = state.pending_urls.length === 0 || state.page_limit_reached;
+    if (finished) {
+      await finishDirectoryPreviewJob(supabase, job, state);
+      await kickDirectoryParseWorker(supabaseUrl, dispatcherSecret);
+      return;
+    }
+
+    const { error } = await supabase.from("domain_parse_preview_jobs").update({
+      status: "queued",
+      crawl_state: state,
+      page_count: state.page_count,
+      entry_count: state.entries.length,
+      pending_count: state.pending_urls.length,
+      error: null,
+      error_code: null,
+      error_retryable: false,
+      locked_until: null,
+      updated_at: new Date().toISOString(),
+    }).eq("id", job.id);
+    if (error) throw error;
+    await kickDirectoryParseWorker(supabaseUrl, dispatcherSecret);
+  } catch (error) {
+    console.error("Directory preview worker chunk failed:", JSON.stringify({
+      job_id: job.id,
+      failure_attempt: job.failure_attempts + 1,
+      retryable: job.failure_attempts < 3,
+      reason: sanitizeDiagnosticText(error instanceof Error ? error.message : "Unknown preview worker error."),
+    }));
+    await updatePreviewJobFailure(supabase, job, error);
   }
 }
 
@@ -890,26 +1891,13 @@ async function processDirectoryParseRun(
     if ("href_links" in entry) {
       return {
         ordinal,
-        needsFiltering: true as const,
-        entry: await extractEntryDomain(entry, run.source_type),
+        needsDomainExtraction: true as const,
+        entry: await extractEntryDomain(entry, run.source_type, run.id),
       };
     }
-    return { ordinal, needsFiltering: false as const, entry };
+    return { ordinal, needsDomainExtraction: false as const, entry };
   }));
-  const candidatesToFilter = extractedChunk
-    .filter((item): item is typeof item & { entry: ExtractedDomain & { domain: string } } =>
-      item.needsFiltering && item.entry.domain !== null
-    )
-    .map((item) => item.entry);
-  const relevantDomains = await filterRelevantCompanies(run.intent, candidatesToFilter);
-  const relevantKeys = new Set(relevantDomains.map((entry) =>
-    `${entry.source_page_number}|${entry.directory_href ?? ""}|${entry.name ?? ""}|${entry.domain}`
-  ));
-  const entriesToPersist = extractedChunk.filter(({ entry, needsFiltering }) =>
-    !needsFiltering || entry.domain === null || relevantKeys.has(
-      `${entry.source_page_number}|${entry.directory_href ?? ""}|${entry.name ?? ""}|${entry.domain}`
-    )
-  );
+  const entriesToPersist = extractedChunk;
   const resultRows = entriesToPersist.map(({ entry, ordinal }) => ({
     run_id: run.id,
     user_id: run.user_id,
@@ -996,8 +1984,8 @@ async function processDirectoryParseRun(
   const lastEntry = extractedChunk[extractedChunk.length - 1]?.entry;
   const runUpdate: Record<string, unknown> = {
     processed_listings: nextOffset,
-    total_domains: run.total_domains + entriesToPersist.filter(({ entry, needsFiltering }) =>
-      needsFiltering && entry.domain !== null
+    total_domains: run.total_domains + entriesToPersist.filter(({ entry, needsDomainExtraction }) =>
+      needsDomainExtraction && entry.domain !== null
     ).length,
     current_page: lastEntry?.source_page_number ?? null,
     current_item: lastEntry?.business_name || lastEntry?.name || null,
@@ -1022,13 +2010,62 @@ async function processDirectoryParseRun(
   if (deletePreviewError) console.error("Could not remove completed directory preview:", deletePreviewError.message);
 }
 
+async function processDirectoryParseRunJob(
+  supabase: ReturnType<typeof createClient>,
+  run: {
+    id: string;
+    user_id: string;
+    preview_id: string;
+    source_type: string;
+    intent: string;
+    total_domains: number;
+    processed_listings: number;
+  },
+  supabaseUrl: string,
+  dispatcherSecret: string,
+): Promise<void> {
+  try {
+    await processDirectoryParseRun(supabase, run);
+  } catch (error) {
+    const message = sanitizeDiagnosticText(error instanceof Error ? error.message : "Directory extraction failed.");
+    console.error("Directory extraction batch failed:", JSON.stringify({
+      run_id: run.id,
+      retryable: false,
+      reason: message,
+    }));
+    const { error: updateError } = await supabase.from("domain_parsing_runs").update({
+      status: "failed",
+      error: message.slice(0, 1000),
+      current_item: null,
+      completed_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+      locked_until: null,
+    }).eq("id", run.id);
+    if (updateError) console.error("Could not mark directory run failed:", updateError.message);
+    await kickDirectoryParseWorker(supabaseUrl, dispatcherSecret);
+    return;
+  }
+  await kickDirectoryParseWorker(supabaseUrl, dispatcherSecret);
+}
+
 Deno.serve(async (req: Request) => {
   if (req.method === "OPTIONS") {
     return new Response(null, { status: 200, headers: corsHeaders });
   }
 
+  const requestId = crypto.randomUUID();
+  let actionForLog = "unknown";
+  let targetForLog = "unknown";
   const jsonResponse = (body: Record<string, unknown>, status = 200) =>
-    new Response(JSON.stringify(body), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+    new Response(JSON.stringify({ ...body, request_id: requestId }), {
+      status,
+      headers: {
+        ...corsHeaders,
+        "Content-Type": "application/json",
+        "X-Request-ID": requestId,
+        "Access-Control-Expose-Headers": "X-Request-ID",
+      },
+    });
 
   try {
     const supabaseUrl = Deno.env.get("SUPABASE_URL")!;
@@ -1040,6 +2077,7 @@ Deno.serve(async (req: Request) => {
     } catch {
       return jsonResponse({ error: "The request body must be valid JSON." }, 400);
     }
+    actionForLog = typeof body.action === "string" ? body.action : "unknown";
 
     if (body.action === "dispatch_due") {
       const dispatcherSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
@@ -1049,6 +2087,12 @@ Deno.serve(async (req: Request) => {
       const { data: settings } = await supabase.from("system_settings")
         .select("maintenance_mode").eq("id", 1).maybeSingle();
       if (settings?.maintenance_mode) return jsonResponse({ success: true, paused: true });
+      const { data: previewJobs, error: previewClaimError } = await supabase.rpc("claim_due_domain_parse_preview_job");
+      if (previewClaimError) throw previewClaimError;
+      const previewJob = (previewJobs as DomainPreviewJobRecord[] | null)?.[0];
+      if (previewJob) {
+        EdgeRuntime.waitUntil(processDirectoryPreviewJob(supabase, previewJob, supabaseUrl, dispatcherSecret));
+      }
       const { data: runs, error: claimError } = await supabase.rpc("claim_due_domain_parsing_runs", { p_limit: 1 });
       if (claimError) throw claimError;
       const run = (runs as Array<{
@@ -1060,24 +2104,19 @@ Deno.serve(async (req: Request) => {
         total_domains: number;
         processed_listings: number;
       }> | null)?.[0];
-      if (!run) return jsonResponse({ success: true, processed: 0 });
-      try {
-        await processDirectoryParseRun(supabase, run);
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Directory extraction failed.";
-        const { error: updateError } = await supabase.from("domain_parsing_runs").update({
-          status: "failed",
-          error: message.slice(0, 1000),
-          current_item: null,
-          completed_at: new Date().toISOString(),
-          updated_at: new Date().toISOString(),
-          locked_until: null,
-        }).eq("id", run.id);
-        if (updateError) console.error("Could not mark directory run failed:", updateError.message);
-        return jsonResponse({ error: message }, 500);
-      }
-      EdgeRuntime.waitUntil(kickDirectoryParseWorker(supabaseUrl, dispatcherSecret));
-      return jsonResponse({ success: true, processed: 1, run_id: run.id });
+      if (!run) return jsonResponse({
+        success: true,
+        scheduled: Boolean(previewJob),
+        preview_job_id: previewJob?.id ?? null,
+        processed: 0,
+      }, previewJob ? 202 : 200);
+      EdgeRuntime.waitUntil(processDirectoryParseRunJob(supabase, run, supabaseUrl, dispatcherSecret));
+      return jsonResponse({
+        success: true,
+        scheduled: true,
+        preview_job_id: previewJob?.id ?? null,
+        run_id: run.id,
+      }, 202);
     }
 
     const authHeader = req.headers.get("Authorization");
@@ -1086,6 +2125,66 @@ Deno.serve(async (req: Request) => {
     const { data: userData, error: userError } = await supabase.auth.getUser(token);
     if (userError || !userData.user) return jsonResponse({ error: "Invalid auth token" }, 401);
     const userId = userData.user.id;
+
+    if (body.action === "preview_status") {
+      const jobId = typeof body.job_id === "string" ? body.job_id : "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(jobId)) {
+        return jsonResponse({ error: "The directory scan job ID is invalid.", code: "INVALID_PREVIEW_JOB_ID" }, 400);
+      }
+      const { data: job, error: jobError } = await supabase.from("domain_parse_preview_jobs")
+        .select("id,status,page_count,entry_count,pending_count,result_preview_id,error,error_code,error_retryable,upstream_status,error_target")
+        .eq("id", jobId)
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (jobError) throw jobError;
+      if (!job) return jsonResponse({ error: "The directory scan job was not found.", code: "PREVIEW_JOB_NOT_FOUND" }, 404);
+      if (job.status === "failed") {
+        return jsonResponse({
+          status: "failed",
+          error: job.error ?? "The directory scan could not be completed.",
+          code: job.error_code ?? "PREVIEW_SCAN_FAILED",
+          retryable: job.error_retryable,
+          upstream_status: job.upstream_status,
+          target: job.error_target,
+          request_id: job.id,
+        });
+      }
+      if (job.status === "completed" && job.result_preview_id) {
+        const { data: preview, error: previewError } = await supabase.from("domain_parse_previews")
+          .select("id,source_url,source_type,intent")
+          .eq("id", job.result_preview_id)
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (previewError || !preview) throw previewError ?? new Error("The completed directory preview is unavailable.");
+        const { data: crawlJob, error: crawlJobError } = await supabase.from("domain_parse_preview_jobs")
+          .select("crawl_state")
+          .eq("id", jobId)
+          .eq("user_id", userId)
+          .maybeSingle();
+        if (crawlJobError || !crawlJob) throw crawlJobError ?? new Error("The completed crawl details are unavailable.");
+        const crawlState = isRecord(crawlJob.crawl_state) ? crawlJob.crawl_state : {};
+        const warnings = Array.isArray(crawlState.warnings)
+          ? crawlState.warnings.filter((warning): warning is string => typeof warning === "string")
+          : [];
+        return jsonResponse({
+          status: "completed",
+          preview: {
+            preview_id: preview.id,
+            directory_url: preview.source_url,
+            source_type: preview.source_type,
+            intent: preview.intent,
+            total_listings: job.entry_count,
+            warnings,
+          },
+        });
+      }
+      return jsonResponse({
+        status: job.status,
+        pages_processed: job.page_count,
+        listings_found: job.entry_count,
+        pages_pending: job.pending_count,
+      });
+    }
 
     const { data: systemSettings, error: settingsError } = await supabase.from("system_settings")
       .select("maintenance_mode").eq("id", 1).single();
@@ -1113,50 +2212,106 @@ Deno.serve(async (req: Request) => {
     const source = typeof body.url === "string" && body.url.trim()
       ? body.url.trim()
       : typeof body.source === "string" ? body.source.trim() : "";
-    if (!source) return jsonResponse({ error: "Enter a website domain or directory URL." }, 400);
+    if (!source) return jsonResponse({ error: "Enter a public website domain or URL." }, 400);
 
     const normalizedInput = /^https?:\/\//i.test(source) ? source : `https://${source}`;
     let inputUrl: URL;
     try {
       inputUrl = new URL(normalizedInput);
     } catch {
-      return jsonResponse({ error: "Enter a valid website domain or directory URL." }, 400);
+      return jsonResponse({ error: "Enter a valid public website domain or URL." }, 400);
     }
     if (!isSafePublicWebUrl(inputUrl)) {
       return jsonResponse({ error: "Only public HTTP or HTTPS website domains are supported." }, 400);
     }
-
-    const inspections = await locateDirectories(inputUrl, intent);
-    if (inspections.length === 0) {
-      return jsonResponse({ error: "No validated exhibitor, participant, vendor, seller, supplier, or distributor directory was found on this site." }, 404);
+    targetForLog = safeDiagnosticUrl(inputUrl);
+    const clientRequestId = typeof body.client_request_id === "string" ? body.client_request_id : "";
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(clientRequestId)) {
+      return jsonResponse({ error: "A valid preview request ID is required.", code: "INVALID_PREVIEW_REQUEST_ID" }, 400);
     }
-    const directory = inspections[0];
-    const { error: expiredPreviewError } = await supabase.from("domain_parse_previews")
-      .delete().eq("user_id", userId).is("used_at", null).lt("expires_at", new Date().toISOString());
-    if (expiredPreviewError) throw expiredPreviewError;
-    const { data: preview, error: previewError } = await supabase.from("domain_parse_previews")
+    const dispatcherSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
+    if (!dispatcherSecret) {
+      return jsonResponse({
+        error: "The directory scan worker is not configured. Contact support to enable background scans.",
+        code: "PREVIEW_WORKER_NOT_CONFIGURED",
+        retryable: false,
+      }, 503);
+    }
+    const { error: staleJobsError } = await supabase.from("domain_parse_preview_jobs")
+      .delete()
+      .eq("user_id", userId)
+      .in("status", ["completed", "failed"])
+      .lt("created_at", new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString());
+    if (staleJobsError) throw staleJobsError;
+    const responseForJob = (job: {
+      id: string;
+      status: string;
+      page_count: number;
+      entry_count: number;
+      pending_count: number;
+    }) => jsonResponse({
+      job_id: job.id,
+      status: job.status,
+      pages_processed: job.page_count,
+      listings_found: job.entry_count,
+      pages_pending: job.pending_count,
+    }, 202);
+    const { data: existingJob, error: existingJobError } = await supabase.from("domain_parse_preview_jobs")
+      .select("id,status,page_count,entry_count,pending_count")
+      .eq("user_id", userId)
+      .eq("client_request_id", clientRequestId)
+      .maybeSingle();
+    if (existingJobError) throw existingJobError;
+    if (existingJob) {
+      EdgeRuntime.waitUntil(kickDirectoryParseWorker(supabaseUrl, dispatcherSecret));
+      return responseForJob(existingJob);
+    }
+    const crawlState = createPreviewCrawlState(inputUrl, intent);
+    const { data: job, error: jobError } = await supabase.from("domain_parse_preview_jobs")
       .insert({
         user_id: userId,
-        source_url: directory.source_url,
-        source_type: directory.source_type,
-        intent: directory.intent,
-        domains: directory.domains.map(storeDirectoryEntry),
+        client_request_id: clientRequestId,
+        source_url: normalizeCrawlUrl(inputUrl).toString(),
+        requested_intent: intent,
+        crawl_state: crawlState,
       })
-      .select("id")
+      .select("id,status,page_count,entry_count,pending_count")
       .single();
-    if (previewError || !preview) throw previewError ?? new Error("Could not save the directory preview.");
-    return jsonResponse({
-      preview_id: preview.id,
-      directory_url: directory.source_url,
-      source_type: directory.source_type,
-      intent: directory.intent,
-      total_listings: directory.domains.length,
-    });
+    if (jobError?.code === "23505") {
+      const { data: racedJob, error: racedJobError } = await supabase.from("domain_parse_preview_jobs")
+        .select("id,status,page_count,entry_count,pending_count")
+        .eq("user_id", userId)
+        .eq("client_request_id", clientRequestId)
+        .maybeSingle();
+      if (racedJobError) throw racedJobError;
+      if (racedJob) {
+        EdgeRuntime.waitUntil(kickDirectoryParseWorker(supabaseUrl, dispatcherSecret));
+        return responseForJob(racedJob);
+      }
+    }
+    if (jobError || !job) throw jobError ?? new Error("Could not queue the directory scan.");
+    EdgeRuntime.waitUntil(kickDirectoryParseWorker(supabaseUrl, dispatcherSecret));
+    return responseForJob(job);
   } catch (err) {
-    console.error("Domain parsing request failed:", err instanceof Error ? err.message : "unknown error");
-    return new Response(JSON.stringify({ error: err instanceof Error ? err.message : "Internal server error" }), {
-      status: 500,
-      headers: { ...corsHeaders, "Content-Type": "application/json" },
-    });
+    const error = err instanceof Error ? err : new Error("Unknown domain parsing error.");
+    const isDomainError = err instanceof DomainParseError;
+    const status = isDomainError ? err.status : 500;
+    const message = sanitizeDiagnosticText(error.message) || "Domain parsing failed.";
+    console.error("Domain parsing request failed:", JSON.stringify({
+      request_id: requestId,
+      action: actionForLog,
+      target: targetForLog,
+      status,
+      code: isDomainError ? err.code : error.name || "INTERNAL_ERROR",
+      retryable: isDomainError ? err.retryable : true,
+      reason: message,
+    }));
+    return jsonResponse({
+      error: message,
+      code: isDomainError ? err.code : "INTERNAL_ERROR",
+      upstream_status: isDomainError ? err.status : null,
+      target: isDomainError ? err.target : targetForLog,
+      retryable: isDomainError ? err.retryable : true,
+    }, status);
   }
 });

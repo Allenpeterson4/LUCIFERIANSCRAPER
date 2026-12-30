@@ -20,7 +20,13 @@ import {
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
-import { extractDomainDirectory, previewDomainDirectory, type DirectoryPreview } from "@/lib/parse";
+import {
+  DomainParseRequestError,
+  extractDomainDirectory,
+  previewDomainDirectory,
+  type DirectoryPreview,
+  type DirectoryPreviewProgress,
+} from "@/lib/parse";
 import type { DomainParseActivity, DomainParsingRun, DomainParseResult, ParseDomainsResponse } from "@/lib/types";
 import type { ScrapeCampaignBatch } from "@/lib/types";
 import type { View } from "@/components/Header";
@@ -120,6 +126,11 @@ function cleanCompanyText(value: string | null | undefined, fallback = ""): stri
   return cleaned || fallback;
 }
 
+function listingCategory(value: string | null | undefined): string {
+  const category = cleanCompanyText(value, "General");
+  return category.toLowerCase() === "other" ? "General" : category;
+}
+
 interface NormalizedRunListing {
   result: DomainParseResult;
   officialDomain: string | null;
@@ -141,10 +152,28 @@ function normalizeRunListings(sourceUrl: string, results: DomainParseResult[]): 
   return { allListings, validDomains, noOfficialDomainListings };
 }
 
-function getValidPrimaryDomains(results: DomainParseResult[], sourceUrl: string): string[] {
-  return normalizeRunListings(sourceUrl, results).validDomains.flatMap((listing) =>
-    listing.officialDomain ? [listing.officialDomain] : [],
+function groupListingsBySourceAndCategory<T extends { source_page_url?: string | null; category?: string | null }>(
+  listings: T[],
+  fallbackSourceUrl = "",
+): Array<{ sourceUrl: string; category: string; listings: T[] }> {
+  const groups = new Map<string, { sourceUrl: string; category: string; listings: T[] }>();
+  for (const listing of listings) {
+    const sourceUrl = listing.source_page_url || fallbackSourceUrl;
+    const category = listingCategory(listing.category);
+    const key = `${sourceUrl}\u0000${category}`;
+    const group = groups.get(key) ?? { sourceUrl, category, listings: [] };
+    group.listings.push(listing);
+    groups.set(key, group);
+  }
+  return Array.from(groups.values()).sort((left, right) =>
+    left.category.localeCompare(right.category) || left.sourceUrl.localeCompare(right.sourceUrl)
   );
+}
+
+function getValidPrimaryDomains(results: DomainParseResult[], sourceUrl: string): string[] {
+  return Array.from(new Set(normalizeRunListings(sourceUrl, results).validDomains.flatMap((listing) =>
+    listing.officialDomain ? [listing.officialDomain] : [],
+  )));
 }
 
 async function fetchAllDomainParseResults(runId: string): Promise<DomainParseResult[]> {
@@ -359,21 +388,57 @@ async function fetchDomainRunRevision(runId: string): Promise<string | null> {
   return data ? domainRunRevision(data as Pick<DomainParsingRun, "updated_at" | "processed_listings" | "status" | "total_listings" | "total_domains">) : null;
 }
 
-function BrandedDirectoryPreloader({ sourceUrl, action }: { sourceUrl: string; action: "preview" | "extract" }) {
+function BrandedDirectoryPreloader({
+  sourceUrl,
+  action,
+  progress,
+  preview,
+}: {
+  sourceUrl: string;
+  action: "preview" | "extract";
+  progress: DirectoryPreviewProgress | null;
+  preview: DirectoryPreview | null;
+}) {
+  const listingsFound = action === "preview" ? progress?.listings_found ?? 0 : preview?.total_listings ?? 0;
+
   return (
-    <div className="bg-white rounded-2xl border border-neutral-200 p-10 text-center animate-fade-in" role="status" aria-live="polite" aria-busy="true">
-      <div className="relative mx-auto mb-5 flex h-20 w-20 items-center justify-center">
-        <div className="absolute inset-0 rounded-full border-2 border-primary-100 border-t-primary-600 animate-spin" style={{ animationDuration: "2.4s" }} />
-        <div className="absolute inset-2 rounded-full bg-primary-50 animate-pulse" />
-        <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl bg-white shadow-sm">
-          <BrandMark markClassName="h-10 w-10" nameClassName="sr-only" />
+    <section className="mb-6 overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm animate-fade-in" role="status" aria-live="polite" aria-busy="true">
+      {action === "preview" && progress && (
+        <div className="border-b border-primary-200 bg-white px-5 py-4">
+          <p className="font-semibold text-primary-800">Crawling in small batches — no credits are charged for this preview.</p>
+          <dl className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-4">
+            <div className="rounded-lg border border-neutral-200 bg-white px-3 py-2">
+              <dt className="text-xs text-neutral-500">Pages scanned</dt>
+              <dd className="mt-1 font-semibold text-neutral-900">{progress.pages_processed.toLocaleString()}</dd>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-white px-3 py-2">
+              <dt className="text-xs text-neutral-500">Listings found</dt>
+              <dd className="mt-1 font-semibold text-neutral-900">{listingsFound.toLocaleString()}</dd>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-white px-3 py-2">
+              <dt className="text-xs text-neutral-500">Pages queued</dt>
+              <dd className="mt-1 font-semibold text-neutral-900">{progress.pages_pending.toLocaleString()}</dd>
+            </div>
+            <div className="rounded-lg border border-neutral-200 bg-white px-3 py-2">
+              <dt className="text-xs text-neutral-500">Est. credits if extracted</dt>
+              <dd className="mt-1 font-semibold text-neutral-900">{listingsFound.toLocaleString()}</dd>
+            </div>
+          </dl>
         </div>
+      )}
+      <div className="px-6 py-8 text-center">
+        <div className="relative mx-auto mb-5 flex h-20 w-20 items-center justify-center">
+          <div className="domain-preloader-ring absolute inset-0 rounded-full border-2 animate-spin" style={{ animationDuration: "2.4s" }} />
+          <div className="absolute inset-2 rounded-full bg-white animate-pulse" />
+          <div className="relative flex h-14 w-14 items-center justify-center rounded-2xl bg-white shadow-sm">
+            <BrandMark markClassName="h-10 w-10" nameClassName="sr-only" />
+          </div>
+        </div>
+        <p className="font-medium text-neutral-800">{action === "preview" ? "Finding the directory..." : "Starting directory extraction..."}</p>
+        <p className="mt-1 break-all text-sm text-primary-700">{sourceUrl}</p>
+        <p className="mt-1 text-sm text-neutral-500">{action === "preview" ? "The server is crawling pages in short, resumable batches." : "Your extraction will continue on the server."}</p>
       </div>
-      <div className="mb-2 flex justify-center"><BrandMark markClassName="h-6 w-6" nameClassName="text-sm font-semibold text-neutral-800" /></div>
-      <p className="font-medium text-neutral-700">{action === "preview" ? "Finding the directory..." : "Starting directory extraction..."}</p>
-      <p className="mt-1 break-all text-sm text-primary-700">{sourceUrl}</p>
-      <p className="mt-1 text-sm text-neutral-400">{action === "preview" ? "Preparing your listing preview." : "Your extraction will continue on the server."}</p>
-    </div>
+    </section>
   );
 }
 
@@ -393,8 +458,10 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
   const [loadingAction, setLoadingAction] = useState<"preview" | "extract">("preview");
   const [error, setError] = useState<string | null>(null);
   const [errorAction, setErrorAction] = useState<"preview" | "extract">("preview");
+  const [crawlWarnings, setCrawlWarnings] = useState<string[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [directoryPreview, setDirectoryPreview] = useState<DirectoryPreview | null>(null);
+  const [previewProgress, setPreviewProgress] = useState<DirectoryPreviewProgress | null>(null);
   const [parseResult, setParseResult] = useState<ParseDomainsResponse | null>(null);
   const [selected, setSelected] = useState<Set<string>>(new Set());
 
@@ -696,8 +763,10 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
               domain: result.domain,
               business_name: result.business_name ?? result.name ?? "Unnamed business",
               service_summary: result.service_summary ?? "",
-              category: result.category ?? "Other",
-              source: refreshedRun.source_type === "exhibition" ? "exhibition" : "b2b",
+              category: result.category ?? "General",
+              source: refreshedRun.source_type === "exhibition"
+                ? "exhibition"
+                : refreshedRun.source_type === "b2b" ? "b2b" : "website",
               name: result.name,
               source_page_url: result.source_page_url,
               directory_href: result.directory_href,
@@ -774,6 +843,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       setErrorAction("preview");
       setLoading(false);
       setDirectoryPreview(null);
+      setPreviewProgress(null);
       setParseResult(null);
       setSelected(new Set());
       setError("Please enter a website domain.");
@@ -781,6 +851,8 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
     }
     setUrl(sourceUrl);
     setError(null);
+    setCrawlWarnings([]);
+    setPreviewProgress({ status: "queued", pages_processed: 0, listings_found: 0, pages_pending: 0 });
     setLoading(true);
     setLoadingAction("preview");
     setErrorAction("preview");
@@ -789,14 +861,24 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
     setSelected(new Set());
 
     try {
-      if (!session) throw new Error("Sign in to find an exhibitor directory.");
-      const data = await previewDomainDirectory(sourceUrl, session.access_token);
+      if (!session) throw new Error("Sign in to scan this website.");
+      const data = await previewDomainDirectory(sourceUrl, session.access_token, "", (progress) => {
+        if (requestId !== previewRequestIdRef.current) return false;
+        setPreviewProgress(progress);
+        return true;
+      });
       if (requestId !== previewRequestIdRef.current) return;
       setError(null);
+      setCrawlWarnings(data.warnings ?? []);
       setDirectoryPreview(data);
+      setPreviewProgress(null);
     } catch (err) {
       if (requestId !== previewRequestIdRef.current) return;
-      setError(err instanceof Error ? err.message : "Could not locate a directory on this site.");
+      const message = err instanceof DomainParseRequestError && err.requestId
+        ? `${err.message} (${err.code === "PARSER_GATEWAY_NO_FUNCTION_RESPONSE" ? "Client correlation ID" : "Request ID"}: ${err.requestId})`
+        : err instanceof Error ? err.message : "Could not scan this website.";
+      setError(message);
+      setPreviewProgress(null);
     } finally {
       if (requestId === previewRequestIdRef.current) setLoading(false);
     }
@@ -805,6 +887,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
   const invalidatePreviewRequest = () => {
     previewRequestIdRef.current += 1;
     if (loadingAction === "preview") setLoading(false);
+    setPreviewProgress(null);
     setError(null);
   };
 
@@ -900,12 +983,20 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
         return { label: "Exhibition", icon: <Building2 size={14} />, color: "bg-primary-50 text-primary-700" };
       case "b2b":
         return { label: "B2B Marketplace", icon: <Store size={14} />, color: "bg-accent-50 text-accent-700" };
+      case "registry":
+        return { label: "Commercial Registry", icon: <Building2 size={14} />, color: "bg-primary-50 text-primary-700" };
+      case "association":
+        return { label: "Association", icon: <Building2 size={14} />, color: "bg-accent-50 text-accent-700" };
+      case "directory":
+        return { label: "Directory", icon: <Layers size={14} />, color: "bg-primary-50 text-primary-700" };
+      case "general_list":
+        return { label: "General List", icon: <Globe size={14} />, color: "bg-neutral-100 text-neutral-600" };
       default:
         return { label: "Generic", icon: <Globe size={14} />, color: "bg-neutral-100 text-neutral-600" };
     }
   };
 
-  const categories = Array.from(new Set(parsedListings.map((domain) => domain.category))).sort();
+  const parsedListingGroups = groupListingsBySourceAndCategory(parsedListings);
   const activeProgress = activeRun
     ? activeRun.status === "completed"
       ? 100
@@ -913,11 +1004,11 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
     : 0;
 
   return (
-    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
+    <div className="domain-scraping-page w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <div className="mb-8">
         <h1 className="text-3xl font-bold mb-2">Domain Scraping</h1>
         <p className="text-neutral-600">
-          Enter a trade show or B2B website domain. The scraper will locate validated exhibitor, participant, vendor, seller, or distributor directories before extracting anything.
+          Enter any public website domain or deep URL. The scraper follows accessible internal pages (up to 250 per scan) and extracts external business and organization domains with available names and categories.
         </p>
       </div>
 
@@ -927,6 +1018,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
           invalidatePreviewRequest();
           setUrl(result.link);
           setDirectoryPreview(null);
+          setPreviewProgress(null);
           setParseResult(null);
           setSelected(new Set());
         }}
@@ -935,7 +1027,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       {/* URL Input */}
       <div className="bg-white rounded-2xl border border-neutral-200 p-6 mb-6">
         <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
-          <label className="text-sm font-medium text-neutral-700">Website domain or directory URL</label>
+          <label className="text-sm font-medium text-neutral-700">Any website domain or deep URL</label>
           <button onClick={() => setWebsiteHistoryOpen((open) => !open)} className="inline-flex items-center gap-2 px-3 py-1.5 border border-neutral-200 bg-white rounded-lg text-xs font-medium">
             <Inbox size={14} />{websiteHistoryOpen ? "Hide Domain scraper history" : "Domain scraper history"}
           </button>
@@ -957,7 +1049,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                 setSelected(new Set());
               }}
               onKeyDown={(e) => e.key === "Enter" && !loading && handleFindDirectory()}
-              placeholder="example-trade-show.com"
+              placeholder="example.com/us/businesses or full URL"
               className="w-full pl-10 pr-4 py-3 rounded-lg border border-neutral-200 focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none transition-all font-mono text-sm"
             />
           </div>
@@ -967,35 +1059,53 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
             className="flex items-center justify-center gap-2 bg-primary-600 hover:bg-primary-700 disabled:opacity-60 text-white font-medium px-6 py-3 rounded-lg transition-colors"
           >
             <Globe size={18} />
-            {loading && loadingAction === "preview" ? "Finding directory..." : "Find directory"}
+            {loading && loadingAction === "preview" ? "Scanning website..." : "Scan website"}
           </button>
         </div>
       </div>
+      {loading && (
+        <BrandedDirectoryPreloader
+          sourceUrl={url}
+          action={loadingAction}
+          progress={previewProgress}
+          preview={directoryPreview}
+        />
+      )}
 
       {websiteHistoryOpen && <div id="website-scrape-history" className="mb-6"><HistoryView sourceType="website" title="Domain scraper history" onSendCampaign={onSendCampaign} /></div>}
 
       {error && (errorAction === "extract" || !directoryPreview) && (
-        <div className="flex items-start gap-3 bg-red-50 border border-red-200 rounded-xl px-4 py-3 mb-6 animate-slide-in">
+        <div className="flex items-start justify-between gap-3 bg-red-50 border border-red-200 rounded-xl px-4 py-3 mb-6 animate-slide-in">
           <AlertCircle size={20} className="text-red-600 shrink-0 mt-0.5" />
-          <div>
+          <div className="min-w-0 flex-1">
             <p className="font-medium text-red-800 text-sm">Parsing error</p>
             <p className="text-red-700 text-sm mt-0.5">{error}</p>
           </div>
+          {errorAction === "preview" && url.trim() && <button
+            type="button"
+            onClick={() => void handleFindDirectory()}
+            disabled={loading}
+            className="shrink-0 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-medium text-red-800 hover:bg-red-100 disabled:opacity-50"
+          >Retry scan</button>}
         </div>
       )}
 
       {directoryPreview && !loading && (
-        <section className="mb-6 border border-primary-200 bg-primary-50/60 rounded-xl p-5 animate-fade-in">
+        <section className="mb-6 border border-primary-200 bg-white rounded-xl p-5 animate-fade-in">
           <div className="flex flex-wrap items-start justify-between gap-4">
             <div>
-              <p className="text-sm font-semibold text-neutral-800">Directory found</p>
+              <p className="text-sm font-semibold text-neutral-800">Business listing source found</p>
               <p className="mt-1 text-2xl font-bold text-primary-700">{directoryPreview.total_listings.toLocaleString()} listings</p>
               <p className="mt-2 break-all text-sm text-neutral-600">{directoryPreview.directory_url}</p>
               {directoryPreview.intent && <p className="mt-2 text-sm text-neutral-600">Detected topic: <span className="font-medium">{directoryPreview.intent}</span></p>}
+              {crawlWarnings.length > 0 && <div role="status" className="mt-3 rounded-lg border border-amber-300 bg-amber-50 px-3 py-2 text-sm text-amber-900">
+                <p className="font-medium">Some pages were unavailable</p>
+                <ul className="mt-1 list-disc pl-5">{crawlWarnings.map((warning) => <li key={warning}>{warning}</li>)}</ul>
+              </div>}
               <p className="mt-1 text-xs text-neutral-500">Extraction uses {directoryPreview.total_listings.toLocaleString()} credits, 1 per listing. Confirm to charge credits and save this extraction to history; the preview expires after two hours.</p>
             </div>
             <div className="flex shrink-0 gap-2">
-              <button onClick={() => { setDirectoryPreview(null); setError(null); }} className="px-3 py-2 border border-neutral-200 bg-white rounded-lg text-sm font-medium">Cancel</button>
+              <button onClick={() => { setDirectoryPreview(null); setPreviewProgress(null); setError(null); }} className="px-3 py-2 border border-neutral-200 bg-white rounded-lg text-sm font-medium">Cancel</button>
               <button onClick={() => void handleExtractDirectory()} disabled={loading} className="inline-flex items-center gap-2 px-4 py-2 bg-primary-600 text-white rounded-lg text-sm font-medium disabled:opacity-60">
                 <Globe size={15} />Extract listings
               </button>
@@ -1004,13 +1114,9 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
         </section>
       )}
 
-      {loading && (
-        <BrandedDirectoryPreloader sourceUrl={url} action={loadingAction} />
-      )}
-
       {activeRun && (
-        <section aria-label="Active directory extraction" className="mb-6 overflow-hidden rounded-2xl border border-primary-200 bg-white shadow-sm">
-          <div className="border-b border-neutral-100 bg-primary-50/60 px-5 py-4">
+        <section aria-label="Active directory extraction" className="domain-extraction-dashboard mb-6 overflow-hidden rounded-2xl border border-primary-200 bg-white shadow-sm">
+          <div className="border-b border-neutral-100 bg-white px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
               <div>
                 <h2 className="font-semibold text-neutral-900">Extraction dashboard</h2>
@@ -1026,18 +1132,18 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
           <div className="px-5 py-4">
             {activeRun.status === "completed" && (
               <div className="mb-5 grid gap-3 sm:grid-cols-3">
-                <div className="rounded-xl border border-primary-200 bg-primary-50/50 p-5">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">Total Valid Domains</p>
+                <div className="rounded-xl border border-primary-200 bg-white p-5">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">Valid Business Domains</p>
                   <p className="mt-1 text-4xl font-bold leading-none text-primary-700">
                     {Number(activeRun.total_domains ?? 0).toLocaleString()}
                   </p>
                 </div>
-                <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-5">
+                <div className="rounded-xl border border-neutral-200 bg-white p-5">
                   <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Listings Processed</p>
                   <p className="mt-1 text-3xl font-bold leading-none text-neutral-800">{Number(activeRun.processed_listings ?? 0).toLocaleString()}</p>
                   <p className="mt-1 text-xs text-neutral-500">of {Number(activeRun.total_listings ?? 0).toLocaleString()} listings</p>
                 </div>
-                <div className="rounded-xl border border-accent-200 bg-accent-50 p-5">
+                <div className="rounded-xl border border-accent-200 bg-white p-5">
                   <p className="text-xs font-semibold uppercase tracking-wide text-accent-700">Total Credits Consumed</p>
                   <p className="mt-1 text-3xl font-bold leading-none text-accent-700">{Number(activeRun.total_listings ?? 0).toLocaleString()}</p>
                   <p className="mt-1 text-xs text-neutral-500">1 credit per directory listing</p>
@@ -1053,7 +1159,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                 <span>{activeProgress}% complete</span>
                 <span>Credits charged: {activeRun.total_listings.toLocaleString()} / {activeRun.total_listings.toLocaleString()}</span>
               </div>
-              <div className="h-2 overflow-hidden rounded-full bg-neutral-100" role="progressbar" aria-label="Directory extraction progress" aria-valuenow={activeProgress} aria-valuemin={0} aria-valuemax={100}>
+              <div className="h-2 overflow-hidden rounded-full border border-neutral-200 bg-white" role="progressbar" aria-label="Directory extraction progress" aria-valuenow={activeProgress} aria-valuemin={0} aria-valuemax={100}>
                 <div className="h-full rounded-full bg-primary-600 transition-all" style={{ width: `${activeProgress}%` }} />
               </div>
             </div>
@@ -1069,23 +1175,18 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
               {(activitiesByRun[activeRun.id] ?? []).length === 0 ? (
                 <p className="mt-2 text-xs text-neutral-500">{activeRun.status === "queued" ? "Waiting for a background worker..." : "Activity will appear as entries are saved."}</p>
               ) : (
-                <ol className="mt-2 max-h-64 space-y-2 overflow-y-auto">
+                <ol className="mt-2 max-h-64 space-y-2 overflow-y-auto rounded-lg border border-neutral-200 bg-white p-3">
                   {[...(activitiesByRun[activeRun.id] ?? [])]
                     .filter((activity) => activity.event_type !== "href_traversed")
                     .reverse()
                     .slice(0, 20)
-                    .flatMap((activity) => {
-                      if (activity.event_type !== "listing_extracted") return [activity];
-                      const result = (resultsByRun[activeRun.id] ?? []).find((item) => item.ordinal === activity.entry_ordinal);
-                      return normalizePrimaryDomain(result?.domain, activeRun.source_url) ? [activity] : [];
-                    })
                     .map((activity) => {
                       const result = activity.event_type === "listing_extracted"
                         ? (resultsByRun[activeRun.id] ?? []).find((item) => item.ordinal === activity.entry_ordinal)
                         : undefined;
                       const activityDomain = normalizePrimaryDomain(result?.domain, activeRun.source_url);
-                      const message = activity.event_type === "listing_extracted" && result && activityDomain
-                        ? `${cleanCompanyText(result.business_name || result.name, "Company")} · ${activityDomain} · ${cleanCompanyText(result.category, "Other")}`
+                      const message = activity.event_type === "listing_extracted" && result
+                        ? `${cleanCompanyText(result.business_name || result.name, "Company")} · ${activityDomain ?? "No official domain"} · ${listingCategory(result.category)}`
                         : activity.message;
                       return (
                     <li key={activity.id} className="flex gap-3 text-xs">
@@ -1108,8 +1209,8 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
             <div className="flex items-center gap-6">
               <div>
                 <div className="text-3xl font-bold text-primary-600">{parsedListings.length}</div>
-                <div className="text-xs font-semibold text-neutral-600 uppercase tracking-wide">Total Valid Domains</div>
-                <div className="mt-1 text-xs text-neutral-500">{parseResult.total_listings} exhibitors captured</div>
+                <div className="text-xs font-semibold text-neutral-600 uppercase tracking-wide">Total Valid Business Domains</div>
+                <div className="mt-1 text-xs text-neutral-500">{parseResult.total_listings} listings captured</div>
               </div>
               <div className="h-10 w-px bg-neutral-200" />
               <div className={`flex items-center gap-1.5 text-sm font-medium px-3 py-1.5 rounded-full ${sourceTypeMeta(parseResult.source_type).color}`}>
@@ -1141,19 +1242,19 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
             </div>
           </div>
 
-          <h2 className="pt-2 text-lg font-semibold text-neutral-800">All Available Standard Website Domains</h2>
-          {categories.map((category) => {
-            const categoryDomains = parsedListings.filter((domain) => domain.category === category);
+          <h2 className="pt-2 text-lg font-semibold text-neutral-800">Valid Business Domains</h2>
+          {parsedListingGroups.map((group) => {
             return (
-              <div key={category} className="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-                <div className="flex items-center gap-2 px-5 py-3 bg-neutral-50 border-b border-neutral-100">
+              <div key={`${group.sourceUrl}-${group.category}`} className="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
+                <div className="flex items-center gap-2 px-5 py-3 bg-white border-b border-neutral-100">
                   <Tag size={15} className="text-primary-600" />
-                  <span className="font-semibold text-sm text-neutral-700">{category}</span>
-                  <span className="text-xs text-neutral-400">({categoryDomains.length})</span>
+                  <span className="font-semibold text-sm text-neutral-700">{group.category}</span>
+                  <span className="text-xs text-neutral-400">({group.listings.length})</span>
+                  {group.sourceUrl && <a href={group.sourceUrl} target="_blank" rel="noreferrer" className="ml-auto min-w-0 truncate text-xs text-neutral-500 hover:text-primary-700">{group.sourceUrl}</a>}
                 </div>
                 <div className="divide-y divide-neutral-50">
-                  {categoryDomains.map((d: ParsedDomain) => (
-                    <div key={`${d.directory_href ?? ""}-${(d.directory_hrefs ?? []).join("|")}-${d.source_page_number}-${d.business_name}`} className="flex items-center gap-3 px-5 py-3 hover:bg-neutral-50/50 transition-colors">
+                  {group.listings.map((d: ParsedDomain) => (
+                    <div key={`${d.directory_href ?? ""}-${(d.directory_hrefs ?? []).join("|")}-${d.source_page_number}-${d.business_name}`} className="flex items-center gap-3 bg-white px-5 py-3 transition-colors">
                       <button
                         onClick={() => d.domain && toggleSelect(d.domain)}
                         disabled={!d.domain}
@@ -1173,7 +1274,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                         <span className="mt-1 block text-[10px] font-semibold uppercase text-neutral-500">Primary Domain</span>
                         <span className="block truncate font-mono text-xs text-neutral-700">{d.domain}</span>
                         <span className="mt-1 block text-[10px] font-semibold uppercase text-neutral-500">Category / Industry</span>
-                        <span className="block text-xs font-medium text-primary-700">{cleanCompanyText(d.category, "Other")}</span>
+                        <span className="block text-xs font-medium text-primary-700">{listingCategory(d.category)}</span>
                         {cleanCompanyText(d.service_summary) && <span className="mt-1 block text-xs text-neutral-500 line-clamp-2">{cleanCompanyText(d.service_summary)}</span>}
                       </div>
                     </div>
@@ -1238,6 +1339,10 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                 : activeSummaryKind === "no-domain"
                   ? noOfficialDomainListings
                   : allListings;
+              const groupedVisibleResults = groupListingsBySourceAndCategory(
+                visibleResults.map((listing) => listing.result),
+                run.source_url,
+              );
               const creditsConsumed = Number(run.total_listings ?? 0);
               const isOpen = expandedRun === run.id;
               const meta = sourceTypeMeta(run.source_type);
@@ -1262,7 +1367,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                           <span className="font-medium text-neutral-800 truncate text-sm">
                             {run.source_url}
                           </span>
-                          <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-xs font-medium text-neutral-600">
+                          <span className="rounded-full border border-neutral-200 bg-white px-2 py-0.5 text-xs font-medium text-neutral-600">
                             {run.total_listings > 1 ? "Bulk domain scrape" : "Single domain scrape"}
                           </span>
                           <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${meta.color}`}>
@@ -1324,7 +1429,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                           <button
                             type="button"
                             onClick={() => setSummaryFilter({ runId: run.id, kind: "all" })}
-                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "all" ? "border-neutral-400 bg-neutral-100" : "border-neutral-200 bg-neutral-50 hover:bg-neutral-100"}`}
+                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "all" ? "border-neutral-400 bg-white" : "border-neutral-200 bg-white"}`}
                           >
                             <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Total Listings Processed</p>
                             <p className="mt-1 text-2xl font-bold text-neutral-800">{allListings.length.toLocaleString()}</p>
@@ -1333,7 +1438,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                           <button
                             type="button"
                             onClick={() => setSummaryFilter({ runId: run.id, kind: "valid" })}
-                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "valid" ? "border-primary-400 bg-primary-100" : "border-primary-200 bg-primary-50/50 hover:bg-primary-100"}`}
+                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "valid" ? "border-primary-400 bg-white" : "border-primary-200 bg-white"}`}
                           >
                             <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">Valid Business Domains · View list</p>
                             <p className="mt-1 text-2xl font-bold text-primary-700">{validDomains.length.toLocaleString()}</p>
@@ -1341,12 +1446,12 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                           <button
                             type="button"
                             onClick={() => setSummaryFilter({ runId: run.id, kind: "no-domain" })}
-                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "no-domain" ? "border-amber-400 bg-amber-100" : "border-amber-200 bg-amber-50 hover:bg-amber-100"}`}
+                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "no-domain" ? "border-amber-400 bg-white" : "border-amber-200 bg-white"}`}
                           >
                             <p className="text-xs font-semibold uppercase tracking-wide text-amber-700">Platforms with No Official Domain · View list</p>
                             <p className="mt-1 text-2xl font-bold text-amber-700">{noOfficialDomainListings.length.toLocaleString()}</p>
                           </button>
-                          <div className="rounded-xl border border-accent-200 bg-accent-50 p-4">
+                          <div className="rounded-xl border border-accent-200 bg-white p-4">
                             <p className="text-xs font-semibold uppercase tracking-wide text-accent-700">Total Credits Consumed</p>
                             <p className="mt-1 text-2xl font-bold text-accent-700">{creditsConsumed.toLocaleString()}</p>
                           </div>
@@ -1365,12 +1470,20 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                           {activeSummaryKind === "all"
                             ? `All listings (${visibleResults.length.toLocaleString()})`
                             : activeSummaryKind === "valid"
-                              ? `Verified official business domains (${visibleResults.length.toLocaleString()})`
+                              ? `Valid business domains (${visibleResults.length.toLocaleString()})`
                               : `Listings without an official business domain (${visibleResults.length.toLocaleString()})`}
                         </h3>
-                        <ol className="grid gap-2 sm:grid-cols-2">
-                          {visibleResults.map(({ result, officialDomain }, index) => {
-                            return <li key={result.id} className="break-words rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2.5">
+                        {groupedVisibleResults.map((group) => <div key={`${run.id}-${group.sourceUrl}-${group.category}`} className="mb-4 overflow-hidden rounded-xl border border-neutral-200">
+                          <header className="flex flex-wrap items-center gap-2 border-b border-neutral-200 bg-white px-4 py-3">
+                            <Tag size={14} className="text-primary-600" />
+                            <span className="text-sm font-semibold text-neutral-700">{group.category}</span>
+                            <span className="text-xs text-neutral-400">({group.listings.length})</span>
+                            {group.sourceUrl && <a href={group.sourceUrl} target="_blank" rel="noreferrer" className="ml-auto min-w-0 truncate text-xs text-neutral-500 hover:text-primary-700">{group.sourceUrl}</a>}
+                          </header>
+                          <ol className="grid gap-2 p-3 sm:grid-cols-2">
+                          {group.listings.map((result, index) => {
+                            const officialDomain = normalizePrimaryDomain(result.domain, run.source_url);
+                            return <li key={result.id} className="break-words rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
                               <div className="flex items-start gap-2">
                                 <span className="w-8 shrink-0 pt-0.5 text-right text-xs text-neutral-400">{index + 1}.</span>
                                 <div className="min-w-0 flex-1">
@@ -1382,14 +1495,15 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                                   </span>
                                   {!officialDomain && result.domain && <span className="mt-1 block break-all text-xs text-amber-700">Excluded reference: {result.domain}</span>}
                                   <span className="mt-1 block text-[10px] font-semibold uppercase text-neutral-500">Category / Industry</span>
-                                  <span className="block text-xs text-primary-700">{cleanCompanyText(result.category, "Other")}</span>
+                                  <span className="block text-xs text-primary-700">{listingCategory(result.category)}</span>
                                   {cleanCompanyText(result.service_summary) && <span className="mt-1 block text-xs text-neutral-500">{cleanCompanyText(result.service_summary)}</span>}
                                   {result.source_page_url && <a href={result.source_page_url} target="_blank" rel="noreferrer" className="mt-1 block truncate text-xs text-neutral-500">{result.source_page_url}</a>}
                                 </div>
                               </div>
                             </li>;
                           })}
-                        </ol>
+                          </ol>
+                        </div>)}
                       </section> : null}
                       <div className="mt-5 border-t border-neutral-100 pt-4">
                         <h3 className="text-sm font-semibold text-neutral-800">Transaction log</h3>
@@ -1402,18 +1516,13 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                             {[...runActivities]
                               .filter((activity) => activity.event_type !== "href_traversed")
                               .reverse()
-                              .flatMap((activity) => {
-                                if (activity.event_type !== "listing_extracted") return [activity];
-                                const result = (results ?? []).find((item) => item.ordinal === activity.entry_ordinal);
-                                return normalizePrimaryDomain(result?.domain, run.source_url) ? [activity] : [];
-                              })
                               .map((activity) => {
                                 const result = activity.event_type === "listing_extracted"
                                   ? (results ?? []).find((item) => item.ordinal === activity.entry_ordinal)
                                   : undefined;
                                 const activityDomain = normalizePrimaryDomain(result?.domain, run.source_url);
-                                const message = activity.event_type === "listing_extracted" && result && activityDomain
-                                  ? `${cleanCompanyText(result.business_name || result.name, "Company")} · ${activityDomain} · ${cleanCompanyText(result.category, "Other")}`
+                                const message = activity.event_type === "listing_extracted" && result
+                                  ? `${cleanCompanyText(result.business_name || result.name, "Company")} · ${activityDomain ?? "No official domain"} · ${listingCategory(result.category)}`
                                   : activity.message;
                                 return (
                               <li key={activity.id} className="flex gap-3 text-xs">
@@ -1454,7 +1563,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
               <p className="mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-800">No valid primary company domains were found in this extraction.</p>
             )}
             {!handoff.loading && handoff.domains.length > 0 && (
-              <ol aria-label="Domains to transfer" className="mt-4 min-h-0 flex-1 space-y-1 overflow-y-auto rounded-lg border border-neutral-200 bg-neutral-50 p-2">
+              <ol aria-label="Domains to transfer" className="mt-4 min-h-0 flex-1 space-y-1 overflow-y-auto rounded-lg border border-neutral-200 bg-white p-2">
                 {handoff.domains.map((domain, index) => (
                   <li key={`${domain}-${index}`} className="flex items-start gap-2 rounded px-2 py-1.5 text-sm">
                     <span className="w-8 shrink-0 text-right text-xs text-neutral-400">{index + 1}.</span>

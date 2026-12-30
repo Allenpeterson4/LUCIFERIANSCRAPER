@@ -110,7 +110,7 @@ export interface DomainParseResult {
   name: string | null;
   business_name?: string | null;
   service_summary?: string | null;
-  source?: "exhibition" | "b2b";
+  source?: "exhibition" | "b2b" | "website";
   category: string | null;
   source_page_url: string | null;
   directory_href: string | null;
@@ -133,7 +133,7 @@ export interface ParseDomainsResponse {
     business_name: string;
     service_summary: string;
     category: string;
-    source: "exhibition" | "b2b";
+    source: "exhibition" | "b2b" | "website";
     name: string | null;
     source_page_url: string | null;
     directory_href: string | null;

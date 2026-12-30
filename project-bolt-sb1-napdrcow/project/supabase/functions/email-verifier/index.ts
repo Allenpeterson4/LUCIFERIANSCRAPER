@@ -5,6 +5,37 @@ const corsHeaders = {
 };
 
 const addressPattern = /^(?=.{1,254}$)(?=.{1,64}@)[a-z0-9!#$%&'*+/=?^_`{|}~-]+(?:\.[a-z0-9!#$%&'*+/=?^_`{|}~-]+)*@(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$/i;
+const disposableDomains = new Set([
+  "10minutemail.com",
+  "dispostable.com",
+  "fakeinbox.com",
+  "getnada.com",
+  "guerrillamail.com",
+  "maildrop.cc",
+  "mailinator.com",
+  "mintemail.com",
+  "sharklasers.com",
+  "temp-mail.org",
+  "tempmail.com",
+  "throwawaymail.com",
+  "trashmail.com",
+  "yopmail.com",
+]);
+const roleBasedPrefixes = new Set([
+  "abuse", "admin", "billing", "contact", "hr", "info", "noreply", "no-reply",
+  "office", "postmaster", "sales", "support", "team", "webmaster",
+]);
+
+function classifyAddress(email: string): string[] {
+  const [localPart, domain] = email.toLowerCase().split("@");
+  const flags: string[] = [];
+  if ([...disposableDomains].some((knownDomain) => domain === knownDomain || domain.endsWith(`.${knownDomain}`))) {
+    flags.push("[Disposable]");
+  }
+  const mailboxPrefix = localPart.split(/[.+]/, 1)[0];
+  if (roleBasedPrefixes.has(mailboxPrefix)) flags.push("[Role-Based]");
+  return flags;
+}
 
 interface VerificationResult {
   email: string;
@@ -109,9 +140,17 @@ Deno.serve(async (req: Request) => {
     }));
 
     const results: VerificationResult[] = syntaxResults.map((result) => {
-      if (result.status !== "mail_enabled") return result;
-      const check = domainChecks.get(result.email.toLowerCase().split("@")[1]);
-      return check ? { ...result, ...check } : result;
+      if (result.reason === "Address does not match the supported email syntax.") return result;
+      const check = result.status === "mail_enabled"
+        ? domainChecks.get(result.email.toLowerCase().split("@")[1])
+        : undefined;
+      const reasonParts = [...classifyAddress(result.email), check?.reason ?? result.reason]
+        .filter((part): part is string => Boolean(part));
+      return {
+        ...result,
+        ...(check ?? {}),
+        reason: reasonParts.length > 0 ? reasonParts.join(" ") : null,
+      };
     });
 
     return jsonResponse({

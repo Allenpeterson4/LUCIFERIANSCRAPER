@@ -7,5 +7,4 @@
   </defs>
   <rect width="512" height="512" rx="112" fill="url(#brand)"/>
   <path d="M142 364V148h50l128 139V148h50v216h-48L192 222v142z" fill="#fff"/>
-  <circle cx="365" cy="365" r="31" fill="#93c5fd"/>
 </svg>
