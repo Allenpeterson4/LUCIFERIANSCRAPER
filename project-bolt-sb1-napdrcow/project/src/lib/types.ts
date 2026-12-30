@@ -8,6 +8,7 @@ export interface CompanyRecord {
 
 export interface ScrapeResult {
   id: string;
+  job_id?: string | null;
   run_id: string;
   user_id: string;
   domain: string;
@@ -19,6 +20,18 @@ export interface ScrapeResult {
   pages_scanned: number;
   error: string | null;
   created_at: string;
+}
+
+export interface ScrapeDomainJob {
+  id: string;
+  run_id: string;
+  ordinal: number;
+  input: string;
+  domain: string;
+  status: string;
+  error: string | null;
+  credit_charged: boolean;
+  updated_at?: string;
 }
 
 export interface ScrapingRun {
@@ -38,6 +51,11 @@ export interface ScrapeCampaignBatch {
   runId: string;
   batchLabel: string;
   emails: string[];
+  sourceRunId?: string | null;
+  recipientMode?: "verified";
+  recipientListId?: string;
+  reminderSubject?: string;
+  reminderBody?: string;
 }
 
 export interface ScrapeEdgeResponse {

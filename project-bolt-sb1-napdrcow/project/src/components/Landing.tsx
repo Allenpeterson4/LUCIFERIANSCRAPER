@@ -45,7 +45,7 @@ export function Landing({ onNavigate }: LandingProps) {
       <section className="relative overflow-hidden bg-grid">
         <div className="absolute inset-0 bg-gradient-to-b from-white via-white/80 to-neutral-50 pointer-events-none" />
         <div className="absolute top-0 left-1/2 -translate-x-1/2 w-[800px] h-[400px] bg-primary-200/30 rounded-full blur-3xl pointer-events-none" />
-        <div className="relative max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-20 pb-24 lg:pt-28 lg:pb-32">
+        <div className="relative w-full px-4 sm:px-6 lg:px-8 pt-20 pb-24 lg:pt-28 lg:pb-32">
           <div className="max-w-3xl mx-auto text-center">
             <div className="inline-flex items-center gap-2 px-4 py-1.5 rounded-full bg-primary-50 border border-primary-100 text-primary-700 text-sm font-medium mb-6 animate-fade-up">
               <Sparkles size={15} />
@@ -125,7 +125,7 @@ export function Landing({ onNavigate }: LandingProps) {
 
       {/* Stats bar */}
       <section className="border-y border-neutral-200 bg-white">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-2 md:grid-cols-4 gap-8">
+        <div className="w-full px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-2 md:grid-cols-4 gap-8">
           {[
             { icon: <Globe size={22} />, value: "Any domain", label: "Input a website and go" },
             { icon: <Layers size={22} />, value: "Bulk mode", label: "Process hundreds at once" },
@@ -145,7 +145,7 @@ export function Landing({ onNavigate }: LandingProps) {
 
       {/* Services / How it works */}
       <section id="services" className="py-24 bg-neutral-50">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="w-full px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-2xl mx-auto mb-16">
             <h2 className="text-3xl sm:text-4xl font-bold mb-4">
               How NetVantage works
@@ -196,7 +196,7 @@ export function Landing({ onNavigate }: LandingProps) {
 
       {/* Service details / Features */}
       <section className="py-24 bg-white">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+        <div className="w-full px-4 sm:px-6 lg:px-8">
           <div className="text-center max-w-2xl mx-auto mb-16">
             <h2 className="text-3xl sm:text-4xl font-bold mb-4">
               Built for scale and clarity
@@ -284,7 +284,7 @@ export function Landing({ onNavigate }: LandingProps) {
 
       {/* Footer */}
       <footer className="border-t border-neutral-200 bg-white">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 flex flex-col sm:flex-row items-center justify-between gap-4">
+        <div className="w-full px-4 sm:px-6 lg:px-8 py-10 flex flex-col sm:flex-row items-center justify-between gap-4">
           <BrandMark markClassName="h-8 w-8" nameClassName="font-bold" />
           <p className="text-sm text-neutral-400">
             Intelligent email scraping platform. Use responsibly and in compliance with

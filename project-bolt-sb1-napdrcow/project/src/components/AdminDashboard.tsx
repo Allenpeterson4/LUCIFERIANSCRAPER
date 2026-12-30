@@ -346,7 +346,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
   if (!authorized) return null;
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
+    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <header className="flex items-end justify-between gap-4 mb-8"><div><p className="text-xs uppercase tracking-wider text-neutral-500 mb-2">System controls</p><h1 className="text-3xl font-bold mb-2">Admin dashboard</h1><p className="text-neutral-600">Users, activity, and platform data.</p></div><button onClick={() => void loadOverview()} disabled={loading} title="Refresh dashboard" aria-label="Refresh dashboard" className="p-2.5 border border-neutral-200 rounded-lg disabled:opacity-50">{loading ? <Loader2 className="animate-spin" size={18} /> : <RefreshCw size={18} />}</button></header>
       {error && <div role="alert" className="mb-5 flex gap-2 p-3 border border-red-300 bg-red-50 text-red-700 rounded-lg text-sm"><AlertCircle size={16} className="shrink-0 mt-0.5" />{error}</div>}
       {notice && <div role="status" className="mb-5 p-3 border border-green-300 bg-green-50 text-green-800 rounded-lg text-sm">{notice}</div>}

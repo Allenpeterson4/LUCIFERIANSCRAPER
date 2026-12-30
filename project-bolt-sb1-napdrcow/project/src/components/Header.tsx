@@ -145,7 +145,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
 
   return (
     <header className="sticky top-0 z-40 glass border-b border-neutral-200/60">
-      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8">
+      <div className="w-full px-4 sm:px-6 lg:px-8">
         <div className="flex items-center justify-between h-16">
           <button
             onClick={() => onNavigate(user ? "scrape" : "home")}
@@ -159,8 +159,8 @@ export function Header({ view, onNavigate }: HeaderProps) {
                   {navItem("Maps", "maps")}
                   {navItem("Domain Scraping", "domains")}
                   {navItem("Email Scraping", "scrape")}
-                  {navItem("Email Lists", "lists")}
                   {navItem("Email Verifier", "verifier")}
+                  {navItem("Email Lists", "lists")}
                   {navItem("Messages", "messages")}
                   {navItem("SMTPs", "smtp")}
                   {navItem("Credit Balance", "credits")}
@@ -197,7 +197,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
           </div>
 
           {user && (
-            <div className="relative">
+            <div className="relative hidden xl:block">
               <button
                 onClick={() => setProfileOpen((open) => !open)}
                 className="p-2 rounded-lg text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100 transition-colors"
@@ -249,11 +249,39 @@ export function Header({ view, onNavigate }: HeaderProps) {
         <div className={`${user ? "xl:hidden" : "lg:hidden"} border-t border-neutral-200/60 bg-white px-4 py-3 space-y-1 animate-slide-in max-h-[calc(100vh-4rem)] overflow-y-auto`}>
           {user ? (
             <>
+              <section aria-label="Account" className="mb-2 border-b border-neutral-200 pb-3">
+                <div className="px-3 pb-2">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-neutral-500">Account</p>
+                  <p className="mt-1 break-all text-sm font-medium text-neutral-800">{user.email}</p>
+                </div>
+                <div className="grid grid-cols-2 gap-2 px-3">
+                  <button
+                    onClick={() => {
+                      onNavigate("settings");
+                      setMobileOpen(false);
+                      setProfileOpen(false);
+                    }}
+                    className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium text-neutral-700 hover:bg-neutral-100"
+                  >
+                    <Settings size={16} />Settings
+                  </button>
+                  <button
+                    onClick={() => {
+                      void signOut();
+                      setMobileOpen(false);
+                      setProfileOpen(false);
+                    }}
+                    className="flex items-center justify-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium text-neutral-700 hover:bg-neutral-100"
+                  >
+                    <LogOut size={16} />Log Out
+                  </button>
+                </div>
+              </section>
               {navItem("Maps", "maps")}
               {navItem("Domain Scraping", "domains")}
               {navItem("Email Scraping", "scrape")}
-              {navItem("Email Lists", "lists")}
               {navItem("Email Verifier", "verifier")}
+              {navItem("Email Lists", "lists")}
               {navItem("Messages", "messages")}
               {navItem("SMTPs", "smtp")}
               {navItem("Credit Balance", "credits")}

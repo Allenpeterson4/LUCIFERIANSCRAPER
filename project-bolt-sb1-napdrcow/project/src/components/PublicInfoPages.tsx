@@ -7,13 +7,13 @@ export function AboutUsPage({ onNavigate }: { onNavigate: (view: View) => void }
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-neutral-50">
       <header className="border-b border-neutral-200 bg-white">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-14 sm:py-20">
+        <div className="w-full px-4 sm:px-6 lg:px-8 py-14 sm:py-20">
           <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">About NetVantage</p>
           <h1 className="mt-3 max-w-3xl text-4xl font-bold text-neutral-900">A focused workspace for contact discovery and delivery.</h1>
           <p className="mt-5 max-w-2xl text-lg leading-relaxed text-neutral-600">NetVantage brings domain discovery, email extraction, list management, message templates, and SMTP delivery into one organized workflow.</p>
         </div>
       </header>
-      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <main className="w-full px-4 sm:px-6 lg:px-8 py-12">
         <div className="grid gap-5 md:grid-cols-3">
           <section className="border border-neutral-200 bg-white rounded-lg p-5">
             <Compass size={21} className="text-primary-700" />
@@ -48,13 +48,13 @@ export function OurMissionPage({ onNavigate }: { onNavigate: (view: View) => voi
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-neutral-50">
       <header className="border-b border-neutral-200 bg-white">
-        <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-14 sm:py-20">
+        <div className="w-full px-4 sm:px-6 lg:px-8 py-14 sm:py-20">
           <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">Our mission</p>
           <h1 className="mt-3 max-w-3xl text-4xl font-bold text-neutral-900">Make contact workflows more deliberate, clear, and accountable.</h1>
           <p className="mt-5 max-w-2xl text-lg leading-relaxed text-neutral-600">We aim to give teams the tools to find relevant business sources, organize contact data, and manage delivery with visibility into usage and provider limits.</p>
         </div>
       </header>
-      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <main className="w-full px-4 sm:px-6 lg:px-8 py-12">
         <section className="grid gap-8 md:grid-cols-[minmax(0,1.2fr)_minmax(260px,0.8fr)] items-start">
           <div>
             <h2 className="text-xl font-semibold">How we put that into practice</h2>
@@ -89,12 +89,12 @@ export function OurServicesPage({ onNavigate }: { onNavigate: (view: View) => vo
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-neutral-50">
-      <header className="border-b border-neutral-200 bg-white"><div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-14 sm:py-18">
+      <header className="border-b border-neutral-200 bg-white"><div className="w-full px-4 sm:px-6 lg:px-8 py-14 sm:py-18">
         <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">Our services</p>
         <h1 className="mt-3 max-w-3xl text-4xl font-bold text-neutral-900">Tools for each step of the contact workflow.</h1>
         <p className="mt-5 max-w-2xl text-lg leading-relaxed text-neutral-600">Discover relevant sources, inspect domains, organize contacts, and manage delivery from one account.</p>
       </div></header>
-      <main className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <main className="w-full px-4 sm:px-6 lg:px-8 py-12">
         <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">{services.map((service) => <article key={service.title} className="flex flex-col border border-neutral-200 bg-white rounded-lg p-5">
           <div className="flex items-center gap-3"><span className="flex size-10 items-center justify-center rounded-lg bg-primary-50 text-primary-700">{service.icon}</span><h2 className="font-semibold">{service.title}</h2></div>
           <p className="mt-4 flex-1 text-sm leading-relaxed text-neutral-600">{service.description}</p>
@@ -116,12 +116,12 @@ export function HowItWorksPage({ onNavigate }: { onNavigate: (view: View) => voi
 
   return (
     <div className="min-h-[calc(100vh-4rem)] bg-neutral-50">
-      <header className="border-b border-neutral-200 bg-white"><div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-14 sm:py-18">
+      <header className="border-b border-neutral-200 bg-white"><div className="w-full px-4 sm:px-6 lg:px-8 py-14 sm:py-18">
         <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">How it works</p>
         <h1 className="mt-3 max-w-3xl text-4xl font-bold text-neutral-900">From source discovery to accountable delivery.</h1>
         <p className="mt-5 max-w-2xl text-lg leading-relaxed text-neutral-600">Each step gives you a chance to review the input, understand the cost, and decide what happens next.</p>
       </div></header>
-      <main className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-12">
+      <main className="w-full px-4 sm:px-6 lg:px-8 py-12">
         <ol className="border-y border-neutral-200 divide-y divide-neutral-200">{steps.map((step) => <li key={step.number} className="grid gap-3 py-6 sm:grid-cols-[72px_minmax(0,1fr)]">
           <span className="text-sm font-semibold text-primary-700">{step.number}</span>
           <div><h2 className="text-lg font-semibold">{step.title}</h2><p className="mt-2 max-w-3xl text-sm leading-relaxed text-neutral-600">{step.description}</p></div>

@@ -72,3 +72,11 @@ export async function scrapeDomains(
     source_type: data.source_type === "maps" ? "maps" : "website",
   };
 }
+
+export async function resumeScrapeRun(runId: string): Promise<void> {
+  const { data, error } = await supabase.functions.invoke<{ success?: boolean; error?: string }>("scrape-emails", {
+    body: { action: "resume", run_id: runId },
+  });
+  if (error) throw new Error(error.message);
+  if (!data?.success) throw new Error(data?.error ?? "Could not resume this scrape batch.");
+}

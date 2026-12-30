@@ -45,24 +45,31 @@ const routeViews: Record<string, View> = {
   "/signup": "signup",
 };
 
+const routeAliases: Record<string, View> = {
+  "/smtps": "smtp",
+  "/credit-balance": "credits",
+};
+
 const viewPaths: Partial<Record<View, string>> = Object.fromEntries(
   Object.entries(routeViews).map(([path, view]) => [view, path])
 );
 
 function initialView(): View {
   if (new URLSearchParams(window.location.search).has("wallet_reference")) return "credits";
-  return routeViews[window.location.pathname] ?? "home";
+  return routeViews[window.location.pathname] ?? routeAliases[window.location.pathname] ?? "home";
 }
 
 function AppContent() {
-  const { user, loading, justSignedUp, clearJustSignedUp, signOut } = useAuth();
+  const { user, loading, initializationError, justSignedUp, clearJustSignedUp, signOut } = useAuth();
   const [splashElapsed, setSplashElapsed] = useState(false);
   const [view, setView] = useState<View>(initialView);
   const [adminRoute, setAdminRoute] = useState(() => window.location.pathname === "/admin" || window.location.pathname === "/admin/login");
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [pendingDomains, setPendingDomains] = useState<string[]>([]);
   const [pendingIntent, setPendingIntent] = useState("");
+  const [pendingVerificationBatch, setPendingVerificationBatch] = useState<ScrapeCampaignBatch | null>(null);
   const [pendingCampaign, setPendingCampaign] = useState<ScrapeCampaignBatch | null>(null);
+  const [pendingReminder, setPendingReminder] = useState<ScrapeCampaignBatch | null>(null);
 
   useEffect(() => {
     const timeout = window.setTimeout(() => setSplashElapsed(true), MINIMUM_SPLASH_DURATION_MS);
@@ -87,6 +94,66 @@ function AppContent() {
   }, [refreshSystemSettings]);
 
   useEffect(() => {
+    if (!user?.id) return;
+    let active = true;
+    let delayMs = 10_000;
+    let timer = 0;
+    const poll = async () => {
+      if (!active) return;
+      if (document.visibilityState !== "visible") {
+        timer = window.setTimeout(() => void poll(), delayMs);
+        return;
+      }
+      const errors: string[] = [];
+      const folders = new Map<string, { path: string; specialUse: string | null }>();
+      let messagesChecked = 0;
+      try {
+        const accounts: Array<{ id: string; from_email: string; imap_host: string | null }> = [];
+        for (let offset = 0; ; offset += 1000) {
+          const { data, error } = await supabase.from("smtp_configs")
+            .select("id,from_email,imap_host")
+            .not("imap_host", "is", null)
+            .order("created_at", { ascending: true })
+            .range(offset, offset + 999);
+          if (error) throw new Error(`Could not load IMAP accounts: ${error.message}`);
+          accounts.push(...((data as typeof accounts | null) ?? []));
+          if ((data ?? []).length < 1000) break;
+        }
+        for (const account of accounts) {
+          if (!account.imap_host?.trim()) continue;
+          const { data, error } = await supabase.functions.invoke<{
+            success?: boolean;
+            messages_checked?: number;
+            folders?: Array<{ path: string; specialUse: string | null }>;
+            errors?: string[];
+            error?: string;
+          }>("email-imap-sync", { body: { action: "sync_account", config_id: account.id } });
+          if (error || !data?.success) {
+            errors.push(`${account.from_email}: ${error?.message ?? data?.errors?.join("; ") ?? data?.error ?? "Sync failed."}`);
+            continue;
+          }
+          messagesChecked += data.messages_checked ?? 0;
+          for (const folder of data.folders ?? []) folders.set(folder.path, folder);
+        }
+      } catch (error) {
+        errors.push(error instanceof Error ? error.message : "An unexpected IMAP sync error occurred.");
+      }
+      if (!active) return;
+      const success = errors.length === 0;
+      window.dispatchEvent(new CustomEvent("netvantage-imap-sync", {
+        detail: { success, messagesChecked, folders: [...folders.values()], errors },
+      }));
+      delayMs = success ? 10_000 : Math.min(delayMs * 2, 5 * 60_000);
+      timer = window.setTimeout(() => void poll(), delayMs);
+    };
+    timer = window.setTimeout(() => void poll(), 1000);
+    return () => {
+      active = false;
+      window.clearTimeout(timer);
+    };
+  }, [user?.id]);
+
+  useEffect(() => {
     if (loading) return;
 
     const syncAdminRoute = () => {
@@ -102,7 +169,7 @@ function AppContent() {
         setView("credits");
         return;
       }
-      const routedView = routeViews[path];
+      const routedView = routeViews[path] ?? routeAliases[path];
       if (routedView) {
         setView(routedView);
       } else if (path.startsWith("/admin/")) {
@@ -139,6 +206,23 @@ function AppContent() {
   }, [user, view]);
 
   if (loading || !splashElapsed) return <LoadingScreen message="Preparing your workspace" />;
+
+  if (initializationError) {
+    return (
+      <main className="min-h-screen flex items-center justify-center bg-neutral-50 px-4">
+        <section role="alert" className="w-full max-w-lg rounded-2xl border border-neutral-200 bg-white p-8 text-center shadow-sm">
+          <h1 className="text-xl font-semibold">Could not load your workspace</h1>
+          <p className="mt-3 text-sm text-neutral-600">{initializationError}</p>
+          <button
+            onClick={() => window.location.reload()}
+            className="mt-5 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary-700"
+          >
+            Reload workspace
+          </button>
+        </section>
+      </main>
+    );
+  }
 
   if (adminRoute) {
     return (
@@ -196,10 +280,24 @@ function AppContent() {
   };
 
   const sendBatchToMessageManager = (batch: ScrapeCampaignBatch) => {
+    setPendingReminder(null);
     setPendingCampaign(batch);
     setView("messages");
     window.history.pushState(null, "", "/messages");
     window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const sendReminderToMessageManager = (batch: ScrapeCampaignBatch) => {
+    setPendingCampaign(null);
+    setPendingReminder(batch);
+    setView("messages");
+    window.history.pushState(null, "", "/messages");
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  };
+
+  const sendScrapeBatchToVerifier = (batch: ScrapeCampaignBatch) => {
+    setPendingVerificationBatch(batch);
+    navigate("verifier");
   };
 
   const isAuthPage = view === "login" || view === "signup" || view === "reset-password";
@@ -242,8 +340,11 @@ function AppContent() {
               <ScrapeTool
                 pendingDomains={pendingDomains}
                 pendingIntent={pendingIntent}
-                onPendingConsumed={() => setPendingDomains([])}
+                onPendingConsumed={() => {
+                  setPendingDomains([]);
+                }}
                 onSendCampaign={sendBatchToMessageManager}
+                onSendToVerifier={sendScrapeBatchToVerifier}
               />
             </ScrapingErrorBoundary>
           ) : lockedView)}
@@ -253,9 +354,20 @@ function AppContent() {
               <DomainScraping onNavigate={navigate} onSendToScraper={sendDomainsToScraper} onSendCampaign={sendBatchToMessageManager} />
             </ScrapingErrorBoundary>
           ) : lockedView)}
-        {view === "lists" && (user ? <EmailListsPage /> : lockedView)}
-        {view === "verifier" && (user ? <EmailVerifierPage /> : lockedView)}
-        {view === "messages" && (user ? <MessageManager initialBatch={pendingCampaign} onBatchConsumed={() => setPendingCampaign(null)} /> : lockedView)}
+        {view === "lists" && (user ? <EmailListsPage onSendCampaign={sendBatchToMessageManager} onSendReminder={sendReminderToMessageManager} /> : lockedView)}
+        {view === "verifier" && (user ? (
+          <EmailVerifierPage
+            initialBatch={pendingVerificationBatch}
+            onBatchConsumed={() => setPendingVerificationBatch(null)}
+            onSendMessage={sendBatchToMessageManager}
+          />
+        ) : lockedView)}
+        {view === "messages" && (user ? <MessageManager
+          initialBatch={pendingCampaign}
+          onBatchConsumed={() => setPendingCampaign(null)}
+          initialReminder={pendingReminder}
+          onReminderConsumed={() => setPendingReminder(null)}
+        /> : lockedView)}
         {view === "smtp" && (user ? <SmtpSettingsPage /> : lockedView)}
         {view === "maps" && (user ? <MapsScraperPage onSendCampaign={sendBatchToMessageManager} /> : lockedView)}
       </main>

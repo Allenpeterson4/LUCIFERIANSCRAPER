@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   Loader2,
   Trash2,
@@ -14,35 +14,407 @@ import {
   Download,
   Printer,
   Send,
+  ShieldCheck,
+  Play,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
-import type { ScrapeCampaignBatch, ScrapingRun, ScrapeResult } from "@/lib/types";
+import { useAuth } from "@/lib/auth";
+import { resumeScrapeRun } from "@/lib/scrape";
+import type { ScrapeCampaignBatch, ScrapeDomainJob, ScrapingRun, ScrapeResult } from "@/lib/types";
 
 interface HistoryViewProps {
   sourceType: "website" | "maps";
   title?: string;
   onSendCampaign?: (batch: ScrapeCampaignBatch) => void;
+  onSendToVerifier?: (batch: ScrapeCampaignBatch) => void;
 }
 
-export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewProps) {
-  const [runs, setRuns] = useState<ScrapingRun[]>([]);
-  const [resultsByRun, setResultsByRun] = useState<Record<string, ScrapeResult[]>>({});
-  const [loading, setLoading] = useState(true);
+const SCRAPE_RESULT_PAGE_SIZE = 1000;
+const WEBSITE_HISTORY_CACHE_VERSION = 1;
+type WebsiteHistoryFilter = "all" | "emails-found" | "active-no-email" | "unreachable";
+
+interface WebsiteHistorySnapshot {
+  version: number;
+  userId: string;
+  runs: ScrapingRun[];
+  resultsByRun: Record<string, ScrapeResult[]>;
+  jobsByRun: Record<string, ScrapeDomainJob[]>;
+  revisionByRun: Record<string, string>;
+}
+
+async function fetchAllScrapeJobs(runId: string): Promise<ScrapeDomainJob[]> {
+  const jobs: ScrapeDomainJob[] = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await supabase.from("scrape_domain_jobs")
+      .select("id,run_id,ordinal,input,domain,status,error,credit_charged,updated_at")
+      .eq("run_id", runId)
+      .order("ordinal", { ascending: true })
+      .range(offset, offset + SCRAPE_RESULT_PAGE_SIZE - 1);
+    if (error) throw error;
+    const page = (data as ScrapeDomainJob[] | null) ?? [];
+    if (page.length === 0) return jobs;
+    jobs.push(...page);
+    offset += page.length;
+  }
+}
+
+async function fetchAllScrapeJobsForRuns(runIds: string[]): Promise<Record<string, ScrapeDomainJob[]>> {
+  const jobsByRun = Object.fromEntries(runIds.map((runId) => [runId, [] as ScrapeDomainJob[]]));
+  const runIdBatchSize = 100;
+
+  for (let runOffset = 0; runOffset < runIds.length; runOffset += runIdBatchSize) {
+    const runIdBatch = runIds.slice(runOffset, runOffset + runIdBatchSize);
+    let offset = 0;
+    while (true) {
+      const { data, error } = await supabase.from("scrape_domain_jobs")
+        .select("id,run_id,ordinal,input,domain,status,error,credit_charged,updated_at")
+        .in("run_id", runIdBatch)
+        .order("run_id", { ascending: true })
+        .order("ordinal", { ascending: true })
+        .range(offset, offset + SCRAPE_RESULT_PAGE_SIZE - 1);
+      if (error) throw error;
+      const page = (data as ScrapeDomainJob[] | null) ?? [];
+      for (const job of page) jobsByRun[job.run_id]?.push(job);
+      if (page.length === 0) break;
+      offset += page.length;
+    }
+  }
+
+  return jobsByRun;
+}
+
+async function fetchAllScrapeResults(runId: string): Promise<ScrapeResult[]> {
+  const results: ScrapeResult[] = [];
+  let offset = 0;
+  while (true) {
+    const { data, error } = await supabase.from("scrape_results")
+      .select("*")
+      .eq("run_id", runId)
+      .order("created_at", { ascending: true })
+      .order("id", { ascending: true })
+      .range(offset, offset + SCRAPE_RESULT_PAGE_SIZE - 1);
+    if (error) throw error;
+    const page = (data as ScrapeResult[] | null) ?? [];
+    if (page.length === 0) return results;
+    results.push(...page);
+    offset += page.length;
+  }
+}
+
+async function fetchAllScrapeResultsForRuns(runIds: string[]): Promise<Record<string, ScrapeResult[]>> {
+  const resultsByRun = Object.fromEntries(runIds.map((runId) => [runId, [] as ScrapeResult[]]));
+  const runIdBatchSize = 100;
+
+  for (let runOffset = 0; runOffset < runIds.length; runOffset += runIdBatchSize) {
+    const runIdBatch = runIds.slice(runOffset, runOffset + runIdBatchSize);
+    let offset = 0;
+    while (true) {
+      const { data, error } = await supabase.from("scrape_results")
+        .select("*")
+        .in("run_id", runIdBatch)
+        .order("run_id", { ascending: true })
+        .order("created_at", { ascending: true })
+        .order("id", { ascending: true })
+        .range(offset, offset + SCRAPE_RESULT_PAGE_SIZE - 1);
+      if (error) throw error;
+      const page = (data as ScrapeResult[] | null) ?? [];
+      for (const result of page) resultsByRun[result.run_id]?.push(result);
+      if (page.length === 0) break;
+      offset += page.length;
+    }
+  }
+
+  return resultsByRun;
+}
+
+function scrapeRunRevision(run: ScrapingRun, jobs: ScrapeDomainJob[], results: ScrapeResult[]): string {
+  const jobRevision = jobs.map((job) => [job.id, job.status, job.updated_at ?? "", job.credit_charged]);
+  const resultRevision = results.map((result) => [result.id, result.status, result.created_at, result.emails, result.error]);
+  return JSON.stringify([run.id, run.status, run.total_emails, jobRevision, resultRevision]);
+}
+
+function isInvalidScrapeInput(error: string | null): boolean {
+  return Boolean(error && /enter a domain|valid public domain|valid website url|only public http/i.test(error));
+}
+
+function isUnreachableScrapeError(error: string | null, pagesScanned: number): boolean {
+  if (isInvalidScrapeInput(error) || pagesScanned > 0) return false;
+  return Boolean(error && /timed out\s*\/\s*unreachable|failed to resolve|dns (?:lookup|resolution)|enotfound|econnrefused|connection (?:refused|timed out)/i.test(error));
+}
+
+function isUnreachableScrapeResult(result: ScrapeResult): boolean {
+  return result.status === "failed" && isUnreachableScrapeError(result.error, result.pages_scanned);
+}
+
+interface EmailDomainGroup {
+  domain: string;
+  emails: string[];
+}
+
+function groupResultsByEmailDomain(results: ScrapeResult[]): EmailDomainGroup[] {
+  const groups = new Map<string, { domain: string; emails: Set<string> }>();
+  for (const result of results) {
+    if (result.emails.length === 0) continue;
+    const domain = result.domain.trim();
+    const key = domain.toLowerCase().replace(/^www\./, "");
+    const group = groups.get(key) ?? { domain, emails: new Set<string>() };
+    result.emails.forEach((email) => group.emails.add(email.toLowerCase()));
+    groups.set(key, group);
+  }
+  return [...groups.values()].map((group) => ({ domain: group.domain, emails: [...group.emails] }));
+}
+
+function websiteHistoryStorageKey(userId: string): string {
+  return `netvantage-email-history-v${WEBSITE_HISTORY_CACHE_VERSION}:${userId}`;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function isCachedScrapeRun(value: unknown, userId: string): value is ScrapingRun {
+  if (!isRecord(value)) return false;
+  return value.user_id === userId &&
+    value.source_type === "website" &&
+    typeof value.id === "string" &&
+    typeof value.domain === "string" &&
+    typeof value.is_bulk === "boolean" &&
+    typeof value.status === "string" &&
+    typeof value.total_emails === "number" &&
+    typeof value.created_at === "string" &&
+    (typeof value.source_query === "string" || value.source_query === null) &&
+    typeof value.batch_label === "string";
+}
+
+function isCachedScrapeResult(value: unknown, userId: string, runId: string): value is ScrapeResult {
+  if (!isRecord(value)) return false;
+  const optionalTextFields = ["business_name", "service_summary", "category"];
+  return value.run_id === runId &&
+    value.user_id === userId &&
+    typeof value.id === "string" &&
+    typeof value.domain === "string" &&
+    Array.isArray(value.emails) &&
+    value.emails.every((email) => typeof email === "string") &&
+    typeof value.status === "string" &&
+    typeof value.pages_scanned === "number" &&
+    (typeof value.error === "string" || value.error === null) &&
+    typeof value.created_at === "string" &&
+    optionalTextFields.every((field) => value[field] === undefined || value[field] === null || typeof value[field] === "string") &&
+    (value.job_id === undefined || value.job_id === null || typeof value.job_id === "string");
+}
+
+function isCachedScrapeJob(value: unknown, runId: string): value is ScrapeDomainJob {
+  if (!isRecord(value)) return false;
+  return value.run_id === runId &&
+    typeof value.id === "string" &&
+    typeof value.ordinal === "number" &&
+    typeof value.input === "string" &&
+    typeof value.domain === "string" &&
+    typeof value.status === "string" &&
+    (typeof value.error === "string" || value.error === null) &&
+    typeof value.credit_charged === "boolean" &&
+    (value.updated_at === undefined || typeof value.updated_at === "string");
+}
+
+function readWebsiteHistorySnapshot(userId: string): { snapshot: WebsiteHistorySnapshot | null; error: string | null } {
+  try {
+    const serialized = window.localStorage.getItem(websiteHistoryStorageKey(userId));
+    if (!serialized) return { snapshot: null, error: null };
+    const parsed: unknown = JSON.parse(serialized);
+    if (
+      !isRecord(parsed) ||
+      parsed.version !== WEBSITE_HISTORY_CACHE_VERSION ||
+      parsed.userId !== userId ||
+      !Array.isArray(parsed.runs) ||
+      !isRecord(parsed.resultsByRun) ||
+      !isRecord(parsed.jobsByRun) ||
+      !isRecord(parsed.revisionByRun) ||
+      !parsed.runs.every((run) => isCachedScrapeRun(run, userId))
+    ) {
+      return { snapshot: null, error: "The saved email history cache was invalid and will be refreshed." };
+    }
+
+    const runs = parsed.runs as ScrapingRun[];
+    const resultsByRun: Record<string, ScrapeResult[]> = {};
+    const jobsByRun: Record<string, ScrapeDomainJob[]> = {};
+    const revisionByRun: Record<string, string> = {};
+    for (const run of runs) {
+      const results = parsed.resultsByRun[run.id];
+      const jobs = parsed.jobsByRun[run.id];
+      const revision = parsed.revisionByRun[run.id];
+      if (
+        !Array.isArray(results) ||
+        !results.every((result) => isCachedScrapeResult(result, userId, run.id)) ||
+        !Array.isArray(jobs) ||
+        !jobs.every((job) => isCachedScrapeJob(job, run.id)) ||
+        typeof revision !== "string" ||
+        revision !== scrapeRunRevision(run, jobs as ScrapeDomainJob[], results as ScrapeResult[])
+      ) continue;
+      resultsByRun[run.id] = results as ScrapeResult[];
+      jobsByRun[run.id] = jobs as ScrapeDomainJob[];
+      revisionByRun[run.id] = revision;
+    }
+    return {
+      snapshot: { version: WEBSITE_HISTORY_CACHE_VERSION, userId, runs, resultsByRun, jobsByRun, revisionByRun },
+      error: null,
+    };
+  } catch (error) {
+    return {
+      snapshot: null,
+      error: error instanceof Error ? `Could not read saved email history: ${error.message}` : "Could not read saved email history.",
+    };
+  }
+}
+
+function hasCompleteWebsiteHistory(snapshot: WebsiteHistorySnapshot | null): boolean {
+  return Boolean(snapshot && snapshot.runs.every((run) => {
+    if (run.status !== "completed") return true;
+    return Array.isArray(snapshot.resultsByRun[run.id]) && Array.isArray(snapshot.jobsByRun[run.id]);
+  }));
+}
+
+function persistWebsiteHistorySnapshot(
+  userId: string,
+  runs: ScrapingRun[],
+  resultsByRun: Record<string, ScrapeResult[]>,
+  jobsByRun: Record<string, ScrapeDomainJob[]>,
+  revisionByRun: Record<string, string>,
+): string | null {
+  const userRuns = runs.filter((run) => run.user_id === userId && run.source_type === "website");
+  const validResults: Record<string, ScrapeResult[]> = {};
+  const validJobs: Record<string, ScrapeDomainJob[]> = {};
+  const validRevisions: Record<string, string> = {};
+  for (const run of userRuns) {
+    const results = resultsByRun[run.id];
+    const jobs = jobsByRun[run.id];
+    const revision = revisionByRun[run.id];
+    if (
+      !Array.isArray(results) ||
+      !Array.isArray(jobs) ||
+      revision !== scrapeRunRevision(run, jobs, results)
+    ) continue;
+    validResults[run.id] = results;
+    validJobs[run.id] = jobs;
+    validRevisions[run.id] = revision;
+  }
+  if (userRuns.some((run) =>
+    run.status === "completed" &&
+    (!Array.isArray(validResults[run.id]) || !Array.isArray(validJobs[run.id])),
+  )) return null;
+
+  try {
+    const snapshot: WebsiteHistorySnapshot = {
+      version: WEBSITE_HISTORY_CACHE_VERSION,
+      userId,
+      runs: userRuns,
+      resultsByRun: validResults,
+      jobsByRun: validJobs,
+      revisionByRun: validRevisions,
+    };
+    window.localStorage.setItem(websiteHistoryStorageKey(userId), JSON.stringify(snapshot));
+    return null;
+  } catch (error) {
+    return error instanceof Error ? `Could not save email history locally: ${error.message}` : "Could not save email history locally.";
+  }
+}
+
+export function HistoryView({ sourceType, title, onSendCampaign, onSendToVerifier }: HistoryViewProps) {
+  const { session } = useAuth();
+  const userId = session?.user.id ?? null;
+  const ownerKey = `${sourceType}:${userId ?? "signed-out"}`;
+  const initialHistoryCacheRead = useMemo(
+    () => sourceType === "website" && userId ? readWebsiteHistorySnapshot(userId) : { snapshot: null, error: null },
+    [sourceType, userId],
+  );
+  const initialHistorySnapshot = initialHistoryCacheRead.snapshot;
+  const initialHistoryReady = sourceType === "website" && hasCompleteWebsiteHistory(initialHistorySnapshot);
+  const [runs, setRuns] = useState<ScrapingRun[]>(initialHistorySnapshot?.runs ?? []);
+  const [resultsByRun, setResultsByRun] = useState<Record<string, ScrapeResult[]>>(initialHistorySnapshot?.resultsByRun ?? {});
+  const [jobsByRun, setJobsByRun] = useState<Record<string, ScrapeDomainJob[]>>(initialHistorySnapshot?.jobsByRun ?? {});
+  const [websiteRevisionByRun, setWebsiteRevisionByRun] = useState<Record<string, string>>(initialHistorySnapshot?.revisionByRun ?? {});
+  const [websiteHistoryReady, setWebsiteHistoryReady] = useState(initialHistoryReady);
+  const [historyCacheError, setHistoryCacheError] = useState<string | null>(initialHistoryCacheRead.error);
+  const [historyStateOwnerKey, setHistoryStateOwnerKey] = useState(ownerKey);
+  const [loading, setLoading] = useState(!initialHistoryReady);
   const [error, setError] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [copied, setCopied] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
+  const [sendingToVerifier, setSendingToVerifier] = useState<string | null>(null);
+  const [resuming, setResuming] = useState<string | null>(null);
+  const [actionNotice, setActionNotice] = useState<string | null>(null);
   const [dateFilter, setDateFilter] = useState("");
+  const [websiteHistoryFilters, setWebsiteHistoryFilters] = useState<Record<string, WebsiteHistoryFilter>>({});
   const expandedRunsRef = useRef(expanded);
   const previousStatusesRef = useRef(new Map<string, string>());
   const loadingRunsRef = useRef(false);
+  const pendingHistoryRefreshRef = useRef(false);
+  const historyOwnerKeyRef = useRef(ownerKey);
+  const resultsByRunRef = useRef(resultsByRun);
+  const jobsByRunRef = useRef(jobsByRun);
+  const websiteRevisionByRunRef = useRef(websiteRevisionByRun);
+  resultsByRunRef.current = resultsByRun;
+  jobsByRunRef.current = jobsByRun;
+  websiteRevisionByRunRef.current = websiteRevisionByRun;
 
   useEffect(() => {
     expandedRunsRef.current = expanded;
   }, [expanded]);
 
+  const storeWebsiteRunPayload = useCallback((run: ScrapingRun, jobs: ScrapeDomainJob[], results: ScrapeResult[]) => {
+    resultsByRunRef.current = { ...resultsByRunRef.current, [run.id]: results };
+    jobsByRunRef.current = { ...jobsByRunRef.current, [run.id]: jobs };
+    websiteRevisionByRunRef.current = {
+      ...websiteRevisionByRunRef.current,
+      [run.id]: scrapeRunRevision(run, jobs, results),
+    };
+    setJobsByRun((previous) => ({ ...previous, [run.id]: jobs }));
+    setResultsByRun((previous) => ({ ...previous, [run.id]: results }));
+    setWebsiteRevisionByRun((previous) => ({ ...previous, [run.id]: scrapeRunRevision(run, jobs, results) }));
+  }, []);
+
+  useLayoutEffect(() => {
+    if (historyOwnerKeyRef.current === ownerKey) return;
+    historyOwnerKeyRef.current = ownerKey;
+    setHistoryStateOwnerKey(ownerKey);
+    loadingRunsRef.current = false;
+    pendingHistoryRefreshRef.current = false;
+    previousStatusesRef.current.clear();
+    setExpanded(new Set());
+    setWebsiteHistoryFilters({});
+    setError(null);
+
+    const cacheRead = sourceType === "website" && userId
+      ? readWebsiteHistorySnapshot(userId)
+      : { snapshot: null, error: null };
+    const snapshot = cacheRead.snapshot;
+    const isReady = sourceType === "website" && hasCompleteWebsiteHistory(snapshot);
+    const nextResults = snapshot?.resultsByRun ?? {};
+    const nextJobs = snapshot?.jobsByRun ?? {};
+    const nextRevisions = snapshot?.revisionByRun ?? {};
+    resultsByRunRef.current = nextResults;
+    jobsByRunRef.current = nextJobs;
+    websiteRevisionByRunRef.current = nextRevisions;
+    setRuns(snapshot?.runs ?? []);
+    setResultsByRun(nextResults);
+    setJobsByRun(nextJobs);
+    setWebsiteRevisionByRun(nextRevisions);
+    setWebsiteHistoryReady(isReady);
+    setHistoryCacheError(cacheRead.error);
+    setLoading(!isReady);
+  }, [ownerKey, sourceType, userId]);
+
   const loadRuns = useCallback(async (showLoading = true) => {
-    if (loadingRunsRef.current) return;
+    const requestOwnerKey = ownerKey;
+    if (historyOwnerKeyRef.current !== requestOwnerKey) return;
+    if (loadingRunsRef.current) {
+      if (showLoading) {
+        pendingHistoryRefreshRef.current = true;
+        setLoading(true);
+      }
+      return;
+    }
     loadingRunsRef.current = true;
     if (showLoading) setLoading(true);
     try {
@@ -58,6 +430,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
         query = query.gte("created_at", start.toISOString()).lt("created_at", end.toISOString());
       }
       const { data, error: err } = await query;
+      if (historyOwnerKeyRef.current !== requestOwnerKey) return;
 
       if (err) {
         setError(err.message);
@@ -66,42 +439,96 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
 
       const nextRuns = (data as ScrapingRun[]) ?? [];
       const previousStatuses = previousStatusesRef.current;
-      const finishedExpandedRuns = nextRuns.filter((run) =>
-        expandedRunsRef.current.has(run.id) &&
-        (run.status === "completed" || run.status === "failed") &&
-        (previousStatuses.get(run.id) === "queued" || previousStatuses.get(run.id) === "running"),
+      const transitionedRuns = nextRuns.filter((run) =>
+        ["completed", "failed"].includes(run.status) &&
+        ["queued", "running", "paused_insufficient_credits"].includes(previousStatuses.get(run.id) ?? ""),
       );
-      previousStatusesRef.current = new Map(nextRuns.map((run) => [run.id, run.status]));
-      setRuns(nextRuns);
-      setError(null);
+      const activeRuns = sourceType === "website"
+        ? nextRuns.filter((run) => ["queued", "running", "paused_insufficient_credits"].includes(run.status))
+        : [];
+      const completedRunsToRefresh = sourceType === "website"
+        ? showLoading
+          ? nextRuns.filter((run) => run.status === "completed")
+          : nextRuns.filter((run) => {
+            if (run.status !== "completed") return false;
+            const cachedResults = resultsByRunRef.current[run.id];
+            const cachedJobs = jobsByRunRef.current[run.id];
+            return !cachedResults || !cachedJobs ||
+              websiteRevisionByRunRef.current[run.id] !== scrapeRunRevision(run, cachedJobs, cachedResults);
+          })
+        : [];
+      const failedRunsToRefresh = sourceType === "website"
+        ? transitionedRuns.filter((run) => run.status === "failed" && expandedRunsRef.current.has(run.id))
+        : [];
+      const [completedJobs, completedResults, liveProgress, failedPayloads] = await Promise.all([
+        completedRunsToRefresh.length > 0
+          ? fetchAllScrapeJobsForRuns(completedRunsToRefresh.map((run) => run.id))
+          : Promise.resolve({} as Record<string, ScrapeDomainJob[]>),
+        completedRunsToRefresh.length > 0
+          ? fetchAllScrapeResultsForRuns(completedRunsToRefresh.map((run) => run.id))
+          : Promise.resolve({} as Record<string, ScrapeResult[]>),
+        Promise.all(activeRuns.map(async (run) => {
+        const [jobs, results] = await Promise.all([
+          fetchAllScrapeJobs(run.id),
+          fetchAllScrapeResults(run.id),
+        ]);
+        return { run, jobs, results };
+        })),
+        Promise.all(failedRunsToRefresh.map(async (run) => {
+          const [jobs, results] = await Promise.all([
+            fetchAllScrapeJobs(run.id),
+            fetchAllScrapeResults(run.id),
+          ]);
+          return { run, jobs, results };
+        })),
+      ]);
+      if (historyOwnerKeyRef.current !== requestOwnerKey) return;
 
-      for (const run of finishedExpandedRuns) {
-        const { data: results, error: resultsError } = await supabase
-          .from("scrape_results")
-          .select("*")
-          .eq("run_id", run.id)
-          .order("created_at", { ascending: true });
-        if (resultsError) {
-          setError(resultsError.message);
-          previousStatusesRef.current.set(run.id, "running");
-          continue;
-        }
-        setResultsByRun((prev) => ({ ...prev, [run.id]: (results as ScrapeResult[]) ?? [] }));
+      completedRunsToRefresh.forEach((run) => {
+        storeWebsiteRunPayload(run, completedJobs[run.id] ?? [], completedResults[run.id] ?? []);
+      });
+      liveProgress.forEach(({ run, jobs, results }) => storeWebsiteRunPayload(run, jobs, results));
+      failedPayloads.forEach(({ run, jobs, results }) => storeWebsiteRunPayload(run, jobs, results));
+
+      const currentRunIds = new Set(nextRuns.map((run) => run.id));
+      resultsByRunRef.current = Object.fromEntries(Object.entries(resultsByRunRef.current).filter(([runId]) => currentRunIds.has(runId)));
+      jobsByRunRef.current = Object.fromEntries(Object.entries(jobsByRunRef.current).filter(([runId]) => currentRunIds.has(runId)));
+      websiteRevisionByRunRef.current = Object.fromEntries(Object.entries(websiteRevisionByRunRef.current).filter(([runId]) => currentRunIds.has(runId)));
+      setResultsByRun((previous) => Object.fromEntries(Object.entries(previous).filter(([runId]) => currentRunIds.has(runId))));
+      setJobsByRun((previous) => Object.fromEntries(Object.entries(previous).filter(([runId]) => currentRunIds.has(runId))));
+      setWebsiteRevisionByRun((previous) => Object.fromEntries(Object.entries(previous).filter(([runId]) => currentRunIds.has(runId))));
+      setRuns(nextRuns);
+      previousStatusesRef.current = new Map(nextRuns.map((run) => [run.id, run.status]));
+      setError(null);
+      if (sourceType === "website" && nextRuns.some((run) => run.status === "queued" || run.status === "running")) {
+        window.dispatchEvent(new Event("credits-updated"));
       }
+      if (sourceType === "website") setWebsiteHistoryReady(true);
     } catch (loadError) {
-      setError(loadError instanceof Error ? loadError.message : "Could not refresh scrape history.");
+      if (historyOwnerKeyRef.current === requestOwnerKey) {
+        setError(loadError instanceof Error ? loadError.message : "Could not refresh scrape history.");
+      }
     } finally {
-      loadingRunsRef.current = false;
-      setLoading(false);
+      if (historyOwnerKeyRef.current === requestOwnerKey) {
+        loadingRunsRef.current = false;
+        setLoading(false);
+      }
+      if (historyOwnerKeyRef.current === requestOwnerKey && pendingHistoryRefreshRef.current) {
+        pendingHistoryRefreshRef.current = false;
+        void loadRuns(true);
+      }
     }
-  }, [sourceType, dateFilter]);
+  }, [sourceType, dateFilter, ownerKey, storeWebsiteRunPayload]);
 
   useEffect(() => {
     void loadRuns();
-    const refreshWhenVisible = () => {
+    const pollWhenVisible = () => {
       if (document.visibilityState === "visible") void loadRuns(false);
     };
-    const intervalId = window.setInterval(refreshWhenVisible, 5000);
+    const refreshWhenVisible = () => {
+      if (document.visibilityState === "visible") void loadRuns();
+    };
+    const intervalId = window.setInterval(pollWhenVisible, 5000);
     window.addEventListener("focus", refreshWhenVisible);
     document.addEventListener("visibilitychange", refreshWhenVisible);
     return () => {
@@ -109,19 +536,54 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
       window.removeEventListener("focus", refreshWhenVisible);
       document.removeEventListener("visibilitychange", refreshWhenVisible);
     };
-  }, [loadRuns]);
+  }, [loadRuns, userId]);
+
+  useEffect(() => {
+    if (
+      sourceType !== "website" ||
+      !userId ||
+      historyStateOwnerKey !== ownerKey ||
+      dateFilter ||
+      !websiteHistoryReady
+    ) return;
+    setHistoryCacheError(persistWebsiteHistorySnapshot(
+      userId,
+      runs,
+      resultsByRun,
+      jobsByRun,
+      websiteRevisionByRun,
+    ));
+  }, [
+    sourceType,
+    userId,
+    ownerKey,
+    historyStateOwnerKey,
+    dateFilter,
+    websiteHistoryReady,
+    runs,
+    resultsByRun,
+    jobsByRun,
+    websiteRevisionByRun,
+  ]);
 
   const loadResults = async (runId: string) => {
-    if (resultsByRun[runId]) return resultsByRun[runId];
-    const { data, error: resultsError } = await supabase
-      .from("scrape_results")
-      .select("*")
-      .eq("run_id", runId)
-      .order("created_at", { ascending: true });
-    if (resultsError) setError(resultsError.message);
-    const results = (data as ScrapeResult[]) ?? [];
-    setResultsByRun((prev) => ({ ...prev, [runId]: results }));
-    return results;
+    try {
+      const [results, jobs] = await Promise.all([
+        fetchAllScrapeResults(runId),
+        fetchAllScrapeJobs(runId),
+      ]);
+      const run = runs.find((item) => item.id === runId);
+      if (sourceType === "website" && run) {
+        storeWebsiteRunPayload(run, jobs, results);
+      } else {
+        setResultsByRun((prev) => ({ ...prev, [runId]: results }));
+        setJobsByRun((prev) => ({ ...prev, [runId]: jobs }));
+      }
+      return results;
+    } catch (resultsError) {
+      setError(resultsError instanceof Error ? resultsError.message : "Could not load scrape results.");
+      return [];
+    }
   };
 
   const toggleRun = (runId: string) => {
@@ -131,7 +593,8 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
         next.delete(runId);
       } else {
         next.add(runId);
-        loadResults(runId);
+        const run = runs.find((item) => item.id === runId);
+        if (sourceType !== "website" || run?.status !== "completed") void loadResults(runId);
       }
       return next;
     });
@@ -164,11 +627,41 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
       delete next[runId];
       return next;
     });
+    setJobsByRun((prev) => {
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
+    setWebsiteRevisionByRun((prev) => {
+      const next = { ...prev };
+      delete next[runId];
+      return next;
+    });
     setExpanded((prev) => {
       const next = new Set(prev);
       next.delete(runId);
       return next;
     });
+  };
+
+  const continueRun = async (run: ScrapingRun) => {
+    if (!session) {
+      setError("Sign in again to resume this scrape batch.");
+      return;
+    }
+    setResuming(run.id);
+    setError(null);
+    setActionNotice(null);
+    try {
+      await resumeScrapeRun(run.id);
+      window.dispatchEvent(new Event("credits-updated"));
+      setActionNotice("Scraping resumed from the next unprocessed domain.");
+      await loadRuns(false);
+    } catch (resumeError) {
+      setError(resumeError instanceof Error ? resumeError.message : "Could not resume this scrape batch.");
+    } finally {
+      setResuming(null);
+    }
   };
 
   const formatDate = (iso: string) => {
@@ -182,7 +675,9 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
     });
   };
 
-  const formatStatus = (status: string) => status.charAt(0).toUpperCase() + status.slice(1);
+  const formatStatus = (status: string) => status === "paused_insufficient_credits"
+    ? "Paused (Insufficient Credits)"
+    : status.charAt(0).toUpperCase() + status.slice(1);
 
   const groupedRuns = () => {
     const today = new Date();
@@ -261,6 +756,33 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
     onSendCampaign?.({ runId: run.id, batchLabel: run.batch_label || run.domain, emails });
   };
 
+  const sendRunToVerifier = async (run: ScrapingRun, selectedResults?: ScrapeResult[]) => {
+    if (run.status !== "completed" || !onSendToVerifier) return;
+    setSendingToVerifier(run.id);
+    setError(null);
+    try {
+      let results = selectedResults;
+      if (!results) {
+        const [freshResults, jobs] = await Promise.all([
+          fetchAllScrapeResults(run.id),
+          fetchAllScrapeJobs(run.id),
+        ]);
+        results = freshResults;
+        storeWebsiteRunPayload(run, jobs, results);
+      }
+      const emails = results.flatMap((result) => result.emails);
+      if (emails.length === 0) {
+        setError("This completed batch has no extracted email addresses to verify.");
+        return;
+      }
+      onSendToVerifier({ runId: run.id, batchLabel: run.batch_label || run.domain, emails });
+    } catch (sendError) {
+      setError(sendError instanceof Error ? sendError.message : "Could not load emails from this batch.");
+    } finally {
+      setSendingToVerifier(null);
+    }
+  };
+
   const exportCsv = async () => {
     const allRows: string[] = [
       "Source,Batch Label,Search Query,Run Date,Business Name,Domain,Core Services,Category,Status,Emails,Pages Scanned,Error",
@@ -303,7 +825,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
   };
 
   return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
+    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
         <div>
           <h1 className="text-3xl font-bold mb-2">{title ?? (sourceType === "maps" ? "Maps scraper history" : "Email scraper history")}</h1>
@@ -319,59 +841,209 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
       </div>
 
       {sourceType === "website" && <div className="space-y-3">
-        {loading && <div className="bg-white rounded-2xl border border-neutral-200 p-8 text-center"><Loader2 size={26} className="animate-spin text-primary-600 mx-auto mb-2" /><p className="text-neutral-500 text-sm">Loading scrape history...</p></div>}
         {error && <div role="alert" className="flex items-center gap-2 rounded-lg border border-red-200 bg-red-50 px-4 py-3 text-sm text-red-700"><AlertCircle size={17} />{error}</div>}
-        {!loading && !error && runs.length === 0 && <div className="bg-white rounded-2xl border border-neutral-200 p-10 text-center"><Inbox size={36} className="text-neutral-300 mx-auto mb-3" /><p className="text-neutral-600 text-sm">No website scrapes yet.</p></div>}
-        {!loading && runs.map((run) => {
-          const results = resultsByRun[run.id];
+        {historyCacheError && <div role="alert" className="rounded-lg border border-amber-200 bg-amber-50 px-4 py-3 text-sm text-amber-800">{historyCacheError}</div>}
+        {actionNotice && <div role="status" className="rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{actionNotice}</div>}
+        {!websiteHistoryReady && runs.length === 0 && loading && <p role="status" className="text-sm text-neutral-500">Restoring your email scraper history...</p>}
+        {websiteHistoryReady && !error && runs.length === 0 && <div className="bg-white rounded-2xl border border-neutral-200 p-10 text-center"><Inbox size={36} className="text-neutral-300 mx-auto mb-3" /><p className="text-neutral-600 text-sm">No website scrapes yet.</p></div>}
+        {websiteHistoryReady && runs.map((run, runIndex) => {
+          const cachedResults = resultsByRun[run.id];
+          const cachedJobs = jobsByRun[run.id];
+          const revision = cachedResults && cachedJobs ? scrapeRunRevision(run, cachedJobs, cachedResults) : "";
+          const hasFreshPayload = Boolean(revision && websiteRevisionByRun[run.id] === revision);
+          const results = hasFreshPayload ? cachedResults : undefined;
+          const runJobs = hasFreshPayload ? cachedJobs : [];
+          const emailsFoundResults = results?.filter((result) => result.emails.length > 0) ?? [];
+          const activeWithoutEmailResults = results?.filter((result) =>
+            result.emails.length === 0 &&
+            ["no_emails", "not_relevant", "completed"].includes(result.status),
+          ) ?? [];
+          const unreachableResults = results?.filter(isUnreachableScrapeResult) ?? [];
+          const emailDomainGroups = groupResultsByEmailDomain(emailsFoundResults);
+          const domainsWithEmails = emailDomainGroups.length;
+          const activeWithoutEmail = activeWithoutEmailResults.length;
+          const unreachableDomains = unreachableResults.length;
+          const totalEmailsFound = emailDomainGroups.reduce((total, group) => total + group.emails.length, 0);
+          const creditsConsumed = runJobs.filter((job) => job.credit_charged).length;
           const isOpen = expanded.has(run.id);
+          const historyFilter = websiteHistoryFilters[run.id] ?? "all";
+          const visibleResults = (results ?? []).filter((result) => {
+            if (historyFilter === "emails-found") return emailsFoundResults.includes(result);
+            if (historyFilter === "active-no-email") return activeWithoutEmailResults.includes(result);
+            if (historyFilter === "unreachable") return unreachableResults.includes(result);
+            return true;
+          });
+          const visibleCount = historyFilter === "emails-found" ? emailDomainGroups.length : visibleResults.length;
+          const selectedFilterEmails = visibleResults.flatMap((result) => result.emails);
           return <article key={run.id} className="bg-white rounded-2xl border border-neutral-200 overflow-hidden">
-            <div className="flex items-center gap-3 px-5 py-4">
+            <div className="flex flex-col gap-3 px-4 py-4 sm:flex-row sm:items-center sm:px-5">
               <button onClick={() => toggleRun(run.id)} aria-expanded={isOpen} className="flex min-w-0 flex-1 items-center gap-3 text-left">
                 {isOpen ? <ChevronDown size={18} className="shrink-0 text-neutral-400" /> : <ChevronRight size={18} className="shrink-0 text-neutral-400" />}
                 <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${run.is_bulk ? "bg-primary-50 text-primary-600" : "bg-neutral-100 text-neutral-500"}`}>{run.is_bulk ? <Layers size={18} /> : <Globe size={18} />}</div>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
+                    <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600">Batch {String(runIndex + 1).padStart(2, "0")}</span>
                     <span className="truncate text-sm font-medium text-neutral-800">{run.batch_label || run.domain}</span>
                     <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-xs font-medium text-neutral-600">{run.is_bulk ? "Bulk domains" : "Single domain"}</span>
-                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${run.status === "completed" ? "bg-accent-50 text-accent-700" : run.status === "failed" ? "bg-red-50 text-red-600" : run.status === "queued" || run.status === "running" ? "bg-primary-50 text-primary-700" : "bg-neutral-100 text-neutral-500"}`}>{formatStatus(run.status)}</span>
+                    <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${run.status === "completed" ? "bg-accent-50 text-accent-700" : run.status === "failed" ? "bg-red-50 text-red-600" : run.status === "queued" || run.status === "running" ? "bg-primary-50 text-primary-700" : run.status === "paused_insufficient_credits" ? "bg-amber-50 text-amber-700" : "bg-neutral-100 text-neutral-500"}`}>
+                      {run.status === "running" && sourceType === "website" && (jobsByRun[run.id]?.length ?? 0) > 0
+                        ? `${Math.floor((jobsByRun[run.id].filter((job) => ["completed", "no_emails", "not_relevant", "failed"].includes(job.status)).length / jobsByRun[run.id].length) * 100)}% complete`
+                        : formatStatus(run.status)}
+                    </span>
                   </div>
                   <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-neutral-400"><Calendar size={12} />{formatDate(run.created_at)}<span className="truncate">Target: {run.domain}</span></div>
                 </div>
               </button>
-              <div className="flex shrink-0 items-center gap-3">
-                <div className="text-right"><p className="text-sm font-semibold text-neutral-800">{run.total_emails.toLocaleString()}</p><p className="text-xs text-neutral-400">emails</p></div>
+              <div className="flex w-full shrink-0 flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end sm:gap-3">
+                <div className="sm:text-right"><p className="text-sm font-semibold text-neutral-800">{(results ? totalEmailsFound : run.total_emails).toLocaleString()}</p><p className="text-xs text-neutral-400">emails</p></div>
+                {run.status === "paused_insufficient_credits" && <button
+                  onClick={() => void continueRun(run)}
+                  disabled={resuming !== null}
+                  className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary-700 disabled:opacity-60 sm:flex-none"
+                >
+                  {resuming === run.id ? <Loader2 size={15} className="animate-spin" /> : <Play size={15} />}
+                  Continue Scraping
+                </button>}
+                {run.status === "completed" && onSendToVerifier && <button
+                  onClick={() => void sendRunToVerifier(run)}
+                  disabled={sendingToVerifier === run.id}
+                  className="inline-flex min-h-10 flex-1 items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary-700 disabled:opacity-60 sm:flex-none"
+                >
+                  {sendingToVerifier === run.id ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+                  Send to Email Verifier
+                </button>}
                 <button onClick={() => void deleteRun(run.id)} disabled={deleting === run.id} title="Delete scrape history" aria-label="Delete scrape history" className="rounded-lg p-2 text-neutral-400 transition-colors hover:bg-red-50 hover:text-red-600 disabled:opacity-50">{deleting === run.id ? <Loader2 size={16} className="animate-spin" /> : <Trash2 size={16} />}</button>
               </div>
             </div>
-            {isOpen && <div className="border-t border-neutral-100 px-5 py-4">
-              {!results ? <div className="flex items-center gap-2 py-3 text-sm text-neutral-400"><Loader2 size={16} className="animate-spin" />Loading targets...</div> : results.length === 0 ? <p className="py-3 text-sm text-neutral-500">No target domains were recorded.</p> : <>
-                <div className="mb-3"><p className="text-xs font-semibold uppercase text-neutral-500">Target domains ({results.length})</p><div className="mt-2 flex flex-wrap gap-2">{results.map((result) => <span key={result.id} className="rounded border border-neutral-200 bg-neutral-50 px-2 py-1 font-mono text-xs text-neutral-700">{result.domain}</span>)}</div></div>
-                <div className="divide-y divide-neutral-100">
-                  {results.map((result) => <div key={result.id} className="py-3">
-                    <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="truncate text-sm font-medium text-neutral-800">{result.business_name || result.domain}</p><p className="font-mono text-xs text-neutral-500">{result.domain}</p>{result.service_summary && <p className="mt-1 text-xs text-neutral-600">{result.service_summary}</p>}{result.category && <p className="mt-1 text-xs font-medium text-primary-700">{result.category}</p>}</div><span className="shrink-0 text-xs text-neutral-500">{result.emails.length} emails · {result.status}</span></div>
-                    {result.emails.length > 0 && <p className="mt-2 break-all text-xs text-neutral-500">{result.emails.join(", ")}</p>}
-                    {result.error && <p className="mt-2 text-xs text-red-600">{result.error}</p>}
-                  </div>)}
+            {sourceType === "website" && ["queued", "running", "paused_insufficient_credits"].includes(run.status) && (() => {
+              const jobs = jobsByRun[run.id] ?? [];
+              const finishedCount = jobs.filter((job) => ["completed", "no_emails", "not_relevant", "failed"].includes(job.status)).length;
+              const percent = jobs.length > 0 ? Math.floor((finishedCount / jobs.length) * 100) : 0;
+              const resultByJobId = new Map((results ?? []).filter((result) => result.job_id).map((result) => [result.job_id!, result]));
+              const resultByDomain = new Map((results ?? []).filter((result) => !result.job_id).map((result) => [result.domain, result]));
+              return <div className="border-t border-neutral-100 px-4 py-3 sm:px-5">
+                <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-xs font-medium text-neutral-600">
+                  <span>{percent}% complete</span>
+                  <span>{finishedCount.toLocaleString()} / {jobs.length.toLocaleString()} domains processed</span>
                 </div>
-              </>}
+                <div className="relative h-6 overflow-hidden rounded-full bg-neutral-100" role="progressbar" aria-label="Email scraping progress" aria-valuenow={percent} aria-valuemin={0} aria-valuemax={100}>
+                  <div className="h-full rounded-full bg-primary-600 transition-all" style={{ width: `${percent}%` }} />
+                  <span className={`absolute inset-0 flex items-center justify-center text-[11px] font-semibold ${percent >= 50 ? "text-white" : "text-neutral-700"}`}>{percent}%</span>
+                </div>
+                {isOpen && <div className="mt-3 divide-y divide-neutral-100 border-t border-neutral-100">
+                  {jobs.map((job) => {
+                    const result = resultByJobId.get(job.id) ?? resultByDomain.get(job.domain);
+                    const complete = ["completed", "no_emails", "not_relevant", "failed"].includes(job.status);
+                    const statusText = job.status === "no_emails"
+                      ? "No email found"
+                      : result?.emails.length
+                        ? `${result.emails.length.toLocaleString()} email${result.emails.length === 1 ? "" : "s"} found`
+                        : complete && job.status !== "failed"
+                          ? "No email found"
+                          : job.status === "failed"
+                            ? isInvalidScrapeInput(job.error)
+                              ? "Invalid domain"
+                              : isUnreachableScrapeError(result?.error ?? job.error, result?.pages_scanned ?? 0)
+                                ? "Inactive / unreachable"
+                                : "Needs review"
+                            : job.status === "not_relevant"
+                              ? "No email found"
+                              : job.status === "processing" || result?.status === "processing"
+                                ? "Scraping"
+                                : "Queued";
+                    return <div key={job.id} className="flex flex-wrap items-start justify-between gap-2 py-2 text-xs">
+                      <span className="min-w-0 flex-1 break-all font-mono text-neutral-700">{job.domain || job.input}</span>
+                      <span className={job.status === "failed" ? "shrink-0 text-red-600" : job.status === "no_emails" ? "shrink-0 text-neutral-500" : "shrink-0 text-neutral-600"}>{statusText}</span>
+                      {job.error && <span className="w-full text-red-600">{job.error}</span>}
+                    </div>;
+                  })}
+                  {jobs.length === 0 && <p className="py-3 text-xs text-neutral-500">Loading domain progress...</p>}
+                </div>}
+              </div>;
+            })()}
+            {isOpen && <div className="border-t border-neutral-100 px-5 py-4">
+              {sourceType === "website" && run.status === "completed" && results && <section aria-label="Completed email scrape summary" className="mb-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <button type="button" aria-pressed={historyFilter === "emails-found"} onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "emails-found" }))} className={`rounded-xl border p-4 text-left transition-colors ${historyFilter === "emails-found" ? "border-green-400 bg-green-100" : "border-green-200 bg-green-50 hover:bg-green-100"}`}>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-green-700">Domains with Emails</p>
+                  <p className="mt-1 text-2xl font-bold text-green-700">{domainsWithEmails.toLocaleString()}</p>
+                  <p className="text-xs text-green-700">{totalEmailsFound.toLocaleString()} total emails found · View</p>
+                </button>
+                <button type="button" aria-pressed={historyFilter === "active-no-email"} onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "active-no-email" }))} className={`rounded-xl border p-4 text-left transition-colors ${historyFilter === "active-no-email" ? "border-neutral-400 bg-neutral-100" : "border-neutral-200 bg-neutral-50 hover:bg-neutral-100"}`}>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Domains with No Email</p>
+                  <p className="mt-1 text-2xl font-bold text-neutral-700">{activeWithoutEmail.toLocaleString()}</p>
+                  <p className="text-xs text-neutral-500">View domains</p>
+                </button>
+                <button type="button" aria-pressed={historyFilter === "unreachable"} onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "unreachable" }))} className={`rounded-xl border p-4 text-left transition-colors ${historyFilter === "unreachable" ? "border-red-400 bg-red-100" : "border-red-200 bg-red-50 hover:bg-red-100"}`}>
+                  <p className="text-xs font-semibold uppercase tracking-wide text-red-700">Inactive / Unreachable</p>
+                  <p className="mt-1 text-2xl font-bold text-red-700">{unreachableDomains.toLocaleString()}</p>
+                  <p className="text-xs text-red-700">View domains</p>
+                </button>
+                <div className="rounded-xl border border-accent-200 bg-accent-50 p-4">
+                  <p className="text-xs font-semibold uppercase tracking-wide text-accent-700">Credits Consumed</p>
+                  <p className="mt-1 text-2xl font-bold text-accent-700">{creditsConsumed.toLocaleString()}</p>
+                </div>
+                <div className="sm:col-span-2 xl:col-span-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 bg-neutral-50 p-3">
+                  <div className="flex flex-wrap items-center gap-2">
+                    <button type="button" onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "all" }))} className={`rounded-lg px-3 py-2 text-xs font-semibold ${historyFilter === "all" ? "bg-neutral-800 text-white" : "border border-neutral-200 bg-white text-neutral-600"}`}>All domains</button>
+                    <span className="text-xs text-neutral-500">{visibleCount.toLocaleString()} shown</span>
+                  </div>
+                  {onSendToVerifier && <div className="flex items-center gap-2">
+                    {selectedFilterEmails.length === 0 && <span className="text-xs text-neutral-500">This filter has no email addresses to verify.</span>}
+                    <button
+                      type="button"
+                      onClick={() => void sendRunToVerifier(run, visibleResults)}
+                      disabled={sendingToVerifier === run.id || selectedFilterEmails.length === 0}
+                      className="inline-flex min-h-10 items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-50"
+                    >
+                      {sendingToVerifier === run.id ? <Loader2 size={15} className="animate-spin" /> : <ShieldCheck size={15} />}
+                      Send {selectedFilterEmails.length.toLocaleString()} emails to Email Verifier
+                    </button>
+                  </div>}
+                </div>
+              </section>}
+              {!results && run.status !== "completed" ? <div className="flex items-center gap-2 py-3 text-sm text-neutral-400"><Loader2 size={16} className="animate-spin" />Loading targets...</div>
+                : !results ? <p role="alert" className="py-3 text-sm text-red-600">This completed batch could not be loaded. Refresh history to retry.</p>
+                  : historyFilter === "emails-found" ? (
+                    emailDomainGroups.length === 0
+                      ? <p className="py-3 text-sm text-neutral-500">No domains match this status filter.</p>
+                      : <ol aria-label="Domains with discovered emails" className="divide-y divide-neutral-100">
+                        {emailDomainGroups.map((group, groupIndex) => <li key={group.domain} className="py-3">
+                          <p className="text-sm font-medium text-neutral-800">
+                            <span className="mr-2 text-neutral-400">{groupIndex + 1}.</span>
+                            <span className="font-mono">{group.domain}</span>
+                            <span className="text-neutral-600"> — {group.emails.length} email{group.emails.length === 1 ? "" : "s"} found</span>
+                          </p>
+                          <ul className="mt-2 grid gap-2 sm:grid-cols-2">
+                            {group.emails.map((email) => <li key={email} className="break-all rounded-lg border border-neutral-200 bg-neutral-50 px-3 py-2 font-mono text-xs text-neutral-700">{email}</li>)}
+                          </ul>
+                        </li>)}
+                      </ol>
+                  ) : results.length === 0 ? <p className="py-3 text-sm text-neutral-500">No target domains were recorded.</p> : <>
+                    <div className="mb-3"><p className="text-xs font-semibold uppercase text-neutral-500">Target domains ({visibleResults.length})</p><div className="mt-2 flex flex-wrap gap-2">{visibleResults.map((result) => <span key={result.id} className="rounded border border-neutral-200 bg-neutral-50 px-2 py-1 font-mono text-xs text-neutral-700">{result.domain}</span>)}</div></div>
+                    {visibleResults.length === 0 && <p className="py-3 text-sm text-neutral-500">No domains match this status filter.</p>}
+                    <div className="divide-y divide-neutral-100">
+                      {visibleResults.map((result, resultIndex) => <div key={result.id} className="py-3">
+                        <div className="flex flex-wrap items-start justify-between gap-2"><div className="min-w-0"><p className="truncate text-sm font-medium text-neutral-800">{result.business_name || result.domain}</p><p className="font-mono text-xs text-neutral-500">{result.domain}</p>{result.service_summary && <p className="mt-1 text-xs text-neutral-600">{result.service_summary}</p>}{result.category && <p className="mt-1 text-xs font-medium text-primary-700">{result.category}</p>}</div><span className={`shrink-0 text-xs ${result.emails.length ? "text-green-700" : isUnreachableScrapeResult(result) ? "text-red-600" : result.status === "failed" ? "text-amber-700" : "text-neutral-500"}`}>{result.emails.length > 0 ? `${result.emails.length.toLocaleString()} emails found` : isUnreachableScrapeResult(result) ? "Inactive / unreachable" : result.status === "failed" ? isInvalidScrapeInput(result.error) ? "Invalid input" : "Needs review" : "No email found"}</span></div>
+                        <p className="mb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-400">Domain {resultIndex + 1} of {visibleResults.length}</p>
+                        {result.emails.length > 0 && <p className="mt-2 break-all text-xs text-neutral-500">{result.emails.join(", ")}</p>}
+                        {result.error && <p className="mt-2 text-xs text-red-600">{result.error}</p>}
+                      </div>)}
+                    </div>
+                  </>}
             </div>}
           </article>;
         })}
       </div>}
-
-      {sourceType !== "website" && loading && (
-        <div className="bg-white rounded-2xl border border-neutral-200 p-10 text-center">
-          <Loader2 size={32} className="animate-spin text-primary-600 mx-auto mb-3" />
-          <p className="text-neutral-500">Loading your history...</p>
-        </div>
-      )}
 
       {sourceType !== "website" && error && (
         <div className="flex items-start gap-3 bg-red-50 border border-red-200 rounded-xl px-4 py-3 mb-6">
           <AlertCircle size={20} className="text-red-600 shrink-0 mt-0.5" />
           <p className="text-sm text-red-700">{error}</p>
         </div>
+      )}
+
+      {sourceType !== "website" && actionNotice && (
+        <div role="status" className="mb-6 rounded-lg border border-green-200 bg-green-50 px-4 py-3 text-sm text-green-800">{actionNotice}</div>
       )}
 
       {sourceType !== "website" && !loading && !error && runs.length === 0 && (
@@ -382,7 +1054,7 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
         </div>
       )}
 
-      {sourceType !== "website" && !loading && runs.length > 0 && (
+      {sourceType !== "website" && runs.length > 0 && (
         <div className="space-y-7">
           {groupedRuns().map(([groupName, groupRuns]) => (
             <section key={groupName}>
@@ -424,8 +1096,10 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
                               ? "bg-accent-50 text-accent-700"
                               : run.status === "failed"
                               ? "bg-red-50 text-red-600"
-                              : run.status === "queued" || run.status === "running"
+                              :                               run.status === "queued" || run.status === "running"
                               ? "bg-primary-50 text-primary-700"
+                                : run.status === "paused_insufficient_credits"
+                                ? "bg-amber-50 text-amber-700"
                               : "bg-neutral-100 text-neutral-500"
                           }`}
                         >
@@ -453,6 +1127,14 @@ export function HistoryView({ sourceType, title, onSendCampaign }: HistoryViewPr
                     <button onClick={() => void exportRunCsv(run)} title="Export batch CSV" aria-label="Export batch CSV" className="inline-flex items-center gap-1 px-2 py-1.5 border border-neutral-200 rounded text-xs"><Download size={14} />CSV</button>
                     <button onClick={() => void exportRunPdf(run)} title="Export batch PDF" aria-label="Export batch PDF" className="inline-flex items-center gap-1 px-2 py-1.5 border border-neutral-200 rounded text-xs"><Printer size={14} />PDF</button>
                     {onSendCampaign && <button onClick={() => void sendRunCampaign(run)} className="inline-flex items-center gap-1 px-2 py-1.5 bg-primary-600 text-white rounded text-xs"><Send size={14} />Send Campaign</button>}
+                    {run.status === "paused_insufficient_credits" && <button
+                      onClick={() => void continueRun(run)}
+                      disabled={resuming !== null}
+                      className="inline-flex min-h-9 items-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-xs font-semibold text-white disabled:opacity-60"
+                    >
+                      {resuming === run.id ? <Loader2 size={14} className="animate-spin" /> : <Play size={14} />}
+                      Continue Scraping
+                    </button>}
                     <button
                       onClick={() => deleteRun(run.id)}
                       disabled={deleting === run.id}

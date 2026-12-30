@@ -1,5 +1,4 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { filterRelevantCompanies } from "../_shared/company-intent.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -8,6 +7,13 @@ const corsHeaders = {
 };
 
 const EMAIL_REGEX = /[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
+const DOMAIN_TIMEOUT_MS = 12_000;
+const PAGE_FETCH_TIMEOUT_MS = 4_000;
+const EMAIL_SCRIPT_TIMEOUT_MS = 1_500;
+const MAX_EMAIL_SCRIPT_FILES = 3;
+const MAX_EMAIL_SCRIPT_BYTES = 512_000;
+const MAX_DOMAIN_PAGES = 24;
+const MAX_JOB_ATTEMPTS = 5;
 
 const JUNK_EMAILS = new Set([
   "sentry@weave.com", "noreply@github.com", "noreply@vercel.com",
@@ -22,12 +28,8 @@ const SERVICE_EMAIL_DOMAIN_SUFFIXES = [
   "sentry.io",
 ];
 
-const IMAGE_EXTENSIONS = [".png", ".jpg", ".gif", ".svg", ".webp", ".ico", ".bmp"];
-const IRRELEVANT_URL_SEGMENTS = new Set([
-  "affiliate", "affiliates", "career", "careers", "cookie", "cookies", "job", "jobs",
-  "legal", "partner", "partners", "partnership", "partnerships", "policy", "policies",
-  "privacy", "terms",
-]);
+const IMAGE_EXTENSIONS = [".png", ".jpg", ".jpeg", ".gif", ".svg", ".webp", ".ico", ".bmp", ".tif", ".tiff", ".avif"];
+const NON_PAGE_EXTENSIONS = [".css", ".js", ".mjs", ".map", ".woff", ".woff2", ".ttf", ".eot", ".mp4", ".webm"];
 
 const BUSINESS_CATEGORIES: Record<string, string[]> = {
   Construction: ["construction", "builder", "contractor", "building", "infrastructure", "architect"],
@@ -91,25 +93,58 @@ function companyMetadata(html: string, domain: string) {
   return { business_name: businessName.slice(0, 120), service_summary: serviceSummary, category: categoryFromText(`${businessName} ${serviceSummary}`) };
 }
 
-function isIrrelevantPath(value: string): boolean {
-  try {
-    const url = new URL(value);
-    const segments = `${url.pathname} ${url.search}`.toLowerCase().split(/[^a-z0-9]+/).filter(Boolean);
-    return segments.some((segment) => IRRELEVANT_URL_SEGMENTS.has(segment));
-  } catch {
-    return true;
-  }
-}
-
 function isJunkEmail(email: string): boolean {
   const e = email.toLowerCase();
-  const domain = e.slice(e.lastIndexOf("@") + 1).replace(/\.$/, "");
+  const [localPart, rawDomain] = e.split("@");
+  const domain = rawDomain?.replace(/\.$/, "") ?? "";
+  if (
+    !/^[a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,}$/i.test(e) ||
+    !localPart ||
+    localPart.startsWith(".") ||
+    localPart.endsWith(".") ||
+    localPart.includes("..") ||
+    domain.startsWith(".") ||
+    domain.endsWith(".") ||
+    domain.includes("..")
+  ) return true;
   if (JUNK_EMAILS.has(e)) return true;
+  if (
+    ["example.com", "example.org", "example.net", "test.com", "invalid", "localhost"]
+      .some((reserved) => domain === reserved || domain.endsWith(`.${reserved}`))
+  ) return true;
   if (SERVICE_EMAIL_DOMAIN_SUFFIXES.some((suffix) => domain === suffix || domain.endsWith(`.${suffix}`))) return true;
   if (IMAGE_EXTENSIONS.some((ext) => e.endsWith(ext))) return true;
   if (e.startsWith("noreply@") || e.startsWith("no-reply@")) return true;
   if (e.startsWith("donotreply@")) return true;
   return false;
+}
+
+function decodeEmailMarkup(value: string): string {
+  let decoded = value;
+  for (let pass = 0; pass < 2; pass += 1) {
+    decoded = decoded
+      .replace(/&amp;/gi, "&")
+      .replace(/&(?:#x([0-9a-f]+);?|#(\d+);?|commat;|period;|dot;)/gi, (entity, hex, decimal) => {
+        if (hex) {
+          const codePoint = Number.parseInt(hex, 16);
+          return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
+        }
+        if (decimal) {
+          const codePoint = Number.parseInt(decimal, 10);
+          return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : entity;
+        }
+        if (/commat;/i.test(entity)) return "@";
+        if (/period;|dot;/i.test(entity)) return ".";
+        return entity;
+      });
+  }
+  return decoded
+    .replace(/\\u(?:00)?40/gi, "@")
+    .replace(/\\u(?:00)?2e/gi, ".")
+    .replace(/\\x40/gi, "@")
+    .replace(/\\x2e/gi, ".")
+    .replace(/%40/gi, "@")
+    .replace(/%2e/gi, ".");
 }
 
 interface DomainTask {
@@ -131,6 +166,7 @@ interface ScrapeDomainJob {
   source_type: "website" | "maps";
   status: string;
   attempts: number;
+  credit_charged: boolean;
   error: string | null;
 }
 
@@ -146,6 +182,7 @@ interface StoredScrapeResult {
   status: string;
   pages_scanned: number;
   error: string | null;
+  created_at?: string;
 }
 
 function parseDomainTask(input: string): DomainTask {
@@ -169,9 +206,20 @@ function parseDomainTask(input: string): DomainTask {
   }
 }
 
-async function fetchWithTimeout(url: string, timeoutMs = 6000, allowedDomain?: string): Promise<string | null> {
+function parseDomainTasks(rawDomains: unknown[]): DomainTask[] {
+  const tasks: DomainTask[] = [];
+  for (const rawTarget of rawDomains) {
+    const task = parseDomainTask(typeof rawTarget === "string" ? rawTarget : String(rawTarget ?? ""));
+    if (task.input) tasks.push(task);
+  }
+  return tasks;
+}
+
+async function fetchWithTimeout(url: string, timeoutMs = PAGE_FETCH_TIMEOUT_MS, allowedDomain?: string): Promise<string | null> {
+  const boundedTimeout = Math.min(timeoutMs, PAGE_FETCH_TIMEOUT_MS);
+  if (boundedTimeout <= 0) return null;
   const controller = new AbortController();
-  const t = setTimeout(() => controller.abort(), timeoutMs);
+  const t = setTimeout(() => controller.abort(), boundedTimeout);
   try {
     const res = await fetch(url, {
       signal: controller.signal,
@@ -186,7 +234,17 @@ async function fetchWithTimeout(url: string, timeoutMs = 6000, allowedDomain?: s
       },
       redirect: "follow",
     });
-    if (res.status >= 200 && res.status < 400) {
+    if (res.status >= 200 && res.status < 500) {
+      const contentType = res.headers.get("content-type") ?? "";
+      if (contentType && !/(?:text\/html|application\/xhtml\+xml)/i.test(contentType)) {
+        await res.body?.cancel();
+        return null;
+      }
+      const contentLength = Number(res.headers.get("content-length"));
+      if (Number.isFinite(contentLength) && contentLength > 2_000_000) {
+        await res.body?.cancel();
+        return null;
+      }
       if (allowedDomain) {
         const finalHost = new URL(res.url).hostname.toLowerCase();
         if (finalHost !== allowedDomain && !finalHost.endsWith(`.${allowedDomain}`)) return null;
@@ -201,13 +259,116 @@ async function fetchWithTimeout(url: string, timeoutMs = 6000, allowedDomain?: s
   }
 }
 
+async function fetchEmailScript(url: string, timeoutMs: number, allowedDomain: string): Promise<string | null> {
+  const boundedTimeout = Math.min(timeoutMs, EMAIL_SCRIPT_TIMEOUT_MS);
+  if (boundedTimeout <= 0) return null;
+  const controller = new AbortController();
+  const timeout = setTimeout(() => controller.abort(), boundedTimeout);
+  try {
+    const response = await fetch(url, {
+      signal: controller.signal,
+      headers: {
+        "User-Agent": "Mozilla/5.0 (compatible; NetVantageEmailScraper/1.0)",
+        Accept: "application/javascript,text/javascript,application/ecmascript,*/*;q=0.5",
+      },
+      redirect: "follow",
+    });
+    if (response.status < 200 || response.status >= 500) return null;
+    const contentType = response.headers.get("content-type") ?? "";
+    if (contentType && !/(?:javascript|ecmascript|text\/plain)/i.test(contentType)) {
+      await response.body?.cancel();
+      return null;
+    }
+    const contentLength = Number(response.headers.get("content-length"));
+    if (Number.isFinite(contentLength) && contentLength > MAX_EMAIL_SCRIPT_BYTES) {
+      await response.body?.cancel();
+      return null;
+    }
+    const finalHost = new URL(response.url).hostname.toLowerCase();
+    if (finalHost !== allowedDomain && !finalHost.endsWith(`.${allowedDomain}`)) {
+      await response.body?.cancel();
+      return null;
+    }
+    if (!response.body) return null;
+    const reader = response.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.length;
+      if (totalBytes > MAX_EMAIL_SCRIPT_BYTES) {
+        await reader.cancel();
+        return null;
+      }
+      chunks.push(value);
+    }
+    const bytes = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      bytes.set(chunk, offset);
+      offset += chunk.length;
+    }
+    return new TextDecoder().decode(bytes);
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timeout);
+  }
+}
+
+function extractSameOriginScriptUrls(html: string, baseUrl: string, allowedDomain: string): string[] {
+  const urls = new Set<string>();
+  const scriptTagRegex = /<script\b[^>]*>/gi;
+  let match: RegExpExecArray | null;
+  while ((match = scriptTagRegex.exec(html)) !== null && urls.size < MAX_EMAIL_SCRIPT_FILES) {
+    const srcMatch = match[0].match(/\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))/i);
+    const src = srcMatch?.[1] ?? srcMatch?.[2] ?? srcMatch?.[3];
+    if (!src) continue;
+    try {
+      const url = new URL(src, baseUrl);
+      const hostname = url.hostname.toLowerCase();
+      if (
+        (url.protocol !== "https:" && url.protocol !== "http:") ||
+        (hostname !== allowedDomain && !hostname.endsWith(`.${allowedDomain}`)) ||
+        !/\.m?js$/i.test(url.pathname)
+      ) continue;
+      url.hash = "";
+      urls.add(url.toString());
+    } catch {
+      continue;
+    }
+  }
+  return [...urls];
+}
+
+async function extractEmailsFromSameOriginScripts(
+  html: string,
+  baseUrl: string,
+  domain: string,
+  deadline: number,
+): Promise<string[]> {
+  const scriptUrls = extractSameOriginScriptUrls(html, baseUrl, domain).slice(0, MAX_EMAIL_SCRIPT_FILES);
+  const scripts = await Promise.all(scriptUrls.map((url) =>
+    fetchEmailScript(url, remainingDomainTime(deadline), domain),
+  ));
+  return scripts.flatMap((script) => script ? extractEmailsFromHtml(script) : []);
+}
+
+function remainingDomainTime(deadline: number): number {
+  return Math.max(0, deadline - Date.now());
+}
+
 function extractEmailsFromHtml(html: string): string[] {
   const found = new Set<string>();
+  const decodedHtml = decodeEmailMarkup(html);
+  const visibleText = decodedHtml.replace(/<[^>]*>/g, " ").replace(/\s*([@.])\s*/g, "$1");
+  const searchableContent = `${decodedHtml}\n${visibleText}`;
 
   // 1. Standard email regex
   let match: RegExpExecArray | null;
   EMAIL_REGEX.lastIndex = 0;
-  while ((match = EMAIL_REGEX.exec(html)) !== null) {
+  while ((match = EMAIL_REGEX.exec(searchableContent)) !== null) {
     const email = match[0].toLowerCase();
     if (!isJunkEmail(email)) found.add(email);
   }
@@ -215,7 +376,7 @@ function extractEmailsFromHtml(html: string): string[] {
   // 2. mailto: links
   const mailtoRegex = /mailto:\s*([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi;
   mailtoRegex.lastIndex = 0;
-  while ((match = mailtoRegex.exec(html)) !== null) {
+  while ((match = mailtoRegex.exec(searchableContent)) !== null) {
     const email = match[1].toLowerCase();
     if (!isJunkEmail(email)) found.add(email);
   }
@@ -223,7 +384,7 @@ function extractEmailsFromHtml(html: string): string[] {
   // 3. HTML entity encoded @ (&#64; or &commat;)
   const entityRegex = /[a-zA-Z0-9._%+-]+(?:&#64;|&commat;|&amp;#64;)[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g;
   entityRegex.lastIndex = 0;
-  while ((match = entityRegex.exec(html)) !== null) {
+  while ((match = entityRegex.exec(searchableContent)) !== null) {
     const email = match[0].replace(/&#64;|&commat;|&amp;#64;/g, "@").toLowerCase();
     if (!isJunkEmail(email)) found.add(email);
   }
@@ -231,7 +392,7 @@ function extractEmailsFromHtml(html: string): string[] {
   // 4. Dot/obfuscated emails: name [at] domain [dot] com, name (at) domain (dot) com
   const obfuscatedRegex = /[a-zA-Z0-9._%+-]+\s*(?:\[(?:at|@)\]|\((?:at|@)\)|\{(?:at|@)\})\s*[a-zA-Z0-9.-]+\s*(?:\[(?:dot|\.)\]|\((?:dot|\.)\)|\{(?:dot|\.)\})\s*[a-zA-Z]{2,}/gi;
   obfuscatedRegex.lastIndex = 0;
-  while ((match = obfuscatedRegex.exec(html)) !== null) {
+  while ((match = obfuscatedRegex.exec(searchableContent)) !== null) {
     const email = match[0]
       .replace(/\s*/g, "")
       .replace(/\[(?:at|@)\]|\((?:at|@)\)|\{(?:at|@)\}/g, "@")
@@ -242,10 +403,17 @@ function extractEmailsFromHtml(html: string): string[] {
     }
   }
 
+  const atOnlyRegex = /([a-zA-Z0-9._%+-]+)\s*(?:\[(?:at|@)\]|\((?:at|@)\)|\{(?:at|@)\})\s*([a-zA-Z0-9.-]+\.[a-zA-Z]{2,})/gi;
+  atOnlyRegex.lastIndex = 0;
+  while ((match = atOnlyRegex.exec(searchableContent)) !== null) {
+    const email = `${match[1]}@${match[2]}`.replace(/\s/g, "").toLowerCase();
+    if (!isJunkEmail(email)) found.add(email);
+  }
+
   // 5. "name at domain dot com" plain text pattern
   const textRegex = /\b([a-zA-Z0-9._%+-]+)\s+at\s+([a-zA-Z0-9][a-zA-Z0-9.-]+)\s+dot\s+([a-zA-Z]{2,})\b/gi;
   textRegex.lastIndex = 0;
-  while ((match = textRegex.exec(html)) !== null) {
+  while ((match = textRegex.exec(searchableContent)) !== null) {
     const email = `${match[1]}@${match[2]}.${match[3]}`.toLowerCase();
     if (!isJunkEmail(email)) found.add(email);
   }
@@ -253,7 +421,7 @@ function extractEmailsFromHtml(html: string): string[] {
   // 6. Emails in JSON-LD structured data
   const jsonLdRegex = /<script[^>]*type=["']application\/ld\+json["'][^>]*>([\s\S]*?)<\/script>/gi;
   jsonLdRegex.lastIndex = 0;
-  while ((match = jsonLdRegex.exec(html)) !== null) {
+  while ((match = jsonLdRegex.exec(decodedHtml)) !== null) {
     try {
       const jsonStr = match[1];
       EMAIL_REGEX.lastIndex = 0;
@@ -270,7 +438,7 @@ function extractEmailsFromHtml(html: string): string[] {
   // 7. Emails in <meta> tags (e.g. reply-to, author)
   const metaRegex = /<meta[^>]+content=["']([^"']*@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})["']/gi;
   metaRegex.lastIndex = 0;
-  while ((match = metaRegex.exec(html)) !== null) {
+  while ((match = metaRegex.exec(searchableContent)) !== null) {
     const inner = match[1];
     EMAIL_REGEX.lastIndex = 0;
     let m2: RegExpExecArray | null;
@@ -285,39 +453,49 @@ function extractEmailsFromHtml(html: string): string[] {
 
 function extractLinks(html: string, baseDomain: string, baseUrl = `https://${baseDomain}`): string[] {
   const links = new Set<string>();
-  const linkRegex = /href=["']([^"']+)["']/gi;
+  const linkRegex = /\bhref\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+))/gi;
   let match: RegExpExecArray | null;
   linkRegex.lastIndex = 0;
   while ((match = linkRegex.exec(html)) !== null) {
-    const href = match[1];
+    const href = match[1] ?? match[2] ?? match[3] ?? "";
     if (!href || href.startsWith("#") || href.startsWith("mailto:") || href.startsWith("tel:") || href.startsWith("javascript:")) {
       continue;
     }
-    let abs: string;
+    let url: URL;
     try {
-      abs = new URL(href, baseUrl).toString();
+      url = new URL(href, baseUrl);
     } catch {
       continue;
     }
-    try {
-      const u = new URL(abs);
-      if ((u.hostname === baseDomain || u.hostname.endsWith(`.${baseDomain}`)) && !isIrrelevantPath(abs)) {
-        links.add(abs);
-      }
-    } catch {
-      // skip invalid
+    if (url.protocol !== "http:" && url.protocol !== "https:") continue;
+    if (url.hostname !== baseDomain && !url.hostname.endsWith(`.${baseDomain}`)) continue;
+    if (NON_PAGE_EXTENSIONS.some((extension) => url.pathname.toLowerCase().endsWith(extension))) continue;
+    url.hash = "";
+    for (const key of [...url.searchParams.keys()]) {
+      if (/^(utm_.+|gclid|fbclid|msclkid|mc_cid|mc_eid)$/i.test(key)) url.searchParams.delete(key);
     }
+    links.add(url.toString());
   }
   return Array.from(links);
 }
 
 const CONTACT_KEYWORDS = [
-  "contact", "kontakt", "about", "team", "support", "help", "staff", "people",
-  "sales", "info", "reach", "connect", "services", "products", "solutions", "capabilities", "directory",
+  "contact", "kontakt", "contat", "contatti", "contato", "contacto", "contactez",
+  "about", "team", "support", "help", "impressum", "privacy", "terms", "legal",
+  "staff", "people", "sales", "info", "reach", "connect", "services", "products",
+  "solutions", "capabilities", "directory", "fale-conosco", "get-in-touch",
+];
+
+const COMMON_CONTACT_PATHS = [
+  "/contact", "/contact-us", "/contactus", "/about", "/about-us", "/support",
+  "/help", "/impressum", "/privacy", "/terms", "/legal", "/kontakt",
+  "/contacto", "/contato", "/contatti", "/contactez-nous", "/nous-contacter",
+  "/fale-conosco", "/pages/contact", "/pages/contact-us", "/pages/about-us",
 ];
 
 function prioritizeLinks(links: string[], intent = ""): string[] {
-  const priority: string[] = [];
+  const contactPages: string[] = [];
+  const businessPages: string[] = [];
   const rest: string[] = [];
   const seen = new Set<string>();
   const intentTerms = intent.toLowerCase().split(/[^a-z0-9]+/).filter((term) => term.length > 2 && !["and", "for", "the", "with"].includes(term));
@@ -325,20 +503,30 @@ function prioritizeLinks(links: string[], intent = ""): string[] {
   for (const l of links) {
     if (seen.has(l)) continue;
     seen.add(l);
-    if (isIrrelevantPath(l)) continue;
     const lower = l.toLowerCase();
     const matchesIntent = intentTerms.some((term) => lower.includes(term));
     const isBusinessPage = businessPageMarkers.some((marker) => lower.includes(marker));
-    if (matchesIntent || isBusinessPage || CONTACT_KEYWORDS.some((k) => lower.includes(k))) {
-      priority.push(l);
-    } else if (intentTerms.length === 0) {
+    if (CONTACT_KEYWORDS.some((keyword) => lower.includes(keyword))) {
+      contactPages.push(l);
+    } else if (matchesIntent || isBusinessPage) {
+      businessPages.push(l);
+    } else {
       rest.push(l);
     }
   }
-  return intentTerms.length > 0 ? priority.slice(0, 12) : [...priority.slice(0, 8), ...rest.slice(0, 4)];
+  return [...contactPages, ...businessPages, ...rest];
 }
 
-async function scrapeDomain(domain: string, intent: string, source: "website" | "maps", startUrl?: string): Promise<{
+function getLikelyContactPageLinks(homeUrl: string): string[] {
+  try {
+    const origin = new URL(homeUrl).origin;
+    return COMMON_CONTACT_PATHS.map((path) => new URL(path, origin).toString());
+  } catch {
+    return [];
+  }
+}
+
+async function scrapeDomain(domain: string, intent: string, startUrl?: string): Promise<{
   business_name: string;
   emails: string[];
   service_summary: string;
@@ -347,9 +535,7 @@ async function scrapeDomain(domain: string, intent: string, source: "website" | 
   status: string;
   error: string | null;
 }> {
-  const allEmails = new Set<string>();
-  let pagesScanned = 0;
-
+  const deadline = Date.now() + DOMAIN_TIMEOUT_MS;
   const candidates = [
     ...(startUrl ? [startUrl] : []),
     `https://${domain}`,
@@ -357,17 +543,17 @@ async function scrapeDomain(domain: string, intent: string, source: "website" | 
     `http://${domain}`,
     `http://www.${domain}`,
   ];
-
   let homeHtml: string | null = null;
   let homeUrl = `https://${domain}`;
-  for (const c of candidates) {
-    homeHtml = await fetchWithTimeout(c, 6000, domain);
+  for (const candidate of candidates) {
+    const remaining = remainingDomainTime(deadline);
+    if (remaining <= 0) break;
+    homeHtml = await fetchWithTimeout(candidate, remaining, domain);
     if (homeHtml) {
-      homeUrl = c;
+      homeUrl = candidate;
       break;
     }
   }
-
   if (!homeHtml) {
     return {
       business_name: domain,
@@ -376,106 +562,176 @@ async function scrapeDomain(domain: string, intent: string, source: "website" | 
       category: "Other",
       pagesScanned: 0,
       status: "failed",
-      error: "Could not reach the domain. The site may be down, blocking automated requests, or requiring JavaScript to render.",
+      error: remainingDomainTime(deadline) <= 0
+        ? "Timed out / unreachable after 12 seconds."
+        : "Could not reach the domain. The site may be down, blocking automated requests, or requiring JavaScript to render.",
     };
   }
-  const metadata = companyMetadata(homeHtml, domain);
-  const effectiveIntent = intent || inferIndustryIntent(`${domain} ${extractPageText(homeHtml).slice(0, 2000)} ${metadata.business_name} ${metadata.service_summary}`);
-  const [reviewedCompany] = await filterRelevantCompanies(effectiveIntent, [{
-    ...metadata,
-    domain,
-    source,
-    source_context: extractPageText(homeHtml).slice(0, 2000),
-  }]);
-  if (!reviewedCompany) {
-    return {
-      ...metadata,
-      emails: [],
-      pagesScanned: 1,
-      status: "not_relevant",
-      error: "The source content did not match the requested business focus.",
-    };
-  }
-  const verifiedMetadata = {
-    business_name: reviewedCompany.business_name,
-    service_summary: reviewedCompany.service_summary,
-    category: reviewedCompany.category,
-  };
-  pagesScanned += 1;
-  extractEmailsFromHtml(homeHtml).forEach((e) => allEmails.add(e));
 
-  // Crawl sub-pages
-  const links = prioritizeLinks(extractLinks(homeHtml, domain, homeUrl), effectiveIntent);
-  for (const link of links) {
-    if (allEmails.size >= 100) break;
-    const html = await fetchWithTimeout(link, 6000, domain);
-    pagesScanned += 1;
-    if (html) {
-      const [relevantPage] = await filterRelevantCompanies(effectiveIntent, [{
-        ...verifiedMetadata,
-        domain,
-        source,
-        service_summary: verifiedMetadata.service_summary,
-        source_context: extractPageText(html).slice(0, 1200),
-      }]);
-      if (!relevantPage) continue;
-      extractEmailsFromHtml(html).forEach((e) => allEmails.add(e));
-      // Also extract links from sub-pages and crawl one level deeper for contact pages
-      if (allEmails.size < 20) {
-        const subLinks = prioritizeLinks(extractLinks(html, domain, link), effectiveIntent)
-          .filter((l) => !links.includes(l))
-          .slice(0, 3);
-        for (const subLink of subLinks) {
-          if (allEmails.size >= 50) break;
-          const subHtml = await fetchWithTimeout(subLink, 5000, domain);
-          pagesScanned += 1;
-          if (subHtml) {
-            const [relevantPage] = await filterRelevantCompanies(effectiveIntent, [{
-              ...verifiedMetadata,
-              domain,
-              source,
-              service_summary: verifiedMetadata.service_summary,
-              source_context: extractPageText(subHtml).slice(0, 1200),
-            }]);
-            if (!relevantPage) continue;
-            extractEmailsFromHtml(subHtml).forEach((e) => allEmails.add(e));
-          }
-        }
-      }
+  const metadata = companyMetadata(homeHtml, domain);
+  const effectiveIntent = intent || inferIndustryIntent(
+    `${domain} ${extractPageText(homeHtml).slice(0, 2000)} ${metadata.business_name} ${metadata.service_summary}`,
+  );
+  const emails = new Set(extractEmailsFromHtml(homeHtml));
+  const homepageScriptEmails = await extractEmailsFromSameOriginScripts(homeHtml, homeUrl, domain, deadline);
+  homepageScriptEmails.forEach((email) => emails.add(email));
+  const visitedUrls = new Set<string>([homeUrl]);
+  const queuedUrls = new Set<string>();
+  const pendingUrls: string[] = [];
+  const addLinks = (html: string, baseUrl: string) => {
+    const links = extractLinks(html, domain, baseUrl);
+    if (baseUrl === homeUrl) links.push(...getLikelyContactPageLinks(homeUrl));
+    for (const link of prioritizeLinks(links, effectiveIntent)) {
+      if (visitedUrls.has(link) || queuedUrls.has(link)) continue;
+      queuedUrls.add(link);
+      pendingUrls.push(link);
+    }
+  };
+  addLinks(homeHtml, homeUrl);
+  let pagesScanned = 1;
+
+  while (pendingUrls.length > 0 && pagesScanned < MAX_DOMAIN_PAGES && remainingDomainTime(deadline) > 0) {
+    const pageBatch = pendingUrls.splice(0, Math.min(8, MAX_DOMAIN_PAGES - pagesScanned));
+    const fetchedPages = await Promise.all(pageBatch.map(async (url) => ({
+      url,
+      html: await fetchWithTimeout(url, remainingDomainTime(deadline), domain),
+    })));
+    for (const page of fetchedPages) {
+      queuedUrls.delete(page.url);
+      visitedUrls.add(page.url);
+      pagesScanned += 1;
+      if (!page.html) continue;
+      extractEmailsFromHtml(page.html).forEach((email) => emails.add(email));
+      addLinks(page.html, page.url);
     }
   }
 
-  const emails = Array.from(allEmails);
-  if (emails.length === 0) {
-    return {
-      ...verifiedMetadata,
-      emails: [],
-      pagesScanned,
-      status: "no_emails",
-      error: null,
-    };
+  return {
+    business_name: metadata.business_name,
+    emails: [...emails],
+    service_summary: metadata.service_summary,
+    category: metadata.category,
+    pagesScanned,
+    status: emails.size > 0 ? "completed" : pendingUrls.length > 0 && remainingDomainTime(deadline) <= 0 ? "failed" : "no_emails",
+    error: pendingUrls.length > 0 && remainingDomainTime(deadline) <= 0 ? "Timed out / unreachable after 12 seconds." : null,
+  };
+}
+
+const CRAWL_PAGES_PER_STEP = 8;
+const SCRAPE_RESULT_SAVE_CHUNK_SIZE = 500;
+const JOB_LOCK_DURATION_MS = 45 * 1000;
+const terminalJobStatuses = new Set(["completed", "no_emails", "not_relevant", "failed"]);
+
+async function enqueueCrawlPages(
+  supabase: ReturnType<typeof createClient>,
+  job: ScrapeDomainJob,
+  urls: string[],
+) {
+  const uniqueUrls = [...new Set(urls)];
+  const { count, error: countError } = await supabase.from("scrape_domain_crawl_pages")
+    .select("id", { count: "exact", head: true })
+    .eq("job_id", job.id);
+  if (countError) throw countError;
+  const remainingPages = Math.max(0, MAX_DOMAIN_PAGES - 1 - (count ?? 0));
+  const limitedUrls = uniqueUrls.slice(0, remainingPages);
+  for (let offset = 0; offset < limitedUrls.length; offset += SCRAPE_RESULT_SAVE_CHUNK_SIZE) {
+    const pageRows = limitedUrls.slice(offset, offset + SCRAPE_RESULT_SAVE_CHUNK_SIZE).map((url) => ({
+      job_id: job.id,
+      user_id: job.user_id,
+      url,
+      status: "queued",
+    }));
+    const { error } = await supabase.from("scrape_domain_crawl_pages")
+      .upsert(pageRows, { onConflict: "job_id,url", ignoreDuplicates: true });
+    if (error) throw error;
   }
-  return { ...verifiedMetadata, emails, pagesScanned, status: "completed", error: null };
+}
+
+async function saveScrapeResult(
+  supabase: ReturnType<typeof createClient>,
+  result: StoredScrapeResult,
+) {
+  const { data, error } = await supabase.from("scrape_results")
+    .upsert(result, { onConflict: "job_id" })
+    .select("id")
+    .single();
+  if (error || !data) throw error ?? new Error("Could not save this domain result.");
+  return data.id as string;
+}
+
+async function indexScrapedEmails(
+  supabase: ReturnType<typeof createClient>,
+  job: ScrapeDomainJob,
+  emails: string[],
+) {
+  const contacts = [...new Set(emails.map((email) => email.trim().toLowerCase()).filter(Boolean))].map((email) => ({
+    user_id: job.user_id,
+    email,
+    domain: job.domain,
+    source_run_id: job.run_id,
+    last_seen_at: new Date().toISOString(),
+  }));
+  for (let offset = 0; offset < contacts.length; offset += SCRAPE_RESULT_SAVE_CHUNK_SIZE) {
+    const { error } = await supabase.from("email_contacts")
+      .upsert(contacts.slice(offset, offset + SCRAPE_RESULT_SAVE_CHUNK_SIZE), { onConflict: "user_id,email" });
+    if (error) {
+      console.error(`Could not index queued emails for ${job.domain}:`, error.message);
+      return;
+    }
+  }
 }
 
 async function finalizeScrapeRun(supabase: ReturnType<typeof createClient>, runId: string) {
-  const { data: jobs, error: jobsError } = await supabase.from("scrape_domain_jobs").select("status").eq("run_id", runId);
-  if (jobsError || !jobs) throw jobsError ?? new Error("Could not read scrape job states.");
-  const terminalStatuses = new Set(["completed", "no_emails", "not_relevant", "failed"]);
-  const allFinished = jobs.length > 0 && jobs.every((job) => terminalStatuses.has(job.status));
-  const { data: results, error: resultsError } = await supabase.from("scrape_results").select("emails,status").eq("run_id", runId);
-  if (resultsError || !results) throw resultsError ?? new Error("Could not read scrape results.");
-  const totalEmails = results.reduce((sum, result) => sum + (result.emails?.length ?? 0), 0);
-  const status = !allFinished ? "running" : jobs.every((job) => job.status === "failed") ? "failed" : "completed";
-  const { error: updateError } = await supabase.from("scraping_runs").update({ status, total_emails: totalEmails }).eq("id", runId);
-  if (updateError) throw updateError;
-  return { status, totalEmails, completed: jobs.filter((job) => terminalStatuses.has(job.status)).length, total: jobs.length };
+  const { data, error } = await supabase.rpc("finalize_scrape_run", { p_run_id: runId });
+  if (error || !data) throw error ?? new Error("Could not finalize the scrape batch.");
+  return {
+    status: data.status as string,
+    totalEmails: Number(data.total_emails ?? 0),
+    completed: Number(data.completed ?? 0),
+    total: Number(data.total ?? 0),
+  };
+}
+
+async function persistFinishedScrapeJob(
+  supabase: ReturnType<typeof createClient>,
+  job: ScrapeDomainJob,
+  result: StoredScrapeResult,
+) {
+  const resultId = await saveScrapeResult(supabase, result);
+  const { error } = await supabase.from("scrape_domain_jobs").update({
+    status: result.status,
+    result_id: resultId,
+    error: result.error,
+    locked_until: null,
+    updated_at: new Date().toISOString(),
+  }).eq("id", job.id);
+  if (error) throw error;
+  if (result.emails.length > 0) await indexScrapedEmails(supabase, job, result.emails);
+  return { result, run: await finalizeScrapeRun(supabase, job.run_id) };
 }
 
 async function processScrapeJob(supabase: ReturnType<typeof createClient>, job: ScrapeDomainJob) {
-  let result: StoredScrapeResult;
+  const { data: existingResult, error: existingResultError } = await supabase.from("scrape_results")
+    .select("id,job_id,run_id,user_id,domain,business_name,service_summary,category,emails,status,pages_scanned,error,created_at")
+    .eq("job_id", job.id)
+    .maybeSingle();
+  if (existingResultError) throw existingResultError;
+
+  if (existingResult && terminalJobStatuses.has(existingResult.status)) {
+    const { error } = await supabase.from("scrape_domain_jobs").update({
+      status: existingResult.status,
+      result_id: existingResult.id,
+      error: existingResult.error,
+      locked_until: null,
+      updated_at: new Date().toISOString(),
+    }).eq("id", job.id);
+    if (error) throw error;
+    const run = await finalizeScrapeRun(supabase, job.run_id);
+    return { result: existingResult as StoredScrapeResult, run };
+  }
+
   if (job.error) {
-    result = {
+    return persistFinishedScrapeJob(supabase, job, {
       job_id: job.id,
       run_id: job.run_id,
       user_id: job.user_id,
@@ -487,71 +743,221 @@ async function processScrapeJob(supabase: ReturnType<typeof createClient>, job: 
       status: "failed",
       pages_scanned: 0,
       error: job.error,
-    };
-  } else {
-    try {
-      const scraped = await scrapeDomain(job.domain, job.intent || inferIndustryIntent(job.input), job.source_type, job.start_url ?? undefined);
-      result = {
-        job_id: job.id,
-        run_id: job.run_id,
-        user_id: job.user_id,
-        domain: job.domain,
-        business_name: scraped.business_name,
-        service_summary: scraped.service_summary,
-        category: scraped.category,
-        emails: scraped.emails,
-        status: scraped.status,
-        pages_scanned: scraped.pagesScanned,
-        error: scraped.error,
-      };
-    } catch (error) {
-      console.error(`Queued domain scrape failed for ${job.domain}:`, error instanceof Error ? error.message : "unknown error");
-      result = {
-        job_id: job.id,
-        run_id: job.run_id,
-        user_id: job.user_id,
-        domain: job.domain,
-        business_name: job.domain,
-        service_summary: "The website could not be processed.",
-        category: "Other",
-        emails: [],
+    });
+  }
+
+  let partial: StoredScrapeResult = existingResult as StoredScrapeResult | null ?? {
+    job_id: job.id,
+    run_id: job.run_id,
+    user_id: job.user_id,
+    domain: job.domain,
+    business_name: job.domain,
+    service_summary: "Core services not listed in source.",
+    category: "Other",
+    emails: [],
+    status: "processing",
+    pages_scanned: 0,
+    error: null,
+  };
+  const storedStart = existingResult?.created_at ? Date.parse(existingResult.created_at) : Number.NaN;
+  const deadline = Number.isFinite(storedStart) ? storedStart + DOMAIN_TIMEOUT_MS : Date.now() + DOMAIN_TIMEOUT_MS;
+  if (!existingResult) await saveScrapeResult(supabase, partial);
+
+  if (partial.pages_scanned === 0) {
+    const candidates = [
+      ...(job.start_url ? [job.start_url] : []),
+      `https://${job.domain}`,
+      `https://www.${job.domain}`,
+      `http://${job.domain}`,
+      `http://www.${job.domain}`,
+    ];
+    let homeHtml: string | null = null;
+    let homeUrl = `https://${job.domain}`;
+    for (const candidate of candidates) {
+      const remaining = remainingDomainTime(deadline);
+      if (remaining <= 0) break;
+      homeHtml = await fetchWithTimeout(candidate, remaining, job.domain);
+      if (homeHtml) {
+        homeUrl = candidate;
+        break;
+      }
+    }
+
+    if (!homeHtml) {
+      const timedOut = remainingDomainTime(deadline) <= 0;
+      return persistFinishedScrapeJob(supabase, job, {
+        ...partial,
         status: "failed",
-        pages_scanned: 0,
-        error: "The site could not be reached or processed. Check the address and try again.",
-      };
+        error: timedOut
+          ? "Timed out / unreachable after 12 seconds."
+          : "Could not reach the domain. The site may be down, blocking automated requests, or requiring JavaScript to render.",
+      });
+    }
+
+    const metadata = companyMetadata(homeHtml, job.domain);
+    const effectiveIntent = job.intent || inferIndustryIntent(
+      `${job.domain} ${extractPageText(homeHtml).slice(0, 2000)} ${metadata.business_name} ${metadata.service_summary}`,
+    );
+    const initialEmails = [...new Set([
+      ...extractEmailsFromHtml(homeHtml),
+      ...await extractEmailsFromSameOriginScripts(homeHtml, homeUrl, job.domain, deadline),
+    ])];
+    const initialLinks = prioritizeLinks([
+      ...extractLinks(homeHtml, job.domain, homeUrl),
+      ...getLikelyContactPageLinks(homeUrl),
+    ], effectiveIntent)
+      .slice(0, MAX_DOMAIN_PAGES - 1);
+    await enqueueCrawlPages(supabase, job, initialLinks);
+    partial = {
+      ...partial,
+      business_name: metadata.business_name,
+      service_summary: metadata.service_summary,
+      category: metadata.category,
+      emails: initialEmails,
+      status: "processing",
+      pages_scanned: 1,
+      error: null,
+    };
+    await saveScrapeResult(supabase, partial);
+  }
+
+  const now = new Date().toISOString();
+  const { error: resetPagesError } = await supabase.from("scrape_domain_crawl_pages")
+    .update({ status: "queued", locked_until: null })
+    .eq("job_id", job.id)
+    .eq("status", "processing");
+  if (resetPagesError) throw resetPagesError;
+
+  const { data: pages, error: pagesError } = await supabase.from("scrape_domain_crawl_pages")
+    .select("id,url")
+    .eq("job_id", job.id)
+    .eq("status", "queued")
+    .order("created_at")
+    .order("id")
+    .limit(Math.max(0, Math.min(CRAWL_PAGES_PER_STEP, MAX_DOMAIN_PAGES - (partial.pages_scanned ?? 0))));
+  if (pagesError) throw pagesError;
+
+  const currentEmails = new Set(partial.emails ?? []);
+  let pagesScanned = partial.pages_scanned ?? 0;
+  const claimedPages: Array<{ id: string; url: string }> = [];
+  const leaseExpiry = new Date(Date.now() + JOB_LOCK_DURATION_MS).toISOString();
+
+  for (const page of pages ?? []) {
+    if (remainingDomainTime(deadline) <= 0) break;
+    const { data: claimedPage, error: claimPageError } = await supabase.from("scrape_domain_crawl_pages")
+      .update({ status: "processing", locked_until: leaseExpiry })
+      .eq("id", page.id)
+      .eq("status", "queued")
+      .select("id,url")
+      .maybeSingle();
+    if (claimPageError) throw claimPageError;
+    if (!claimedPage) continue;
+    claimedPages.push(claimedPage);
+  }
+
+  const fetchedPages = await Promise.all(claimedPages.map(async (page) => ({
+    ...page,
+    html: await fetchWithTimeout(page.url, remainingDomainTime(deadline), job.domain),
+  })));
+  const discoveredLinks: string[] = [];
+  for (const page of fetchedPages) {
+    pagesScanned += 1;
+    if (page.html) {
+      extractEmailsFromHtml(page.html).forEach((email) => currentEmails.add(email));
+      discoveredLinks.push(...prioritizeLinks(extractLinks(page.html, job.domain, page.url), job.intent));
     }
   }
+  if (discoveredLinks.length > 0) await enqueueCrawlPages(supabase, job, discoveredLinks);
 
-  const { data: stored, error: saveError } = await supabase.from("scrape_results")
-    .upsert(result, { onConflict: "job_id" })
-    .select("id")
-    .single();
-  if (saveError || !stored) throw saveError ?? new Error("Could not save this domain result.");
-
-  const { error: jobUpdateError } = await supabase.from("scrape_domain_jobs").update({
-    status: result.status,
-    result_id: stored.id,
-    error: result.error,
-    locked_until: null,
-    updated_at: new Date().toISOString(),
-  }).eq("id", job.id);
-  if (jobUpdateError) throw jobUpdateError;
-
-  if (result.emails.length > 0) {
-    const discoveredAt = new Date().toISOString();
-    const contacts = [...new Set(result.emails.map((email) => email.trim().toLowerCase()).filter(Boolean))].map((email) => ({
-      user_id: job.user_id,
-      email,
-      domain: job.domain,
-      source_run_id: job.run_id,
-      last_seen_at: discoveredAt,
-    }));
-    const { error: contactError } = await supabase.from("email_contacts").upsert(contacts, { onConflict: "user_id,email" });
-    if (contactError) console.error(`Could not index queued emails for ${job.domain}:`, contactError.message);
+  if (claimedPages.length > 0) {
+    const updatedResult: StoredScrapeResult = {
+      ...partial,
+      emails: [...currentEmails],
+      pages_scanned: pagesScanned,
+      status: "processing",
+      error: null,
+    };
+    await saveScrapeResult(supabase, updatedResult);
+    const { error: completePagesError } = await supabase.from("scrape_domain_crawl_pages")
+      .update({ status: "completed", locked_until: null })
+      .in("id", claimedPages.map((page) => page.id));
+    if (completePagesError) throw completePagesError;
+    partial = updatedResult;
   }
 
-  const runState = await finalizeScrapeRun(supabase, job.run_id);
-  return { result, run: runState };
+  const { count: remainingPages, error: remainingPagesError } = await supabase.from("scrape_domain_crawl_pages")
+    .select("id", { count: "exact", head: true })
+    .eq("job_id", job.id)
+    .eq("status", "queued");
+  if (remainingPagesError) throw remainingPagesError;
+
+  if ((remainingPages ?? 0) > 0) {
+    if (remainingDomainTime(deadline) <= 0) {
+      const { error: discardPagesError } = await supabase.from("scrape_domain_crawl_pages")
+        .update({ status: "completed", locked_until: null })
+        .eq("job_id", job.id)
+        .eq("status", "queued");
+      if (discardPagesError) throw discardPagesError;
+      return persistFinishedScrapeJob(supabase, job, {
+        ...partial,
+        emails: [...currentEmails],
+        pages_scanned: pagesScanned,
+        status: "failed",
+        error: "Timed out / unreachable after 12 seconds.",
+      });
+    }
+    const { error } = await supabase.from("scrape_domain_jobs").update({
+      status: "queued",
+      available_at: new Date().toISOString(),
+      locked_until: null,
+      updated_at: new Date().toISOString(),
+    }).eq("id", job.id);
+    if (error) throw error;
+    const run = await finalizeScrapeRun(supabase, job.run_id);
+    return { result: partial, run };
+  }
+
+  const finalResult: StoredScrapeResult = {
+    ...partial,
+    status: currentEmails.size > 0 ? "completed" : "no_emails",
+    pages_scanned: pagesScanned,
+    error: null,
+  };
+  return persistFinishedScrapeJob(supabase, job, finalResult);
+}
+
+async function recoverFailedScrapeJob(
+  supabase: ReturnType<typeof createClient>,
+  job: ScrapeDomainJob,
+) {
+  if (job.attempts < MAX_JOB_ATTEMPTS) {
+    const retryDelaySeconds = Math.min(60, 5 * 2 ** Math.max(0, job.attempts - 1));
+    const retryAt = new Date(Date.now() + retryDelaySeconds * 1000).toISOString();
+    const { error } = await supabase.from("scrape_domain_jobs").update({
+      status: "queued",
+      available_at: retryAt,
+      locked_until: null,
+      updated_at: new Date().toISOString(),
+    }).eq("id", job.id);
+    if (error) throw error;
+    return { status: "queued", retryAt };
+  }
+
+  const result: StoredScrapeResult = {
+    job_id: job.id,
+    run_id: job.run_id,
+    user_id: job.user_id,
+    domain: job.domain || job.input,
+    business_name: job.domain || job.input,
+    service_summary: "The domain could not be processed after several attempts.",
+    category: "Other",
+    emails: [],
+    status: "failed",
+    pages_scanned: 0,
+    error: "The worker could not complete this domain after five attempts.",
+  };
+  await persistFinishedScrapeJob(supabase, job, result);
+  return { status: "failed", retryAt: null };
 }
 
 async function kickScrapeWorker(supabaseUrl: string, dispatcherSecret: string) {
@@ -588,23 +994,33 @@ Deno.serve(async (req: Request) => {
       const { data: settings } = await supabase.from("system_settings").select("maintenance_mode").eq("id", 1).maybeSingle();
       if (settings?.maintenance_mode) return new Response(JSON.stringify({ success: true, paused: true }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
-      const { data: jobs, error: claimError } = await supabase.rpc("claim_due_scrape_domain_jobs", { p_limit: 1 });
+      const { data: jobs, error: claimError } = await supabase.rpc("claim_due_scrape_domain_jobs", { p_limit: 5 });
       if (claimError) {
         console.error("Could not claim a scrape job:", claimError.message);
         return new Response(JSON.stringify({ error: "Could not claim a queued domain." }), { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
-      const job = (jobs as ScrapeDomainJob[] | null)?.[0];
-      if (!job) return new Response(JSON.stringify({ success: true, processed: 0 }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      const claimedJobs = (jobs as ScrapeDomainJob[] | null) ?? [];
+      if (claimedJobs.length === 0) return new Response(JSON.stringify({ success: true, processed: 0 }), { headers: { ...corsHeaders, "Content-Type": "application/json" } });
 
-      const { error: runStartError } = await supabase.from("scraping_runs")
-        .update({ status: "running" })
-        .eq("id", job.run_id);
-      if (runStartError) throw runStartError;
-
-      const processed = await processScrapeJob(supabase, job);
+      const processingResults = await Promise.allSettled(claimedJobs.map((job) => processScrapeJob(supabase, job)));
+      const handledJobs = [];
+      for (const [index, result] of processingResults.entries()) {
+        const job = claimedJobs[index];
+        if (result.status === "fulfilled") {
+          handledJobs.push({ job_id: job.id, status: result.value.result.status });
+          continue;
+        }
+        console.error(`Scrape job ${job.id} failed and will be retried:`, result.reason instanceof Error ? result.reason.message : "unknown error");
+        try {
+          const recovery = await recoverFailedScrapeJob(supabase, job);
+          handledJobs.push({ job_id: job.id, status: recovery.status, retry_at: recovery.retryAt });
+        } catch (recoveryError) {
+          console.error(`Could not recover scrape job ${job.id}:`, recoveryError instanceof Error ? recoveryError.message : "unknown error");
+        }
+      }
       const nextSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
       if (nextSecret) EdgeRuntime.waitUntil(kickScrapeWorker(supabaseUrl, nextSecret));
-      return new Response(JSON.stringify({ success: true, processed: 1, job_id: job.id, status: processed.result.status, run: processed.run }), {
+      return new Response(JSON.stringify({ success: true, processed: handledJobs.length, failed: claimedJobs.length - handledJobs.length, jobs: handledJobs }), {
         headers: { ...corsHeaders, "Content-Type": "application/json" },
       });
     }
@@ -634,16 +1050,39 @@ Deno.serve(async (req: Request) => {
       return new Response(JSON.stringify({ error: "The system is in maintenance mode." }), { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
-    if (body.action === "enqueue") {
-      const rawDomains: unknown[] = Array.isArray(body.domains) ? body.domains : [body.domain];
-      const uniqueTasks = new Map<string, DomainTask>();
-      for (const rawTarget of rawDomains) {
-        const task = parseDomainTask(typeof rawTarget === "string" ? rawTarget : String(rawTarget ?? ""));
-        if (!task.input) continue;
-        const key = task.error ? task.input.toLowerCase() : task.domain;
-        if (!uniqueTasks.has(key)) uniqueTasks.set(key, task);
+    const requestedDomains: unknown[] = Array.isArray(body.domains)
+      ? body.domains
+      : [body.domain];
+    const queueThreshold = Math.min(5, systemSettings.max_domains_per_run);
+    const shouldQueue = body.action === "enqueue"
+      || parseDomainTasks(requestedDomains).length > queueThreshold;
+
+    if (body.action === "resume") {
+      if (typeof body.run_id !== "string" || !body.run_id.trim()) {
+        return new Response(JSON.stringify({ error: "A scrape batch ID is required to resume." }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
       }
-      const tasks = Array.from(uniqueTasks.values());
+      const { data: resumed, error: resumeError } = await supabase.rpc("resume_scrape_run", {
+        p_run_id: body.run_id,
+        p_user_id: userId,
+      });
+      if (resumeError || !resumed) {
+        const message = resumeError?.message ?? "Could not resume this scrape batch.";
+        const status = /not enough credits/i.test(message) ? 402 : /not found|not paused/i.test(message) ? 409 : 503;
+        return new Response(JSON.stringify({ error: message }), {
+          status, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const dispatcherSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
+      if (dispatcherSecret) EdgeRuntime.waitUntil(kickScrapeWorker(supabaseUrl, dispatcherSecret));
+      return new Response(JSON.stringify({ ...resumed, success: true }), {
+        headers: { ...corsHeaders, "Content-Type": "application/json" },
+      });
+    }
+
+    if (shouldQueue) {
+      const tasks = parseDomainTasks(requestedDomains);
       if (tasks.length === 0) {
         return new Response(JSON.stringify({ error: "Enter at least one domain or website URL." }), { status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
@@ -670,29 +1109,84 @@ Deno.serve(async (req: Request) => {
         const status = /not enough credits/i.test(message) ? 402 : 503;
         return new Response(JSON.stringify({ error: message }), { status, headers: { ...corsHeaders, "Content-Type": "application/json" } });
       }
+      const runId = typeof queued.run_id === "string" ? queued.run_id : "";
+      if (!runId) {
+        return new Response(JSON.stringify({ error: "The queue did not return a scrape batch ID." }), {
+          status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      const { count: initialJobCount, error: initialCountError } = await supabase.from("scrape_domain_jobs")
+        .select("ordinal", { count: "exact", head: true })
+        .eq("run_id", runId);
+      if (initialCountError) {
+        return new Response(JSON.stringify({ error: `Could not verify queued domains: ${initialCountError.message}`, run_id: runId }), {
+          status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      if (initialJobCount !== tasks.length) {
+        const presentOrdinals = new Set<number>();
+        for (let offset = 0; ; offset += 1000) {
+          const { data: rows, error: ordinalsError } = await supabase.from("scrape_domain_jobs")
+            .select("ordinal")
+            .eq("run_id", runId)
+            .order("ordinal")
+            .range(offset, offset + 999);
+          if (ordinalsError) {
+            return new Response(JSON.stringify({ error: `Could not reconcile queued domains: ${ordinalsError.message}`, run_id: runId }), {
+              status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+          }
+          (rows ?? []).forEach((row) => presentOrdinals.add(row.ordinal));
+          if ((rows ?? []).length < 1000) break;
+        }
+        const missingJobs = tasks.flatMap((task, index) => presentOrdinals.has(index + 1) ? [] : [{
+          run_id: runId,
+          user_id: userId,
+          ordinal: index + 1,
+          input: task.input,
+          domain: task.domain,
+          start_url: task.startUrl,
+          intent,
+          source_type: sourceType,
+          status: "queued",
+          error: task.error,
+          credit_charged: sourceType === "maps" && !task.error,
+        }]);
+        for (let offset = 0; offset < missingJobs.length; offset += 500) {
+          const { error: repairError } = await supabase.from("scrape_domain_jobs")
+            .upsert(missingJobs.slice(offset, offset + 500), { onConflict: "run_id,ordinal", ignoreDuplicates: true });
+          if (repairError) {
+            return new Response(JSON.stringify({ error: `Could not queue every domain: ${repairError.message}`, run_id: runId }), {
+              status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+          }
+        }
+      }
+
+      const { count: confirmedJobCount, error: confirmCountError } = await supabase.from("scrape_domain_jobs")
+        .select("ordinal", { count: "exact", head: true })
+        .eq("run_id", runId);
+      if (confirmCountError || confirmedJobCount !== tasks.length) {
+        return new Response(JSON.stringify({
+          error: confirmCountError?.message ?? `The queue stored ${confirmedJobCount ?? 0} of ${tasks.length} domains.`,
+          run_id: runId,
+        }), { status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" } });
+      }
+
       const dispatcherSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
       if (dispatcherSecret) EdgeRuntime.waitUntil(kickScrapeWorker(supabaseUrl, dispatcherSecret));
       return new Response(JSON.stringify({
-        run_id: queued.run_id,
+        run_id: runId,
         queued: true,
-        total_domains: queued.total_domains,
+        total_domains: confirmedJobCount,
         valid_domains: queued.valid_domains,
         credits_remaining: queued.credits_remaining,
         source_type: sourceType,
       }), { status: 202, headers: { ...corsHeaders, "Content-Type": "application/json" } });
     }
 
-    const rawDomains: unknown[] = Array.isArray(body.domains)
-      ? body.domains
-      : [body.domain];
-    const uniqueTasks = new Map<string, DomainTask>();
-    for (const rawTarget of rawDomains) {
-      const task = parseDomainTask(typeof rawTarget === "string" ? rawTarget : String(rawTarget ?? ""));
-      if (!task.input) continue;
-      const key = task.error ? task.input.toLowerCase() : task.domain;
-      if (!uniqueTasks.has(key)) uniqueTasks.set(key, task);
-    }
-    const tasks = Array.from(uniqueTasks.values());
+    const tasks = parseDomainTasks(requestedDomains);
 
     if (tasks.length === 0) {
       return new Response(JSON.stringify({ error: "No valid domains provided. Please enter a domain like example.com" }), {
@@ -700,12 +1194,6 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const maxDomains = Math.min(5, systemSettings.max_domains_per_run);
-    if (tasks.length > maxDomains) {
-      return new Response(JSON.stringify({ error: `This request exceeds the current limit of ${maxDomains} domains.` }), {
-        status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
-      });
-    }
     const validTasks = tasks.filter((task) => !task.error);
     const domainsToProcess = validTasks.map((task) => task.domain);
     let creditsRemaining: number | null = null;
@@ -799,7 +1287,7 @@ Deno.serve(async (req: Request) => {
         } else {
           try {
             const intent = requestedIntent || inferIndustryIntent(task.input);
-            const scraped = await scrapeDomain(task.domain, intent, sourceType, task.startUrl ?? undefined);
+            const scraped = await scrapeDomain(task.domain, intent, task.startUrl ?? undefined);
             result = {
               domain: task.domain,
               business_name: scraped.business_name,

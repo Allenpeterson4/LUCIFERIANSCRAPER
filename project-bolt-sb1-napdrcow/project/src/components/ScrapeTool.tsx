@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   Mail,
   Search,
@@ -14,6 +14,7 @@ import {
   Inbox,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
+import { BrandMark } from "@/components/BrandMark";
 import { scrapeDomains } from "@/lib/scrape";
 import { HistoryView } from "@/components/HistoryView";
 import { KeywordSearchPanel } from "@/components/KeywordSearchPanel";
@@ -31,18 +32,30 @@ interface ScrapeToolProps {
   pendingIntent?: string;
   onPendingConsumed?: () => void;
   onSendCampaign?: (batch: ScrapeCampaignBatch) => void;
+  onSendToVerifier?: (batch: ScrapeCampaignBatch) => void;
 }
 
-function domainKey(value: string) {
-  try {
-    const url = new URL(/^https?:\/\//i.test(value) ? value : `https://${value}`);
-    return url.hostname.toLowerCase().replace(/^www\./, "");
-  } catch {
-    return value.trim().toLowerCase();
-  }
+function BrandedScrapePreloader({ target }: { target: string }) {
+  return (
+    <div className="mb-6 rounded-2xl border border-neutral-200 bg-white p-8 text-center" role="status" aria-live="polite" aria-busy="true">
+      <div className="relative mx-auto mb-4 flex h-16 w-16 items-center justify-center">
+        <div className="absolute inset-0 animate-spin rounded-full border-2 border-primary-100 border-t-primary-600" style={{ animationDuration: "2.2s" }} />
+        <div className="absolute inset-2 animate-pulse rounded-full bg-primary-50" />
+        <BrandMark markClassName="relative h-10 w-10 rounded-xl bg-white p-1 shadow-sm" nameClassName="sr-only" />
+      </div>
+      <div className="mb-2 flex justify-center"><BrandMark markClassName="h-6 w-6" nameClassName="text-sm font-semibold text-neutral-800" /></div>
+      <p className="font-medium text-neutral-700">Starting email scraping...</p>
+      <p className="mt-1 break-all text-sm text-primary-700">{target}</p>
+      <p className="mt-1 text-sm text-neutral-500">The job continues on the server after it is queued.</p>
+    </div>
+  );
 }
 
-export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, onSendCampaign }: ScrapeToolProps) {
+function isInvalidScrapeInput(error: string | null): boolean {
+  return Boolean(error && /enter a domain|valid public domain|valid website url|only public http/i.test(error));
+}
+
+export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, onSendCampaign, onSendToVerifier }: ScrapeToolProps) {
   const { session } = useAuth();
   const [activeTab, setActiveTab] = useState<"single" | "bulk" | "history">("single");
   const [singleDomain, setSingleDomain] = useState("");
@@ -51,6 +64,10 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [queueNotice, setQueueNotice] = useState<string | null>(null);
+  const [queueProgress, setQueueProgress] = useState<{
+    queuedDomains: number;
+    totalDomains: number;
+  } | null>(null);
   const [results, setResults] = useState<DomainResult[] | null>(null);
   const [totalEmails, setTotalEmails] = useState(0);
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
@@ -64,27 +81,18 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
     }
   }, [pendingDomains, pendingIntent, onPendingConsumed]);
 
-  const parseDomains = (): string[] => {
-    const submitted = activeTab === "single"
-      ? [singleDomain]
-      : bulkInput
-        .replace(/(?=https?:\/\/)/gi, "\n")
-        .split(/[\n,;\s]+/);
-    const seen = new Set<string>();
-    return submitted
-      .map((d) => d.trim())
-      .filter((domain) => {
-        if (!domain) return false;
-        const key = domainKey(domain);
-        if (seen.has(key)) return false;
-        seen.add(key);
-        return true;
-      });
-  };
+  const domains = useMemo(() => {
+    if (activeTab === "single") return [singleDomain.trim()].filter(Boolean);
+    if (activeTab !== "bulk") return [];
+    return bulkInput
+      .replace(/(?=https?:\/\/)/gi, "\n")
+      .split(/[\n,;\s]+/)
+      .map((domain) => domain.trim())
+      .filter(Boolean);
+  }, [activeTab, bulkInput, singleDomain]);
 
   const handleScrape = async () => {
-    const domains = parseDomains();
-    if (domains.length === 0 || (domains.length === 1 && !domains[0])) {
+    if (domains.length === 0) {
       setError("Please enter at least one domain.");
       return;
     }
@@ -95,6 +103,11 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
     setTotalEmails(0);
 
     const batchLabel = domains.length > 1 ? `Bulk Domains ${new Date().toISOString()}` : undefined;
+    let queuedDomains = 0;
+    setQueueProgress({
+      queuedDomains,
+      totalDomains: domains.length,
+    });
     try {
       if (!session) throw new Error("Sign in to start a scrape batch.");
       const queued = await scrapeDomains(domains, session.access_token, {
@@ -102,13 +115,30 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
         sourceQuery: batchLabel,
         batchLabel,
       });
+      queuedDomains = queued.total_domains;
+      setQueueProgress({ queuedDomains, totalDomains: domains.length });
+      if (queuedDomains !== domains.length) {
+        throw new Error(`The queue confirmed ${queuedDomains} of ${domains.length} domains. Check history before retrying.`);
+      }
       window.dispatchEvent(new Event("credits-updated"));
       setQueueNotice(
-        `${queued.total_domains} domain${queued.total_domains === 1 ? "" : "s"} queued for server-side processing. You can leave this page; progress and results will appear in history.`,
+        `${queuedDomains.toLocaleString()} domain${queuedDomains === 1 ? "" : "s"} queued as one continuous batch. Progress and results will appear in history.`,
       );
+      setQueueProgress(null);
       setActiveTab("history");
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Could not queue the scrape batch.");
+      const message = err instanceof Error ? err.message : "Could not queue the scrape batch.";
+      if (queuedDomains > 0) {
+        window.dispatchEvent(new Event("credits-updated"));
+        setQueueProgress({ queuedDomains, totalDomains: domains.length });
+        setQueueNotice(
+          `${queuedDomains.toLocaleString()} of ${domains.length.toLocaleString()} domains were confirmed queued. The remaining ${(domains.length - queuedDomains).toLocaleString()} were not confirmed queued.`,
+        );
+        setError(`${message} Check history before retrying; a connection failure may have queued the current batch.`);
+      } else {
+        setQueueProgress(null);
+        setError(message);
+      }
     } finally {
       setLoading(false);
     }
@@ -147,10 +177,11 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
   const successfulDomains = results?.filter((result) => result.status === "completed" && result.emails.length > 0).length ?? 0;
   const noEmailDomains = results?.filter((result) => result.status === "no_emails").length ?? 0;
   const notRelevantDomains = results?.filter((result) => result.status === "not_relevant").length ?? 0;
-  const failedDomains = results?.filter((result) => result.status === "failed").length ?? 0;
+  const invalidDomains = results?.filter((result) => result.status === "failed" && isInvalidScrapeInput(result.error)).length ?? 0;
+  const failedDomains = results?.filter((result) => result.status === "failed" && !isInvalidScrapeInput(result.error)).length ?? 0;
 
   return (
-    <div className="max-w-5xl mx-auto px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
+    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <div className="mb-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <h1 className="text-3xl font-bold">Scrape emails</h1>
@@ -236,17 +267,19 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
               onChange={(e) => { setBulkInput(e.target.value); setAutomaticIntent(""); }}
               placeholder={"Paste domains here, for example:\nexample.com\nanother.org third-company.co"}
               rows={7}
+              disabled={loading}
               className="w-full px-4 py-3 rounded-lg border border-neutral-200 focus:border-primary-500 focus:ring-2 focus:ring-primary-100 outline-none transition-all font-mono text-sm resize-y"
             />
+            <p className="mt-2 text-xs text-neutral-500">Repeated domains are retained and queued as separate entries.</p>
             <div className="flex items-center justify-between mt-3">
               <span className="text-sm text-neutral-400">
-                {parseDomains().length === 0
+                {domains.length === 0
                   ? "Paste domains to begin"
-                  : `${parseDomains().length} unique domain${parseDomains().length !== 1 ? "s" : ""} detected`}
+                  : `${domains.length.toLocaleString()} domain${domains.length !== 1 ? "s" : ""} detected`}
               </span>
               <button
                 onClick={handleScrape}
-                disabled={loading || parseDomains().length === 0}
+                disabled={loading || domains.length === 0}
                 className="flex items-center justify-center gap-2 bg-primary-600 hover:bg-primary-700 disabled:opacity-60 text-white font-medium px-6 py-3 rounded-lg transition-colors"
               >
                 {loading ? (
@@ -277,13 +310,30 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
         </div>
       )}
 
-      {/* Loading state */}
-      {loading && activeTab !== "history" && (
-        <div className="bg-white rounded-2xl border border-neutral-200 p-10 text-center animate-fade-in">
-          <Loader2 size={36} className="animate-spin text-primary-600 mx-auto mb-4" />
-          <p className="font-medium text-neutral-700">Queueing the scrape job on the server...</p>
+      {queueProgress && (
+        <div className="mb-6 rounded-xl border border-primary-200 bg-white px-4 py-3" role="status" aria-live="polite">
+          <div className="mb-2 flex flex-wrap items-center justify-between gap-2 text-sm text-neutral-700">
+            <span>{loading ? "Queueing domains as one batch..." : "Queue confirmation incomplete."}</span>
+            <span>{queueProgress.queuedDomains.toLocaleString()} / {queueProgress.totalDomains.toLocaleString()} domains</span>
+          </div>
+          <div
+            className="h-2 overflow-hidden rounded-full bg-neutral-100"
+            role="progressbar"
+            aria-label="Bulk domains queued"
+            aria-valuenow={queueProgress.queuedDomains}
+            aria-valuemin={0}
+            aria-valuemax={queueProgress.totalDomains}
+          >
+            <div
+              className="h-full rounded-full bg-primary-600 transition-all"
+              style={{ width: `${queueProgress.totalDomains ? (queueProgress.queuedDomains / queueProgress.totalDomains) * 100 : 0}%` }}
+            />
+          </div>
         </div>
       )}
+
+      {/* Loading state */}
+      {loading && activeTab !== "history" && <BrandedScrapePreloader target={activeTab === "single" ? singleDomain.trim() : `${domains.length.toLocaleString()} domains`} />}
 
       {/* Results */}
       {results && !loading && activeTab !== "history" && (
@@ -309,7 +359,13 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
           </div>
 
           <section aria-label="Batch result summary" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-            {[["Successful", successfulDomains, "text-green-700"], ["No emails", noEmailDomains, "text-neutral-700"], ["Not relevant", notRelevantDomains, "text-amber-700"], ["Failed or invalid", failedDomains, "text-red-700"]].map(([label, count, color]) => <div key={label} className="rounded-lg border border-neutral-200 bg-white p-4">
+            {[
+              ["Domains with emails", successfulDomains, "text-green-700"],
+              ["Active — no email found", noEmailDomains + notRelevantDomains, "text-neutral-700"],
+              ["Inactive / unreachable", failedDomains, "text-red-700"],
+              ["Invalid inputs", invalidDomains, "text-neutral-700"],
+              ["Total emails found", totalEmails, "text-primary-700"],
+            ].map(([label, count, color]) => <div key={label} className="rounded-lg border border-neutral-200 bg-white p-4">
               <p className="text-xs text-neutral-500">{label}</p><p className={`mt-1 text-xl font-semibold ${color}`}>{Number(count).toLocaleString()}</p>
             </div>)}
           </section>
@@ -339,8 +395,8 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
                     <span className="block truncate font-medium text-neutral-800">{r.business_name}</span>
                     <span className="block truncate font-mono text-xs text-neutral-500">{r.domain}</span>
                   </span>
-                  <span className={`text-xs font-medium px-2.5 py-1 rounded-full ${r.status === "completed" && r.emails.length > 0 ? "bg-accent-50 text-accent-700" : r.status === "failed" ? "bg-red-50 text-red-600" : r.status === "not_relevant" ? "bg-amber-50 text-amber-700" : "bg-neutral-100 text-neutral-500"}`}>
-                    {r.status === "failed" ? "Failed" : r.status === "not_relevant" ? "Not relevant" : r.status === "no_emails" ? "No emails" : `${r.emails.length} email${r.emails.length !== 1 ? "s" : ""}`}
+                  <span className={`text-xs font-medium px-2.5 py-1 rounded-full ${r.status === "completed" && r.emails.length > 0 ? "bg-accent-50 text-accent-700" : r.status === "failed" ? "bg-red-50 text-red-600" : r.status === "not_relevant" || r.status === "no_emails" ? "bg-neutral-100 text-neutral-600" : "bg-neutral-100 text-neutral-500"}`}>
+                    {r.status === "failed" ? isInvalidScrapeInput(r.error) ? "Invalid domain" : "Inactive / unreachable" : r.status === "not_relevant" || r.status === "no_emails" ? "Active (No email found)" : `${r.emails.length} email${r.emails.length !== 1 ? "s" : ""} found`}
                   </span>
                   <span className="text-xs text-neutral-400 hidden sm:flex items-center gap-1">
                     <FileText size={13} />
@@ -354,16 +410,14 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
                       <p className="text-xs font-medium text-primary-700">{r.category}</p>
                       <p className="mt-1 text-sm text-neutral-600">{r.service_summary}</p>
                     </div>
-                    {r.status === "not_relevant" && r.error ? (
-                      <p className="py-3 text-sm text-amber-700">{r.error}</p>
-                    ) : r.status === "failed" && r.error ? (
+                    {r.status === "failed" && r.error ? (
                       <div className="flex items-center gap-2 text-sm text-red-600 py-3">
                         <AlertCircle size={16} />
                         {r.error}
                       </div>
                     ) : r.emails.length === 0 ? (
                       <p className="text-sm text-neutral-500 py-3">
-                        No emails were found on this domain. We scanned{" "}
+                        Active (No email found). We scanned{" "}
                         {r.pages_scanned} page{r.pages_scanned !== 1 ? "s" : ""}.
                       </p>
                     ) : (
@@ -419,7 +473,7 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
           )}
         </div>
       )}
-      <div className="border-t border-neutral-200 pt-6"><HistoryView sourceType="website" title="Email scraper history" onSendCampaign={onSendCampaign} /></div>
+      <div className="border-t border-neutral-200 pt-6"><HistoryView sourceType="website" title="Email scraper history" onSendCampaign={onSendCampaign} onSendToVerifier={onSendToVerifier} /></div>
     </div>
   );
 }

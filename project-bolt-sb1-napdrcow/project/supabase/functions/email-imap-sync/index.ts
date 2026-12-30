@@ -38,6 +38,29 @@ function messageIds(value: unknown): string[] {
   return (found ?? [value]).map((id) => id.trim()).filter(Boolean);
 }
 
+function htmlAsText(value: string): string {
+  return value
+    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
+    .replace(/<br\b[^>]*>|<\/(p|div|li|tr|h[1-6])>/gi, "\n")
+    .replace(/<[^>]+>/g, " ")
+    .replace(/&#(\d+);/g, (_match, code: string) => {
+      const value = Number(code);
+      return value >= 0 && value <= 0x10ffff ? String.fromCodePoint(value) : "";
+    })
+    .replace(/&#x([0-9a-f]+);/gi, (_match, code: string) => {
+      const value = Number.parseInt(code, 16);
+      return value >= 0 && value <= 0x10ffff ? String.fromCodePoint(value) : "";
+    })
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, "\"")
+    .replace(/&#39;|&apos;/gi, "'")
+    .replace(/[ \t]+\n/g, "\n")
+    .trim();
+}
+
 function createImapClient(config: SmtpConfig): ImapFlow {
   return new ImapFlow({
     host: config.imap_host,
@@ -53,7 +76,7 @@ function createImapClient(config: SmtpConfig): ImapFlow {
   });
 }
 
-async function connectToMailbox(config: SmtpConfig) {
+async function connectToMailbox(config: SmtpConfig, mailboxPath = "INBOX") {
   const candidates: Array<{ port: number; encryption: SmtpConfig["imap_encryption"] }> = [
     { port: config.imap_port, encryption: config.imap_encryption },
     { port: 993, encryption: "ssl" },
@@ -69,9 +92,9 @@ async function connectToMailbox(config: SmtpConfig) {
     let lock: Awaited<ReturnType<typeof client.getMailboxLock>> | null = null;
     try {
       await client.connect();
-      lock = await client.getMailboxLock("INBOX");
+      lock = await client.getMailboxLock(mailboxPath);
       const mailbox = client.mailbox;
-      if (!mailbox) throw new Error("IMAP INBOX could not be opened.");
+      if (!mailbox) throw new Error(`IMAP folder ${mailboxPath} could not be opened.`);
       return { client, lock, mailbox, ...candidate };
     } catch (error) {
       lock?.release();
@@ -97,44 +120,100 @@ async function processMessage(
   supabase: SupabaseClient<any, any, any, any, any>,
   config: SmtpConfig,
   uidValidity: number,
+  mailboxPath: string,
   message: { uid: number; source: Uint8Array },
 ): Promise<void> {
   const parsed = await simpleParser(message.source);
-  const sender = parsed.from?.value?.[0]?.address;
-  if (!sender) return;
-  await storeInboundReply(supabase, config, {
-    senderEmail: sender,
-    subject: parsed.subject ?? "",
-    bodyText: parsed.text ?? "",
-    bodyHtml: typeof parsed.html === "string" ? parsed.html : null,
-    providerMessageId: parsed.messageId?.trim() || `imap:${config.id}:${uidValidity}:${message.uid}`,
-    inReplyTo: messageIds(parsed.inReplyTo),
-    references: messageIds(parsed.references).reverse(),
-  });
+  const sender = parsed.from?.value?.[0]?.address ?? "";
+  const recipientAddresses = (Array.isArray(parsed.to) ? parsed.to : parsed.to ? [parsed.to] : [])
+    .flatMap((addressGroup) => addressGroup.value.map((address) => address.address))
+    .filter((address): address is string => Boolean(address));
+  const fallbackMessageId = mailboxPath.toUpperCase() === "INBOX"
+    ? `imap:${config.id}:${uidValidity}:${message.uid}`
+    : `imap:${config.id}:${encodeURIComponent(mailboxPath)}:${uidValidity}:${message.uid}`;
+  const providerMessageId = parsed.messageId?.trim() || fallbackMessageId;
+  const receivedAt = parsed.date && Number.isFinite(parsed.date.getTime()) ? parsed.date.toISOString() : new Date().toISOString();
+  const bodyText = parsed.text || (typeof parsed.html === "string" ? htmlAsText(parsed.html) : "");
+  const { error: messageError } = await supabase.from("email_imap_messages").upsert({
+    user_id: config.user_id,
+    smtp_config_id: config.id,
+    folder_path: mailboxPath,
+    uid_validity: uidValidity,
+    uid: message.uid,
+    provider_message_id: providerMessageId,
+    sender_email: sender.trim().slice(0, 320),
+    recipient_email: recipientAddresses.join(", ").slice(0, 1000),
+    subject: (parsed.subject ?? "").slice(0, 1000),
+    body_text: bodyText.slice(0, 200000),
+    body_html: typeof parsed.html === "string" ? parsed.html.slice(0, 500000) : null,
+    received_at: receivedAt,
+  }, { onConflict: "smtp_config_id,folder_path,uid_validity,uid", ignoreDuplicates: true });
+  if (messageError) throw new Error(`Could not store IMAP message ${message.uid} from ${mailboxPath}: ${messageError.message}`);
+
+  if (sender) {
+    const stored = await storeInboundReply(supabase, config, {
+      senderEmail: sender,
+      subject: parsed.subject ?? "",
+      bodyText: parsed.text ?? "",
+      bodyHtml: typeof parsed.html === "string" ? parsed.html : null,
+      providerMessageId,
+      inReplyTo: messageIds(parsed.inReplyTo),
+      references: messageIds(parsed.references).reverse(),
+    });
+    if (stored.status === "stored") {
+      const { error: threadError } = await supabase.from("email_imap_messages")
+        .update({ thread_id: stored.threadId })
+        .eq("smtp_config_id", config.id)
+        .eq("folder_path", mailboxPath)
+        .eq("uid_validity", uidValidity)
+        .eq("uid", message.uid);
+      if (threadError) throw new Error(`IMAP message was stored, but its conversation link could not be saved: ${threadError.message}`);
+
+      const { error } = await supabase.from("email_message_events").upsert({
+        thread_id: stored.threadId,
+        user_id: config.user_id,
+        provider_event_id: `imap-folder:${config.id}:${encodeURIComponent(providerMessageId)}`,
+        event_type: "imap_folder",
+        detail: JSON.stringify({ folder: mailboxPath, providerMessageId }),
+        occurred_at: new Date().toISOString(),
+      }, { onConflict: "provider_event_id" });
+      if (error) throw new Error(`Reply was stored, but its IMAP folder could not be recorded: ${error.message}`);
+    }
+  }
 }
 
 async function syncMailbox(
   supabase: SupabaseClient<any, any, any, any, any>,
   config: SmtpConfig,
+  mailboxPath: string,
 ): Promise<number> {
-  const connection = await connectToMailbox(config);
+  const connection = await connectToMailbox(config, mailboxPath);
   const { client, lock, mailbox } = connection;
   try {
     const uidValidity = Number(mailbox.uidValidity);
     const latestUid = Math.max(0, Number(mailbox.uidNext ?? 1) - 1);
     if (!Number.isSafeInteger(uidValidity) || uidValidity < 1) throw new Error("IMAP returned an invalid UIDVALIDITY.");
 
-    const { data: state, error: stateError } = await supabase.from("smtp_imap_sync_state")
-      .select("uid_validity,last_uid")
-      .eq("smtp_config_id", config.id)
-      .maybeSingle();
+    const isInbox = mailboxPath.toUpperCase() === "INBOX";
+    const { data: state, error: stateError } = isInbox
+      ? await supabase.from("smtp_imap_sync_state")
+        .select("uid_validity,last_uid")
+        .eq("smtp_config_id", config.id)
+        .maybeSingle()
+      : await supabase.from("smtp_imap_folder_sync_state")
+        .select("uid_validity,last_uid")
+        .eq("smtp_config_id", config.id)
+        .eq("folder_path", mailboxPath)
+        .maybeSingle();
     if (stateError) throw new Error(`Could not read the IMAP sync cursor: ${stateError.message}`);
 
-    const sameMailbox = state && Number(state.uid_validity) === uidValidity;
+    const previousUidValidity = Number(state?.uid_validity);
+    const previousUid = Number(state?.last_uid);
+    const sameMailbox = Boolean(state) && previousUidValidity === uidValidity;
     const startUid = sameMailbox
-      ? Number(state.last_uid) + 1
+      ? previousUid + 1
       : Math.max(1, latestUid - 99);
-    let lastUid = sameMailbox ? Number(state.last_uid) : startUid - 1;
+    let lastUid = sameMailbox ? previousUid : startUid - 1;
     const endUid = Math.min(latestUid, startUid + 49);
 
     if (startUid <= endUid) {
@@ -142,7 +221,7 @@ async function syncMailbox(
         const uid = Number(message.uid);
         if (!Number.isSafeInteger(uid) || uid <= lastUid) continue;
         if (!message.source) throw new Error(`IMAP message ${uid} has no message source.`);
-        await processMessage(supabase, config, uidValidity, {
+        await processMessage(supabase, config, uidValidity, mailboxPath, {
           uid,
           source: message.source,
         });
@@ -153,18 +232,65 @@ async function syncMailbox(
       lastUid = latestUid;
     }
 
-    const { error: saveStateError } = await supabase.from("smtp_imap_sync_state").upsert({
-      smtp_config_id: config.id,
-      uid_validity: uidValidity,
-      last_uid: lastUid,
-      updated_at: new Date().toISOString(),
-    }, { onConflict: "smtp_config_id" });
-    if (saveStateError) throw new Error(`Could not save the IMAP sync cursor: ${saveStateError.message}`);
-    return Math.max(0, lastUid - (sameMailbox ? Number(state.last_uid) : startUid - 1));
+    if (isInbox) {
+      const { error: saveStateError } = await supabase.from("smtp_imap_sync_state").upsert({
+        smtp_config_id: config.id,
+        uid_validity: uidValidity,
+        last_uid: lastUid,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: "smtp_config_id" });
+      if (saveStateError) throw new Error(`Could not save the IMAP sync cursor: ${saveStateError.message}`);
+    } else {
+      const { error: cursorError } = await supabase.from("smtp_imap_folder_sync_state").upsert({
+        smtp_config_id: config.id,
+        folder_path: mailboxPath,
+        uid_validity: uidValidity,
+        last_uid: lastUid,
+        updated_at: new Date().toISOString(),
+      }, { onConflict: "smtp_config_id,folder_path" });
+      if (cursorError) {
+        throw new Error(`Could not save the ${mailboxPath} IMAP sync cursor: ${cursorError.message}`);
+      }
+    }
+    return Math.max(0, lastUid - (sameMailbox ? previousUid : startUid - 1));
   } finally {
     lock.release();
     try { await client.logout(); } catch { /* ignore connection cleanup */ }
   }
+}
+
+async function syncAccount(
+  supabase: SupabaseClient<any, any, any, any, any>,
+  config: SmtpConfig,
+): Promise<{ messagesChecked: number; folders: Array<{ path: string; specialUse: string | null }>; failures: string[] }> {
+  const connection = await connectToMailbox(config, "INBOX");
+  let folders: Array<{ path: string; specialUse: string | null }>;
+  try {
+    const listed = await connection.client.list();
+    folders = [...new Map([
+      { path: "INBOX", specialUse: "\\Inbox" },
+      ...listed.map((folder) => ({
+        path: folder.path,
+        specialUse: folder.specialUse ?? null,
+      })),
+    ].map((folder) => [folder.path, folder])).values()];
+  } finally {
+    connection.lock.release();
+    try { await connection.client.logout(); } catch { /* ignore connection cleanup */ }
+  }
+
+  let messagesChecked = 0;
+  const failures: string[] = [];
+  for (const folder of folders) {
+    try {
+      messagesChecked += await syncMailbox(supabase, config, folder.path);
+    } catch (error) {
+      const detail = error instanceof Error ? error.message : "Unknown folder sync error.";
+      console.error(`IMAP folder sync failed for SMTP config ${config.id}, folder ${folder.path}:`, detail);
+      failures.push(`${folder.path}: ${detail}`);
+    }
+  }
+  return { messagesChecked, folders, failures };
 }
 
 Deno.serve(async (req: Request) => {
@@ -215,6 +341,49 @@ Deno.serve(async (req: Request) => {
     }
   }
 
+  if (payload.action === "delete_thread" && !isServiceCall) {
+    const accessToken = authorization.replace(/^Bearer\s+/i, "");
+    if (!accessToken || accessToken === authorization) return jsonResponse({ error: "Sign in to delete this conversation." }, 401);
+    const { data: userData, error: userError } = await supabase.auth.getUser(accessToken);
+    if (userError || !userData.user) return jsonResponse({ error: "Your session is no longer valid." }, 401);
+    const threadId = typeof payload.thread_id === "string" ? payload.thread_id : "";
+    if (!threadId) return jsonResponse({ error: "Choose a conversation to delete." }, 400);
+    const { data: thread, error: threadError } = await supabase.from("email_message_threads")
+      .select("id")
+      .eq("id", threadId)
+      .eq("user_id", userData.user.id)
+      .maybeSingle();
+    if (threadError || !thread) return jsonResponse({ error: "Could not find this conversation." }, 404);
+    const { error: markerError } = await supabase.from("email_message_events").upsert({
+      thread_id: threadId,
+      user_id: userData.user.id,
+      provider_event_id: `user-deleted-thread:${threadId}`,
+      event_type: "user_deleted_thread",
+      detail: "Conversation deleted by its owner.",
+      occurred_at: new Date().toISOString(),
+    }, { onConflict: "provider_event_id", ignoreDuplicates: true });
+    if (markerError) return jsonResponse({ error: `Could not delete this conversation: ${markerError.message}` }, 500);
+    return jsonResponse({ success: true });
+  }
+
+  if (payload.action === "delete_message" && !isServiceCall) {
+    const accessToken = authorization.replace(/^Bearer\s+/i, "");
+    if (!accessToken || accessToken === authorization) return jsonResponse({ error: "Sign in to delete this inbox message." }, 401);
+    const { data: userData, error: userError } = await supabase.auth.getUser(accessToken);
+    if (userError || !userData.user) return jsonResponse({ error: "Your session is no longer valid." }, 401);
+    const messageId = typeof payload.message_id === "string" ? payload.message_id : "";
+    if (!messageId) return jsonResponse({ error: "Choose an inbox message to delete." }, 400);
+    const { data: message, error: messageError } = await supabase.from("email_imap_messages")
+      .update({ deleted_at: new Date().toISOString(), updated_at: new Date().toISOString() })
+      .eq("id", messageId)
+      .eq("user_id", userData.user.id)
+      .is("deleted_at", null)
+      .select("id")
+      .maybeSingle();
+    if (messageError || !message) return jsonResponse({ error: messageError?.message ?? "Could not find this inbox message." }, 404);
+    return jsonResponse({ success: true });
+  }
+
   if (payload.action === "sync_account" && !isServiceCall) {
     const accessToken = authorization.replace(/^Bearer\s+/i, "");
     if (!accessToken || accessToken === authorization) return jsonResponse({ error: "Sign in to sync this inbox." }, 401);
@@ -231,8 +400,13 @@ Deno.serve(async (req: Request) => {
     const config = configData as SmtpConfig;
     if (!config.imap_host?.trim()) return jsonResponse({ error: "Configure an IMAP host before syncing replies." }, 400);
     try {
-      const messagesChecked = await syncMailbox(supabase, config);
-      return jsonResponse({ success: true, messages_checked: messagesChecked });
+      const result = await syncAccount(supabase, config);
+      return jsonResponse({
+        success: result.failures.length === 0,
+        messages_checked: result.messagesChecked,
+        folders: result.folders,
+        errors: result.failures,
+      });
     } catch (error) {
       const detail = error instanceof Error ? error.message : "IMAP synchronization failed.";
       return jsonResponse({ error: `Could not sync IMAP replies: ${detail}` }, 502);
@@ -243,25 +417,34 @@ Deno.serve(async (req: Request) => {
     return jsonResponse({ error: "Service authorization is required." }, 401);
   }
 
-  const { data: configs, error: configError } = await supabase.from("smtp_configs")
-    .select("id,user_id,host,port,username,password,from_email,imap_host,imap_port,imap_encryption,imap_username,imap_password")
-    .not("imap_host", "is", null)
-    .limit(50);
-  if (configError) return jsonResponse({ error: "Could not load configured IMAP accounts." }, 500);
-
   let messagesChecked = 0;
   const failures: string[] = [];
-  for (const row of configs ?? []) {
-    const config = row as SmtpConfig;
-    if (!config.imap_host.trim()) continue;
-    try {
-      messagesChecked += await syncMailbox(supabase, config);
-    } catch (error) {
-      const detail = error instanceof Error ? error.message : "Unknown IMAP sync error.";
-      console.error(`IMAP sync failed for SMTP config ${config.id}:`, detail);
-      failures.push(config.id);
+  let accountsChecked = 0;
+  for (let offset = 0; ; offset += 1000) {
+    const { data: configs, error: configError } = await supabase.from("smtp_configs")
+      .select("id,user_id,host,port,username,password,from_email,imap_host,imap_port,imap_encryption,imap_username,imap_password")
+      .not("imap_host", "is", null)
+      .order("created_at", { ascending: true })
+      .range(offset, offset + 999);
+    if (configError) return jsonResponse({ error: "Could not load configured IMAP accounts." }, 500);
+    if (!configs?.length) break;
+
+    for (const row of configs) {
+      const config = row as SmtpConfig;
+      if (!config.imap_host.trim()) continue;
+      accountsChecked += 1;
+      try {
+        const result = await syncAccount(supabase, config);
+        messagesChecked += result.messagesChecked;
+        if (result.failures.length) failures.push(config.id);
+      } catch (error) {
+        const detail = error instanceof Error ? error.message : "Unknown IMAP sync error.";
+        console.error(`IMAP sync failed for SMTP config ${config.id}:`, detail);
+        failures.push(config.id);
+      }
     }
+    if (configs.length < 1000) break;
   }
 
-  return jsonResponse({ success: failures.length === 0, accounts_checked: configs?.length ?? 0, messages_checked: messagesChecked, failed_account_ids: failures });
+  return jsonResponse({ success: failures.length === 0, accounts_checked: accountsChecked, messages_checked: messagesChecked, failed_account_ids: failures });
 });

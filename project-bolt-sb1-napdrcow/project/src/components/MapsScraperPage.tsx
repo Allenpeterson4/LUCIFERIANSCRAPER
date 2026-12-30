@@ -4,6 +4,7 @@ import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { scrapeDomains } from "@/lib/scrape";
 import { HistoryView } from "@/components/HistoryView";
+import { BrandMark } from "@/components/BrandMark";
 import type { CompanyRecord, ScrapeCampaignBatch } from "@/lib/types";
 
 interface PlaceResult extends CompanyRecord {
@@ -100,10 +101,14 @@ export function MapsScraperPage({ onSendCampaign }: { onSendCampaign?: (batch: S
       : `https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&z=12&output=embed`;
 
   return (
-    <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
+    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <header className="mb-7"><p className="text-xs uppercase tracking-wider text-neutral-500 mb-2">Discovery</p><div className="flex flex-wrap items-center justify-between gap-3"><h1 className="text-3xl font-bold">Maps scraper</h1><button onClick={() => setScrapeHistoryOpen((open) => !open)} className="px-3 py-2 border border-neutral-200 rounded-lg text-sm font-medium">{scrapeHistoryOpen ? "Hide Maps history" : "Maps scrape history"}</button></div><p className="text-neutral-600 mt-2">Find local businesses, review their websites, and scrape a selected result.</p></header>
       {error && <div role="alert" className="mb-5 p-4 border border-amber-300 bg-amber-50 rounded-lg text-sm text-amber-950"><p className="font-semibold mb-1">Maps search isn’t configured</p><p>{error}</p><p className="mt-2 text-xs">Configure GOOGLE_MAPS_API_KEY as a Supabase function secret and deploy the discovery-search function.</p></div>}
       {scrapeMessage && <p role="status" className="mb-5 p-3 border border-neutral-200 rounded-lg text-sm">{scrapeMessage}</p>}
+      {scraping && <div role="status" aria-live="polite" className="mb-5 flex items-center gap-3 rounded-xl border border-primary-200 bg-primary-50/60 px-4 py-3">
+        <BrandMark markClassName="h-8 w-8" nameClassName="sr-only" />
+        <div className="min-w-0"><p className="text-sm font-semibold text-neutral-800">NetVantage is starting email scraping</p><p className="truncate text-xs text-primary-700">{places.find((place) => place.id === scraping)?.domain}</p></div>
+      </div>}
 
       <section className="grid gap-5 lg:grid-cols-[minmax(320px,0.78fr)_minmax(0,1.22fr)] lg:items-stretch">
         <div className="min-w-0 space-y-3">

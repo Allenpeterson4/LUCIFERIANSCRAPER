@@ -36,10 +36,92 @@ interface SmtpAttempt {
   created_at: string;
 }
 
+interface SmtpAnalytics {
+  sent: number;
+  delivered: number;
+  failed: number;
+  bounced: number;
+  pending: number;
+  recentAttempts: SmtpAttempt[];
+  rateState: SmtpRateState | null;
+}
+
+interface SmtpPageCache {
+  configs: SmtpSettings[];
+  selectedAnalyticsId: string | null;
+  analytics: Record<string, SmtpAnalytics>;
+}
+
+function smtpCacheKey(userId: string): string {
+  return `netvantage-smtp-page-v1:${userId}`;
+}
+
+function isSmtpSettings(value: unknown): value is SmtpSettings {
+  if (!value || typeof value !== "object") return false;
+  const config = value as Partial<SmtpSettings>;
+  return typeof config.id === "string" &&
+    typeof config.host === "string" &&
+    typeof config.username === "string" &&
+    typeof config.encryption === "string" &&
+    typeof config.from_email === "string" &&
+    typeof config.port === "number" &&
+    typeof config.imap_port === "number" &&
+    typeof config.is_active === "boolean";
+}
+
+function isSmtpAnalytics(value: unknown): value is SmtpAnalytics {
+  if (!value || typeof value !== "object") return false;
+  const analytics = value as Partial<SmtpAnalytics>;
+  const validCounters = ["sent", "delivered", "failed", "bounced", "pending"].every((key) =>
+    typeof analytics[key as keyof SmtpAnalytics] === "number"
+  );
+  const validAttempts = Array.isArray(analytics.recentAttempts) && analytics.recentAttempts.every((attempt) =>
+    Boolean(attempt) &&
+    typeof attempt.id === "number" &&
+    typeof attempt.recipient === "string" &&
+    typeof attempt.outcome === "string" &&
+    typeof attempt.created_at === "string"
+  );
+  const rate = analytics.rateState;
+  const validRate = rate === null || Boolean(rate && typeof rate === "object" &&
+    typeof rate.messages_per_minute === "number" &&
+    typeof rate.attempts_this_minute === "number");
+  return validCounters && validAttempts && validRate;
+}
+
+function readSmtpCache(userId: string | undefined): SmtpPageCache | null {
+  if (!userId) return null;
+  try {
+    const raw = localStorage.getItem(smtpCacheKey(userId));
+    if (!raw) return null;
+    const value: unknown = JSON.parse(raw);
+    if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+    const cache = value as Partial<SmtpPageCache>;
+    const analytics: Record<string, SmtpAnalytics> = {};
+    if (cache.analytics && typeof cache.analytics === "object" && !Array.isArray(cache.analytics)) {
+      for (const [id, item] of Object.entries(cache.analytics)) {
+        if (isSmtpAnalytics(item)) analytics[id] = item;
+      }
+    }
+    return {
+      configs: Array.isArray(cache.configs) ? cache.configs.filter(isSmtpSettings) : [],
+      selectedAnalyticsId: typeof cache.selectedAnalyticsId === "string" ? cache.selectedAnalyticsId : null,
+      analytics,
+    };
+  } catch {
+    return null;
+  }
+}
+
 export function SmtpSettingsPage() {
   const { session, user } = useAuth();
-  const [configs, setConfigs] = useState<SmtpSettings[]>([]);
-  const [config, setConfig] = useState<SmtpSettings | null>(null);
+  const [configs, setConfigs] = useState<SmtpSettings[]>(() => readSmtpCache(user?.id)?.configs ?? []);
+  const [config, setConfig] = useState<SmtpSettings | null>(() => {
+    const cached = readSmtpCache(user?.id)?.configs ?? [];
+    return cached.find((item) => item.is_active) ?? cached[0] ?? null;
+  });
+  const [selectedAnalyticsId, setSelectedAnalyticsId] = useState<string | null>(() => readSmtpCache(user?.id)?.selectedAnalyticsId ?? null);
+  const [analyticsByAccount, setAnalyticsByAccount] = useState<Record<string, SmtpAnalytics>>(() => readSmtpCache(user?.id)?.analytics ?? {});
   const [configureOpen, setConfigureOpen] = useState(false);
   const [host, setHost] = useState("");
   const [port, setPort] = useState(587);
@@ -54,30 +136,66 @@ export function SmtpSettingsPage() {
   const [imapUsername, setImapUsername] = useState("");
   const [imapPassword, setImapPassword] = useState("");
   const [inboundWebhookToken, setInboundWebhookToken] = useState("");
-  const [loading, setLoading] = useState(true);
+  const [loading, setLoading] = useState(() => (readSmtpCache(user?.id)?.configs.length ?? 0) === 0);
   const [saving, setSaving] = useState(false);
   const [savingImap, setSavingImap] = useState(false);
   const [testing, setTesting] = useState(false);
   const [testingImap, setTestingImap] = useState(false);
-  const [rateState, setRateState] = useState<SmtpRateState | null>(null);
-  const [recentAttempts, setRecentAttempts] = useState<SmtpAttempt[]>([]);
   const [statusLoading, setStatusLoading] = useState(false);
   const [feedback, setFeedback] = useState<{ success: boolean; message: string } | null>(null);
 
   const loadAdaptiveStatus = useCallback(async (smtpConfigId: string) => {
     setStatusLoading(true);
-    const [stateResult, attemptsResult] = await Promise.all([
+    const [stateResult, attemptsResult, sentResult, failedResult, deliveredResult, bouncedResult, pendingResult] = await Promise.all([
       supabase.from("smtp_provider_rate_state")
         .select("messages_per_minute,attempts_this_minute,minute_started_at,paused_until,last_provider_response")
         .eq("smtp_config_id", smtpConfigId).maybeSingle(),
       supabase.from("smtp_dispatch_attempts")
         .select("id,recipient,outcome,provider_response,created_at")
-        .eq("smtp_config_id", smtpConfigId).order("created_at", { ascending: false }).limit(8),
+        .eq("smtp_config_id", smtpConfigId).order("created_at", { ascending: false }).limit(20),
+      supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).eq("outcome", "sent"),
+      supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).eq("outcome", "failed"),
+      supabase.from("email_message_threads").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).in("status", ["delivered", "replied"]),
+      supabase.from("smtp_bounce_entries").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId),
+      supabase.from("campaign_queue").select("recipients,total_sent,total_failed").eq("smtp_config_id", smtpConfigId).in("status", ["queued", "sending"]),
     ]);
-    setRateState(stateResult.data as SmtpRateState | null);
-    setRecentAttempts((attemptsResult.data as SmtpAttempt[]) ?? []);
+    const error = stateResult.error ?? attemptsResult.error ?? sentResult.error ?? failedResult.error ?? deliveredResult.error ?? bouncedResult.error ?? pendingResult.error;
+    if (error) {
+      setStatusLoading(false);
+      setFeedback({ success: false, message: `Could not load SMTP analytics: ${error.message}` });
+      return;
+    }
+    const attempts = (attemptsResult.data as SmtpAttempt[]) ?? [];
+    const metrics: SmtpAnalytics = {
+      sent: sentResult.count ?? 0,
+      delivered: deliveredResult.count ?? 0,
+      failed: failedResult.count ?? 0,
+      bounced: bouncedResult.count ?? 0,
+      pending: (pendingResult.data ?? []).reduce((total, campaign) =>
+        total + Math.max(0, campaign.recipients.length - campaign.total_sent - campaign.total_failed), 0),
+      recentAttempts: attempts,
+      rateState: stateResult.data as SmtpRateState | null,
+    };
+    setAnalyticsByAccount((current) => ({ ...current, [smtpConfigId]: metrics }));
     setStatusLoading(false);
   }, []);
+
+  useEffect(() => {
+    if (!user?.id) return;
+    try {
+      const cache: SmtpPageCache = {
+        configs: configs.map((item) => ({ ...item, inbound_webhook_token: null })),
+        selectedAnalyticsId,
+        analytics: analyticsByAccount,
+      };
+      localStorage.setItem(smtpCacheKey(user.id), JSON.stringify(cache));
+    } catch (error) {
+      setFeedback({
+        success: false,
+        message: error instanceof Error ? `Could not save the SMTP page's local cache: ${error.message}` : "Could not save the SMTP page's local cache.",
+      });
+    }
+  }, [analyticsByAccount, configs, selectedAnalyticsId, user?.id]);
 
   const applyConfig = useCallback((saved: SmtpSettings | null) => {
     if (!saved) {
@@ -111,26 +229,43 @@ export function SmtpSettingsPage() {
     setImapPassword("");
     setInboundWebhookToken(saved.inbound_webhook_token ?? "");
     setPassword("");
-    void loadAdaptiveStatus(saved.id);
-  }, [loadAdaptiveStatus]);
+  }, []);
 
   useEffect(() => {
     let active = true;
     const load = async () => {
-      const { data, error } = await supabase.from("smtp_configs")
-        .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,is_active")
-        .order("created_at", { ascending: true });
+      const savedConfigs: SmtpSettings[] = [];
+      for (let offset = 0; ; offset += 1000) {
+        const { data, error } = await supabase.from("smtp_configs")
+          .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,is_active")
+          .order("created_at", { ascending: true })
+          .range(offset, offset + 999);
+        if (!active) return;
+        if (error) {
+          setFeedback({ success: false, message: `Could not load saved SMTP accounts: ${error.message}` });
+          setLoading(false);
+          return;
+        }
+        savedConfigs.push(...((data as SmtpSettings[] | null) ?? []));
+        if ((data ?? []).length < 1000) break;
+      }
       if (!active) return;
-      const savedConfigs = (data as SmtpSettings[]) ?? [];
       setConfigs(savedConfigs);
       const saved = savedConfigs.find((item) => item.is_active) ?? savedConfigs[0] ?? null;
       if (saved) applyConfig(saved);
-      if (error) setFeedback({ success: false, message: error.message });
+      else applyConfig(null);
+      setSelectedAnalyticsId((current) => savedConfigs.some((item) => item.id === current) ? current : saved?.id ?? null);
       setLoading(false);
     };
     void load();
     return () => { active = false; };
   }, [applyConfig]);
+
+  useEffect(() => {
+    if (selectedAnalyticsId && configs.some((item) => item.id === selectedAnalyticsId)) {
+      void loadAdaptiveStatus(selectedAnalyticsId);
+    }
+  }, [configs, loadAdaptiveStatus, selectedAnalyticsId]);
 
   const saveSmtpSettings = async () => {
     setFeedback(null);
@@ -169,6 +304,7 @@ export function SmtpSettingsPage() {
           activeConfig,
         ]);
         setConfig(activeConfig);
+        setSelectedAnalyticsId(savedId);
       }
       setPassword("");
       setFeedback({ success: true, message: isEdit ? "SMTP settings updated." : "SMTP account saved. Save IMAP settings separately when ready." });
@@ -262,7 +398,8 @@ export function SmtpSettingsPage() {
       setFeedback({ success: false, message: "Keep at least one SMTP account saved." });
       return;
     }
-    const { error } = await supabase.from("smtp_configs").delete().eq("id", id);
+    const deletedWasActive = configs.some((item) => item.id === id && item.is_active);
+    const { error } = await supabase.from("smtp_configs").delete().eq("id", id).eq("user_id", user?.id ?? "");
     if (error) {
       setFeedback({ success: false, message: error.message });
       return;
@@ -270,7 +407,24 @@ export function SmtpSettingsPage() {
     const remaining = configs.filter((item) => item.id !== id);
     setConfigs(remaining);
     const next = remaining.find((item) => item.is_active) ?? remaining[0] ?? null;
-    setFeedback({ success: true, message: "SMTP account deleted." });
+    if (deletedWasActive && next) {
+      const { error: activeError } = await supabase.from("smtp_configs")
+        .update({ is_active: true })
+        .eq("id", next.id)
+        .eq("user_id", user?.id ?? "");
+      if (activeError) {
+        setFeedback({ success: false, message: `SMTP account was deleted, but the next account could not be activated: ${activeError.message}` });
+      } else {
+        setConfigs((current) => current.map((item) => ({ ...item, is_active: item.id === next.id })));
+        setFeedback({ success: true, message: "SMTP account deleted; the next saved account is now active." });
+      }
+    } else {
+      setFeedback({ success: true, message: "SMTP account deleted." });
+    }
+    if (selectedAnalyticsId === id) {
+      setSelectedAnalyticsId(next?.id ?? null);
+      if (!next) setAnalyticsByAccount({});
+    }
     applyConfig(next);
   };
 
@@ -303,8 +457,13 @@ export function SmtpSettingsPage() {
     setInboundWebhookToken(Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(""));
   };
 
+  const selectedAnalytics = selectedAnalyticsId ? analyticsByAccount[selectedAnalyticsId] : null;
+  const selectedAnalyticsConfig = configs.find((item) => item.id === selectedAnalyticsId) ?? null;
+  const rateState = selectedAnalytics?.rateState ?? null;
+  const recentAttempts = selectedAnalytics?.recentAttempts ?? [];
+
   return (
-    <div className="max-w-3xl mx-auto px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
+    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <header className="mb-8">
         <p className="text-xs uppercase tracking-wider text-neutral-500 mb-2">Delivery settings</p>
         <h1 className="text-3xl font-bold mb-2">SMTP configuration</h1>
@@ -316,17 +475,19 @@ export function SmtpSettingsPage() {
       </div>}
       <section className="border border-neutral-200 bg-white rounded-lg overflow-hidden">
         <header className="flex flex-wrap items-center justify-between gap-3 p-5 border-b border-neutral-200">
-          <div className="flex items-center gap-3"><div className="p-2 rounded-lg bg-neutral-100"><Server size={19} /></div><div><h2 className="font-semibold">Saved SMTP accounts</h2><p className="text-xs text-neutral-500">Choose the account used by new campaigns.</p></div></div>
+          <div className="flex items-center gap-3"><div className="p-2 rounded-lg bg-neutral-100"><Server size={19} /></div><div><h2 className="font-semibold">Saved SMTP accounts</h2><p className="text-xs text-neutral-500">Select a card to view its sending analytics; use the active control to choose the account for new campaigns.</p></div></div>
           <button onClick={configureNewAccount} className="inline-flex items-center gap-2 px-3 py-2 bg-primary-600 text-white rounded-lg text-sm font-medium"><Plus size={16} />Add SMTP account</button>
         </header>
-        {loading ? <div className="flex items-center gap-2 p-8 text-neutral-500"><Loader2 className="animate-spin" size={18} />Loading accounts</div> : configs.length === 0 ? <div className="p-8 text-center"><p className="text-sm text-neutral-600">No SMTP accounts saved yet.</p><button onClick={configureNewAccount} className="mt-3 inline-flex items-center gap-2 px-3 py-2 border border-neutral-200 rounded-lg text-sm font-medium"><Plus size={15} />Configure your first account</button></div> : <div className="divide-y divide-neutral-100">
-          {configs.map((item) => <article key={item.id} className="flex flex-wrap items-center justify-between gap-3 p-4">
-            <button type="button" onClick={() => { void selectConfig(item.id); }} aria-pressed={item.is_active} className="min-w-0 flex-1 text-left">
+        {configs.length === 0 ? loading ? <div className="flex items-center gap-2 p-8 text-neutral-500"><Loader2 className="animate-spin" size={18} />Loading accounts</div> : <div className="p-8 text-center"><p className="text-sm text-neutral-600">No SMTP accounts saved yet.</p><button onClick={configureNewAccount} className="mt-3 inline-flex items-center gap-2 px-3 py-2 border border-neutral-200 rounded-lg text-sm font-medium"><Plus size={15} />Configure your first account</button></div> : <div className="divide-y divide-neutral-100">
+          {configs.map((item) => <article key={item.id} className={`flex flex-wrap items-center justify-between gap-3 p-4 transition-colors ${selectedAnalyticsId === item.id ? "bg-primary-50/60" : ""}`}>
+            <button type="button" onClick={() => setSelectedAnalyticsId(item.id)} aria-pressed={selectedAnalyticsId === item.id} className="min-w-0 flex-1 text-left">
               <span className="block truncate text-sm font-medium text-neutral-800">{item.from_name || item.from_email}</span>
               <span className="mt-1 block truncate text-xs text-neutral-500">{item.host} · {item.from_email}</span>
+              <span className="mt-1 block text-xs font-medium text-primary-700">{selectedAnalyticsId === item.id ? "Viewing account analytics" : "View account analytics"}</span>
             </button>
             <div className="flex shrink-0 items-center gap-2">
               <span className={`rounded-full px-2 py-1 text-[10px] font-medium ${item.is_active ? "bg-green-100 text-green-700" : "bg-neutral-100 text-neutral-500"}`}>{item.is_active ? "Active" : "Saved"}</span>
+              {!item.is_active && <button type="button" onClick={() => void selectConfig(item.id)} className="rounded border border-neutral-200 px-2.5 py-1.5 text-xs font-medium hover:border-primary-300">Use for sending</button>}
               <button onClick={() => editConfig(item)} className="p-2 rounded text-neutral-500 hover:text-primary-700" aria-label={`Edit ${item.from_email}`} title="Edit SMTP account"><Edit2 size={15} /></button>
               <button onClick={() => void removeConfig(item.id)} className="p-2 rounded text-neutral-500 hover:text-red-700" aria-label={`Delete ${item.from_email}`} title="Delete SMTP account"><Trash2 size={15} /></button>
             </div>
@@ -362,7 +523,7 @@ export function SmtpSettingsPage() {
             </div>
             <div className="sm:col-span-2 rounded-lg border border-neutral-200 p-4">
               <h4 className="text-sm font-semibold">Internal reply inbox (IMAP)</h4>
-              <p className="mt-1 text-xs text-neutral-500">Configure the inbox that receives replies. NetVantage checks its INBOX every five minutes and matches replies to conversations. The connection automatically tries SSL/993 and STARTTLS/143. Username and password default to the SMTP account credentials if left blank.</p>
+              <p className="mt-1 text-xs text-neutral-500">Configure the inbox that receives replies. NetVantage checks this account and its available folders about every 10 seconds while the application is open and visible, backing off after errors. Scheduled server sync remains available when the browser is closed. The connection automatically tries SSL/993 and STARTTLS/143. Username and password default to the SMTP account credentials if left blank.</p>
               <div className="mt-3 grid gap-3 sm:grid-cols-2">
                 <label className="text-sm font-medium">IMAP host<input value={imapHost} onChange={(event) => setImapHost(event.target.value)} placeholder="mail.example.com" autoComplete="off" className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
                 <label className="text-sm font-medium">IMAP port<input type="number" min={1} max={65535} value={imapPort} onChange={(event) => setImapPort(Number(event.target.value))} className="mt-1.5 w-full rounded-lg border border-neutral-200 px-3 py-2.5 text-sm" /></label>
@@ -399,14 +560,25 @@ export function SmtpSettingsPage() {
           </div>
         </div>}
       </section>
-      {config && <section className="mt-6 border border-neutral-200 bg-white rounded-lg">
+      {selectedAnalyticsConfig && <section className="mt-6 border border-neutral-200 bg-white rounded-lg">
         <header className="p-5 border-b border-neutral-200 flex items-center justify-between gap-3">
-          <h2 className="font-semibold flex items-center gap-2"><Activity size={17} />Adaptive delivery status</h2>
-          <button onClick={() => void loadAdaptiveStatus(config.id)} disabled={statusLoading} title="Refresh delivery status" aria-label="Refresh delivery status" className="p-2 border border-neutral-200 rounded-lg disabled:opacity-50">
+          <div><h2 className="font-semibold flex items-center gap-2"><Activity size={17} />Sending analytics · {selectedAnalyticsConfig.from_name || selectedAnalyticsConfig.from_email}</h2><p className="mt-1 text-xs text-neutral-500">Statistics and delivery attempts are scoped to this SMTP account.</p></div>
+          <button onClick={() => void loadAdaptiveStatus(selectedAnalyticsConfig.id)} disabled={statusLoading} title="Refresh delivery status" aria-label="Refresh delivery status" className="p-2 border border-neutral-200 rounded-lg disabled:opacity-50">
             {statusLoading ? <Loader2 className="animate-spin" size={16} /> : <RefreshCw size={16} />}
           </button>
         </header>
-        <div className="grid sm:grid-cols-2 gap-3 p-5">
+        <div className="grid grid-cols-2 gap-3 p-5 sm:grid-cols-3 xl:grid-cols-5">
+          {[
+            ["Sent", selectedAnalytics?.sent ?? 0, "text-primary-700"],
+            ["Delivered", selectedAnalytics?.delivered ?? 0, "text-green-700"],
+            ["Failed", selectedAnalytics?.failed ?? 0, "text-red-700"],
+            ["Bounced", selectedAnalytics?.bounced ?? 0, "text-red-700"],
+            ["Pending", selectedAnalytics?.pending ?? 0, "text-amber-700"],
+          ].map(([label, value, color]) => <div key={label} className="border border-neutral-200 rounded-lg p-4">
+            <p className="text-xs text-neutral-500">{label}</p><p className={`mt-1 text-2xl font-semibold ${color}`}>{Number(value).toLocaleString()}</p>
+          </div>)}
+        </div>
+        <div className="grid sm:grid-cols-2 gap-3 px-5 pb-5">
           <div className="border border-neutral-200 rounded-lg p-4">
             <p className="text-xs text-neutral-500">Adaptive send rate</p>
             <p className="mt-1 text-lg font-semibold">{rateState ? `${rateState.messages_per_minute} messages/minute` : "Initial rate: 1 message/minute"}</p>
@@ -421,7 +593,7 @@ export function SmtpSettingsPage() {
           </div>
         </div>
         <div className="border-t border-neutral-200">
-          <h3 className="px-5 py-3 text-sm font-medium">Recent delivery attempts</h3>
+          <h3 className="px-5 py-3 text-sm font-medium">Recent delivery attempts · {selectedAnalyticsConfig.from_email}</h3>
           {recentAttempts.length ? <div className="divide-y divide-neutral-100">{recentAttempts.map((attempt) => <article key={attempt.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="min-w-0 truncate font-mono text-xs">{attempt.recipient}</span>
             <span className={`text-xs font-medium ${attempt.outcome === "sent" ? "text-green-700" : attempt.outcome === "throttled" ? "text-amber-700" : "text-red-700"}`}>{attempt.outcome}</span>

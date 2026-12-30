@@ -19,7 +19,14 @@ globalThis.addEventListener("fetch", (event) => {
   event.respondWith(
     fetch(event.request)
       .then((response) => {
-        if (response.ok) void globalThis.caches.open(cacheName).then((cache) => cache.put("/", response.clone()));
+        if (response.ok) {
+          const cachedResponse = response.clone();
+          event.waitUntil(
+            globalThis.caches.open(cacheName)
+              .then((cache) => cache.put("/", cachedResponse))
+              .catch((error) => console.warn("Could not cache the app shell for offline use.", error)),
+          );
+        }
         return response;
       })
       .catch(() => globalThis.caches.match("/")),
