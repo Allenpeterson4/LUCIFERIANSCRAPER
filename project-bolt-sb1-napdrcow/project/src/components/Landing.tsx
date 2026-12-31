@@ -76,7 +76,7 @@ export function Landing({ onNavigate }: LandingProps) {
               >
                 Learn how it works
               </button>
-              {!isInstalled && <button onClick={() => void handleInstall()} className="inline-flex items-center gap-2 rounded-xl border border-primary-200 bg-primary-50 px-6 py-3.5 font-medium text-primary-700 transition-colors hover:bg-primary-100"><Download size={18} />Install App</button>}
+              {!isInstalled && <button onClick={() => void handleInstall()} className="install-app-button inline-flex items-center gap-2 rounded-xl px-6 py-3.5 font-medium transition-colors"><Download size={18} />Install App</button>}
             </div>
             {installHint && <p role="status" className="mt-3 text-xs text-neutral-500">Use your browser’s Install app or Add to Home Screen menu.</p>}
           </div>
@@ -285,7 +285,7 @@ export function Landing({ onNavigate }: LandingProps) {
       {/* Footer */}
       <footer className="border-t border-neutral-200 bg-white">
         <div className="w-full px-4 sm:px-6 lg:px-8 py-10 flex flex-col sm:flex-row items-center justify-between gap-4">
-          <BrandMark markClassName="h-8 w-8" nameClassName="font-bold" />
+          <BrandMark markClassName="h-28 w-28 p-2" />
           <p className="text-sm text-neutral-400">
             Intelligent email scraping platform. Use responsibly and in compliance with
             applicable laws.

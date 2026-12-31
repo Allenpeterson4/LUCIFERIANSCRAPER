@@ -1,4 +1,5 @@
 import type { SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
+import { cleanReplyContent } from "../../../src/lib/email-reply-content.ts";
 import { sendReplyAlert } from "./send-reply-alert.ts";
 
 export interface InboundReplyConfig {
@@ -12,6 +13,14 @@ export interface InboundEmail {
   subject: string;
   bodyText: string;
   bodyHtml: string | null;
+  attachments?: Array<{
+    name: string;
+    contentType: string;
+    size: number;
+    inline: boolean;
+    storagePath: string;
+    contentId?: string;
+  }>;
   providerMessageId: string;
   inReplyTo: string[];
   references: string[];
@@ -32,6 +41,7 @@ export async function storeInboundReply(
   config: InboundReplyConfig,
   email: InboundEmail,
 ): Promise<InboundReplyResult> {
+  email = cleanReplyContent(email);
   const candidateIds = [...new Set([...email.inReplyTo, ...email.references])];
   if (candidateIds.length === 0) return { status: "unmatched" };
 
@@ -99,6 +109,7 @@ export async function storeInboundReply(
       subject: email.subject.trim().slice(0, 200) || String(thread.subject ?? ""),
       body_text: email.bodyText.slice(0, 20000),
       body_html: email.bodyHtml?.slice(0, 50000) ?? null,
+      attachments: email.attachments ?? [],
       provider_message_id: providerMessageId,
       created_at: receivedAt,
     }).select("id,thread_id,notification_sent_at,created_at,sender_email,subject,body_text").single();

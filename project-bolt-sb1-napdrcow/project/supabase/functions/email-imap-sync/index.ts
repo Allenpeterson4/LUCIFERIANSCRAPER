@@ -1,6 +1,7 @@
 import { createClient, type SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
 import { ImapFlow } from "npm:imapflow@1.2.10";
 import { simpleParser } from "npm:mailparser@3.9.0";
+import { cleanReplyContent } from "../../../src/lib/email-reply-content.ts";
 import { storeInboundReply } from "../_shared/inbound-reply.ts";
 
 interface SmtpConfig {
@@ -59,6 +60,23 @@ function htmlAsText(value: string): string {
     .replace(/&#39;|&apos;/gi, "'")
     .replace(/[ \t]+\n/g, "\n")
     .trim();
+}
+
+function stripAttachmentPlaceholders(body: string, filenames: string[]): string {
+  return filenames.reduce((text, filename) => {
+    const escaped = filename.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    return text
+      .replace(new RegExp(`\\[(?:image|attachment)(?:\\s*:\\s*|\\s+)${escaped}\\]`, "gi"), "")
+      .replace(new RegExp(`\\[${escaped}\\]`, "gi"), "");
+  }, body).replace(/\n{3,}/g, "\n\n").trim();
+}
+
+function safeAttachmentName(value: string | undefined, index: number): string {
+  return (value ?? `attachment-${index + 1}`)
+    .replace(/[\\/:*?"<>|]/g, "_")
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 120) || `attachment-${index + 1}`;
 }
 
 function createImapClient(config: SmtpConfig): ImapFlow {
@@ -133,7 +151,48 @@ async function processMessage(
     : `imap:${config.id}:${encodeURIComponent(mailboxPath)}:${uidValidity}:${message.uid}`;
   const providerMessageId = parsed.messageId?.trim() || fallbackMessageId;
   const receivedAt = parsed.date && Number.isFinite(parsed.date.getTime()) ? parsed.date.toISOString() : new Date().toISOString();
-  const bodyText = parsed.text || (typeof parsed.html === "string" ? htmlAsText(parsed.html) : "");
+  const attachmentNames = (parsed.attachments ?? []).map((attachment, index) => safeAttachmentName(attachment.filename, index));
+  const cleanedBody = cleanReplyContent({
+    bodyText: stripAttachmentPlaceholders(parsed.text || (typeof parsed.html === "string" ? htmlAsText(parsed.html) : ""), attachmentNames),
+    bodyHtml: typeof parsed.html === "string" ? parsed.html : null,
+  });
+  const bodyText = cleanedBody.bodyText;
+  const supportedTypes = new Set([
+    "image/jpeg", "image/png", "image/gif", "image/webp",
+    "application/pdf", "text/plain", "text/csv", "application/msword",
+    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+  ]);
+  const attachmentMetadata: Array<{
+    name: string;
+    contentType: string;
+    size: number;
+    inline: boolean;
+    storagePath: string;
+    contentId?: string;
+  }> = [];
+  let totalAttachmentBytes = 0;
+  for (const [index, attachment] of (parsed.attachments ?? []).entries()) {
+    const contentType = attachment.contentType.toLowerCase();
+    const size = attachment.content.byteLength;
+    if (!supportedTypes.has(contentType) || size === 0 || size > 4 * 1024 * 1024 || totalAttachmentBytes + size > 6 * 1024 * 1024) continue;
+    totalAttachmentBytes += size;
+    const storagePath = `${config.user_id}/imap/${config.id}/${encodeURIComponent(mailboxPath)}/${uidValidity}-${message.uid}/${index}`;
+    const { error: uploadError } = await supabase.storage.from("message-attachments").upload(
+      storagePath,
+      attachment.content,
+      { contentType, upsert: true },
+    );
+    if (uploadError) throw new Error(`Could not store inbox attachment ${attachmentNames[index]}: ${uploadError.message}`);
+    attachmentMetadata.push({
+      name: attachmentNames[index],
+      contentType,
+      size,
+      inline: Boolean(attachment.related || attachment.contentId),
+      storagePath,
+      ...(attachment.contentId ? { contentId: attachment.contentId } : {}),
+    });
+  }
   const { error: messageError } = await supabase.from("email_imap_messages").upsert({
     user_id: config.user_id,
     smtp_config_id: config.id,
@@ -145,7 +204,8 @@ async function processMessage(
     recipient_email: recipientAddresses.join(", ").slice(0, 1000),
     subject: (parsed.subject ?? "").slice(0, 1000),
     body_text: bodyText.slice(0, 200000),
-    body_html: typeof parsed.html === "string" ? parsed.html.slice(0, 500000) : null,
+    body_html: cleanedBody.bodyHtml?.slice(0, 500000) ?? null,
+    attachments: attachmentMetadata,
     received_at: receivedAt,
   }, { onConflict: "smtp_config_id,folder_path,uid_validity,uid", ignoreDuplicates: true });
   if (messageError) throw new Error(`Could not store IMAP message ${message.uid} from ${mailboxPath}: ${messageError.message}`);
@@ -154,8 +214,9 @@ async function processMessage(
     const stored = await storeInboundReply(supabase, config, {
       senderEmail: sender,
       subject: parsed.subject ?? "",
-      bodyText: parsed.text ?? "",
-      bodyHtml: typeof parsed.html === "string" ? parsed.html : null,
+      bodyText,
+      bodyHtml: cleanedBody.bodyHtml,
+      attachments: attachmentMetadata,
       providerMessageId,
       inReplyTo: messageIds(parsed.inReplyTo),
       references: messageIds(parsed.references).reverse(),

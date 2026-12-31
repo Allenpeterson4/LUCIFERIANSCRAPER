@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { ExternalLink, Loader2, Search } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { useAuth } from "@/lib/auth";
 
 interface SearchResult {
@@ -70,7 +71,7 @@ export function SearchEnginePage() {
         <button disabled={loading || !query.trim()} className="inline-flex items-center gap-2 px-4 py-2.5 bg-primary-600 text-white rounded-md text-sm font-medium disabled:opacity-50">{loading ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}Search</button>
       </form>
       {error && <div role="alert" className="mt-5 p-4 border border-amber-300 bg-amber-50 rounded-lg text-sm text-amber-950"><p className="font-semibold mb-1">Search isn’t configured</p><p>{error}</p><p className="mt-2 text-xs">Configure GOOGLE_CSE_API_KEY and GOOGLE_CSE_ID as Supabase function secrets, then deploy the discovery-search function.</p></div>}
-      {loading && <div className="py-16 text-center text-neutral-500"><Loader2 className="animate-spin mx-auto mb-2" size={22} />Searching the web</div>}
+      {loading && <NetvantagePreloader statusText="Searching the web..." />}
       {!loading && searched && !error && results.length === 0 && <p className="py-12 text-center text-neutral-500">No results found.</p>}
       {!loading && results.length > 0 && <section className="mt-6 border-t border-neutral-200">
         <p className="py-3 text-sm text-neutral-500">{results.length} results</p>

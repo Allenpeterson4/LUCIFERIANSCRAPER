@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { Eye, EyeOff, Loader2, ArrowLeft } from "lucide-react";
+import { Eye, EyeOff, ArrowLeft } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
 import type { View } from "@/components/Header";
@@ -50,7 +50,7 @@ export function SignupPage({ onNavigate }: { onNavigate: (v: View) => void }) {
       <div className="flex-1 flex items-center justify-center px-4 py-12">
         <div className="w-full max-w-md animate-fade-up">
           <div className="bg-white rounded-2xl shadow-xl border border-neutral-200 p-8">
-            <div className="mb-6"><BrandMark markClassName="h-10 w-10" /></div>
+            <div className="mb-6"><BrandMark markClassName="h-28 w-28 p-2" /></div>
             <h1 className="text-2xl font-bold mb-1">Create your account</h1>
             <p className="text-neutral-500 text-sm mb-6">
               Start extracting emails from any domain in seconds. Your scraping
@@ -117,7 +117,6 @@ export function SignupPage({ onNavigate }: { onNavigate: (v: View) => void }) {
                 disabled={loading || !allowSignups}
                 className="w-full bg-primary-600 hover:bg-primary-700 disabled:opacity-60 text-white font-medium py-2.5 rounded-lg transition-colors flex items-center justify-center gap-2"
               >
-                {loading && <Loader2 size={18} className="animate-spin" />}
                 {allowSignups ? "Create account" : "Registration unavailable"}
               </button>
             </form>
@@ -133,7 +132,7 @@ export function SignupPage({ onNavigate }: { onNavigate: (v: View) => void }) {
           </div>
         </div>
       </div>
-      {loading && <LoadingScreen overlay message="Creating your secure account" />}
+      {loading && <LoadingScreen message="Creating your secure account" />}
     </div>
   );
 }

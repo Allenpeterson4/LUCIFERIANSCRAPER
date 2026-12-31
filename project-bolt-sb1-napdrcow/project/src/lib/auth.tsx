@@ -39,30 +39,9 @@ export function AuthProvider({ children }: { children: ReactNode }) {
       setLoading(false);
     }, SESSION_INITIALIZATION_TIMEOUT_MS);
 
-    void supabase.auth.getSession()
-      .then(({ data, error }) => {
-        if (!active) return;
-        if (error) throw error;
-        setSession(data.session);
-        setUser(data.session?.user ?? null);
-        setInitializationError(null);
-      })
-      .catch((error: unknown) => {
-        if (!active) return;
-        setInitializationError(
-          error instanceof Error
-            ? `Could not restore your session: ${error.message}`
-            : "Could not restore your session. Reload the page to try again.",
-        );
-      })
-      .finally(() => {
-        if (!active) return;
-        window.clearTimeout(timeout);
-        setLoading(false);
-      });
-
     const { data: listener } = supabase.auth.onAuthStateChange((_event, newSession) => {
-        if (!active) return;
+      if (!active) return;
+      window.clearTimeout(timeout);
       setSession(newSession);
       setUser(newSession?.user ?? null);
       setInitializationError(null);

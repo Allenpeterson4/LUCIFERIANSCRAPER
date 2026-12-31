@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { ChevronDown, ChevronLeft, ChevronUp, ExternalLink, Globe, History, Loader2, MapPin, Search, X } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { useAuth } from "@/lib/auth";
 import { scrapeDomains } from "@/lib/scrape";
 import { HistoryView } from "@/components/HistoryView";
@@ -83,11 +84,26 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
   const [history, setHistory] = useState<SearchHistoryEntry[]>(cachedSearchHistory.history);
   const [historyOwnerId, setHistoryOwnerId] = useState(user?.id ?? null);
   const visibleHistory = historyOwnerId === (user?.id ?? null) ? history : cachedSearchHistory.history;
+  const matchingHistory = useMemo(() => {
+    const normalizedQuery = query.trim().toLowerCase();
+    return visibleHistory
+      .map((item, index) => {
+        const normalizedItem = item.query.toLowerCase();
+        const score = !normalizedQuery || normalizedItem === normalizedQuery
+          ? 0
+          : normalizedItem.startsWith(normalizedQuery) ? 1
+            : normalizedItem.includes(normalizedQuery) ? 2 : 3;
+        return { item, index, score };
+      })
+      .filter(({ score }) => !normalizedQuery || score < 3)
+      .sort((left, right) => left.score - right.score || left.index - right.index)
+      .map(({ item }) => item);
+  }, [query, visibleHistory]);
   const [historyError, setHistoryError] = useState("");
   const [scrapeHistoryOpen, setScrapeHistoryOpen] = useState(false);
-  const [searchHistoryOpen, setSearchHistoryOpen] = useState(true);
+  const [searchHistoryOpen, setSearchHistoryOpen] = useState(false);
   const [resultsOpen, setResultsOpen] = useState(true);
-  const [panelOpen, setPanelOpen] = useState(true);
+  const [panelOpen, setPanelOpen] = useState(false);
   const scrapeHistorySectionRef = useRef<HTMLElement>(null);
   const embedKey = import.meta.env.VITE_GOOGLE_MAPS_EMBED_KEY as string | undefined;
 
@@ -136,6 +152,7 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
   const search = async (value = query) => {
     const normalized = value.trim();
     if (!normalized) return;
+    setSearchHistoryOpen(false);
     setPanelOpen(true);
     setResultsOpen(true);
     setResultsQuery(normalized);
@@ -156,6 +173,19 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
     setPlaces(found);
     setSelectedPlace(found[0] ?? null);
     if (user) {
+      const nextHistory = [
+        { id: `local:${Date.now()}`, query: normalized },
+        ...visibleHistory.filter((item) => item.query.toLowerCase() !== normalized.toLowerCase()),
+      ].slice(0, 6);
+      setHistory(nextHistory);
+      setHistoryOwnerId(user.id);
+      try {
+        localStorage.setItem(searchHistoryStorageKey(user.id), JSON.stringify(nextHistory));
+      } catch (cacheError) {
+        setHistoryError(cacheError instanceof Error
+          ? `Search completed, but could not cache this query: ${cacheError.message}`
+          : "Search completed, but could not cache this query.");
+      }
       const { error: saveError } = await supabase.from("discovery_searches")
         .insert({ user_id: user.id, provider: "places", query: normalized, result_count: found.length });
       if (saveError) setHistoryError(`Search completed, but could not save this query: ${saveError.message}`);
@@ -239,6 +269,7 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
       ? "https://maps.google.com/maps?q=World&z=2&output=embed"
       : `https://maps.google.com/maps?q=${encodeURIComponent(mapQuery)}&z=12&output=embed`;
   const displayedPlaces = showAllPlaces ? places : places.slice(0, 5);
+  const hasSearchState = Boolean(resultsQuery || loading || error || scrapeMessage || scraping || bulkScraping);
 
   return (
     <div className="maps-scraper-page w-full">
@@ -252,45 +283,90 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
       />
 
       <div className="absolute left-3 right-3 top-3 z-30 flex gap-2 sm:left-4 sm:right-4 lg:right-auto lg:w-[min(42rem,calc(100vw-2rem))]">
-        <form
-          onSubmit={(event) => { event.preventDefault(); void search(); }}
-          role="search"
-          aria-label="Search places on the map"
-          className="flex min-w-0 flex-1 items-center gap-1 rounded-xl border border-neutral-200 bg-white px-2 py-1.5 text-neutral-800 shadow-lg ring-1 ring-black/5 transition focus-within:ring-2 focus-within:ring-primary-500"
+        <div
+          className="relative min-w-0 flex-1"
+          onBlur={(event) => {
+            if (event.relatedTarget instanceof Node && event.currentTarget.contains(event.relatedTarget)) return;
+            setSearchHistoryOpen(false);
+          }}
         >
-          <MapPin size={19} aria-hidden="true" className="ml-1 shrink-0 text-neutral-500" />
-          <input
-            value={query}
-            onChange={(event) => setQuery(event.target.value)}
-            maxLength={200}
-            placeholder="Business type and location, e.g. bookstores in Lagos"
-            aria-label="Business type and location"
-            className="min-w-0 flex-1 bg-transparent px-2 py-2 text-sm text-neutral-900 outline-none placeholder:text-neutral-500"
-          />
-          {query && <button type="button" onClick={() => setQuery("")} aria-label="Clear search" title="Clear search" className="rounded-full p-2 text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900"><X size={16} /></button>}
-          <button
-            type="submit"
-            disabled={loading || !query.trim()}
-            className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-60 sm:px-4"
+          <form
+            onSubmit={(event) => { event.preventDefault(); void search(); }}
+            role="search"
+            aria-label="Search places on the map"
+            className="flex min-w-0 items-center gap-1 rounded-xl border border-neutral-200 bg-white px-2 py-1.5 text-neutral-800 shadow-lg ring-1 ring-black/5 transition focus-within:ring-2 focus-within:ring-primary-500"
           >
-            {loading ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}
-            <span className="hidden min-[380px]:inline">Search</span>
+            <MapPin size={19} aria-hidden="true" className="ml-1 shrink-0 text-neutral-500" />
+            <input
+              value={query}
+              onChange={(event) => {
+                setQuery(event.target.value);
+                if (visibleHistory.length > 0) setSearchHistoryOpen(true);
+              }}
+              onFocus={() => {
+                if (visibleHistory.length > 0) setSearchHistoryOpen(true);
+              }}
+              onClick={() => {
+                if (visibleHistory.length > 0) setSearchHistoryOpen(true);
+              }}
+              maxLength={200}
+              placeholder="Business type and location, e.g. bookstores in Lagos"
+              aria-label="Business type and location"
+              aria-autocomplete="list"
+              aria-expanded={searchHistoryOpen && visibleHistory.length > 0}
+              aria-controls="maps-search-history"
+              className="min-w-0 flex-1 bg-transparent px-2 py-2 text-sm text-neutral-900 outline-none placeholder:text-neutral-500"
+            />
+            {query && <button type="button" onClick={() => setQuery("")} aria-label="Clear search" title="Clear search" className="rounded-full p-2 text-neutral-500 hover:bg-neutral-100 hover:text-neutral-900"><X size={16} /></button>}
+            <button
+              type="submit"
+              disabled={loading || !query.trim()}
+              className="inline-flex shrink-0 items-center gap-1.5 rounded-lg bg-primary-600 px-3 py-2.5 text-sm font-medium text-white transition-colors hover:bg-primary-700 disabled:cursor-not-allowed disabled:opacity-60 sm:px-4"
+            >
+              {loading ? <Loader2 className="animate-spin" size={16} /> : <Search size={16} />}
+              <span className="hidden min-[380px]:inline">Search</span>
+            </button>
+          </form>
+          {searchHistoryOpen && visibleHistory.length > 0 && (
+            <div id="maps-search-history" role="listbox" aria-label="Recent Maps searches" className="absolute left-0 right-0 top-full z-50 mt-2 max-h-72 overflow-y-auto rounded-xl border border-neutral-200 bg-white py-1 text-neutral-900 shadow-xl">
+              {matchingHistory.length > 0
+                ? matchingHistory.map((item) => (
+                  <button
+                    key={item.id}
+                    type="button"
+                    role="option"
+                    aria-selected="false"
+                    onClick={() => {
+                      setQuery(item.query);
+                      setSearchHistoryOpen(false);
+                      void search(item.query);
+                    }}
+                    className="flex w-full items-center gap-3 px-4 py-2.5 text-left text-sm hover:bg-neutral-50"
+                  >
+                    <Search size={15} aria-hidden="true" className="shrink-0 text-neutral-400" />
+                    <span className="min-w-0 flex-1 truncate">{item.query}</span>
+                  </button>
+                ))
+                : <p className="px-4 py-3 text-sm text-neutral-500">No matching recent searches.</p>}
+            </div>
+          )}
+        </div>
+        {hasSearchState && (
+          <button
+            type="button"
+            onClick={() => setPanelOpen((open) => !open)}
+            aria-label={panelOpen ? "Collapse map results panel" : "Expand map results panel"}
+            aria-expanded={panelOpen}
+            title={panelOpen ? "Collapse results panel" : "Expand results panel"}
+            className="hidden shrink-0 items-center justify-center rounded-xl border border-neutral-200 bg-white p-3 text-neutral-700 shadow-lg hover:bg-neutral-50 lg:flex"
+          >
+            {panelOpen ? <ChevronLeft size={18} /> : <ChevronDown size={18} />}
           </button>
-        </form>
-        <button
-          type="button"
-          onClick={() => setPanelOpen((open) => !open)}
-          aria-label={panelOpen ? "Collapse map results panel" : "Expand map results panel"}
-          aria-expanded={panelOpen}
-          title={panelOpen ? "Collapse results panel" : "Expand results panel"}
-          className="hidden shrink-0 items-center justify-center rounded-xl border border-neutral-200 bg-white p-3 text-neutral-700 shadow-lg hover:bg-neutral-50 lg:flex"
-        >
-          {panelOpen ? <ChevronLeft size={18} /> : <ChevronDown size={18} />}
-        </button>
+        )}
       </div>
 
-      <aside
-        aria-label="Map results and history"
+      {hasSearchState && <aside
+        aria-label="Map search results"
         className={`absolute z-20 flex flex-col overflow-hidden border border-neutral-200 bg-white shadow-xl backdrop-blur-md transition-[height,transform] duration-200 ${
           panelOpen
             ? "inset-x-0 bottom-0 h-[min(65dvh,580px)] rounded-t-2xl lg:top-20 lg:bottom-4 lg:left-4 lg:right-auto lg:h-auto lg:w-[390px] lg:rounded-2xl"
@@ -299,9 +375,9 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
       >
         <header className="flex min-h-14 shrink-0 items-center justify-between gap-3 border-b border-neutral-200 px-4">
           <div className="min-w-0">
-            <h1 className="truncate text-sm font-semibold text-neutral-900">Maps scraper</h1>
+            <h1 className="truncate text-sm font-semibold text-neutral-900">{loading ? "Searching places" : "Map results"}</h1>
             <p className="truncate text-xs text-neutral-500">
-              {places.length ? `${places.length} places found` : "Places, results, and saved history"}
+              {places.length ? `${places.length} places found` : error ? "Search unavailable" : "No places found"}
             </p>
           </div>
           <button
@@ -367,7 +443,7 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
                 </div>
               </div>}
               <div className="divide-y divide-neutral-100">
-              {loading && <div role="status" className="flex items-center justify-center gap-2 p-6 text-sm text-neutral-500"><Loader2 className="animate-spin" size={17} />Searching places</div>}
+              {loading && <NetvantagePreloader statusText="Searching Maps for matching places..." />}
               {!loading && displayedPlaces.map((place) => <article key={place.id} className={`p-3 transition-colors ${selectedPlace?.id === place.id ? "bg-primary-50/60" : "bg-white"}`}>
                 <button type="button" onClick={() => setSelectedPlace(place)} className="w-full text-left">
                   <span className="block truncate text-sm font-semibold text-neutral-900">{place.business_name || place.name}</span>
@@ -391,23 +467,9 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
               </div>
             </>}
           </section>
-
-          <section className="overflow-hidden rounded-xl border border-neutral-200">
-            <button type="button" onClick={() => setSearchHistoryOpen((open) => !open)} aria-expanded={searchHistoryOpen} className="flex w-full items-center justify-between gap-2 bg-neutral-50 px-3 py-3 text-left">
-              <span className="text-sm font-semibold text-neutral-900">Search History <span className="ml-1 text-xs font-normal text-neutral-500">{visibleHistory.length}</span></span>
-              {searchHistoryOpen ? <ChevronDown size={16} /> : <ChevronUp size={16} />}
-            </button>
-            {searchHistoryOpen && <div className="divide-y divide-neutral-100">
-              {visibleHistory.length === 0
-                ? <p className="p-3 text-xs text-neutral-500">Your recent place searches will appear here.</p>
-                : visibleHistory.map((item) => <button key={item.id} type="button" onClick={() => { setQuery(item.query); void search(item.query); }} className="flex w-full items-center gap-2 px-3 py-2.5 text-left text-xs text-neutral-700 hover:bg-neutral-50">
-                  <Search size={14} className="shrink-0 text-neutral-400" />
-                  <span className="min-w-0 flex-1 truncate">{item.query}</span>
-                </button>)}
-            </div>}
-          </section>
         </div>}
       </aside>
+      }
       </div>
 
       <section ref={scrapeHistorySectionRef} aria-labelledby="maps-scrape-history-title" className="scroll-mt-20 border-t border-neutral-200 bg-neutral-50 px-4 py-4 sm:px-6 lg:px-8">

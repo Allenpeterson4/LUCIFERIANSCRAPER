@@ -66,7 +66,12 @@ export interface EmailMessageReply {
   thread_id: string;
   user_id: string;
   direction: "inbound" | "outbound";
-  status: "received" | "sending" | "sent" | "failed";
+  status: "received" | "sending" | "sent" | "failed" | "queued";
+  smtp_config_id?: string | null;
+  scheduled_send_at?: string | null;
+  dispatch_lock_until?: string | null;
+  error_detail?: string | null;
+  credit_consumed?: boolean;
   sender_email: string;
   recipient_email: string;
   subject: string | null;
@@ -76,6 +81,15 @@ export interface EmailMessageReply {
   notification_sent_at: string | null;
   notification_error: string | null;
   read_at: string | null;
+  attachments?: Array<{
+    name: string;
+    contentType: string;
+    size: number;
+    inline: boolean;
+    storagePath: string;
+    contentId?: string;
+    signedUrl?: string;
+  }>;
   created_at: string;
 }
 

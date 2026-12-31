@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { testSmtpConnection, sendEmailsNow, processQueueBatch } from "@/lib/smtp";
 import type { SmtpConfig, EmailMessage, CampaignQueueItem } from "@/lib/smtp-types";
 
@@ -281,9 +282,7 @@ export function SmtpPage() {
       {tab === "config" && (
         <div className="bg-white rounded-2xl border border-neutral-200 p-6 animate-fade-in">
           {configLoading ? (
-            <div className="flex items-center gap-2 text-neutral-400 py-8">
-              <Loader2 size={20} className="animate-spin" /> Loading settings...
-            </div>
+            <NetvantagePreloader statusText="Loading SMTP settings..." />
           ) : (
             <>
               <div className="flex items-center gap-2 mb-5">
@@ -411,9 +410,7 @@ export function SmtpPage() {
           <div>
             <h3 className="text-sm font-semibold text-neutral-500 uppercase tracking-wide mb-3">Saved Messages</h3>
             {messagesLoading ? (
-              <div className="flex items-center gap-2 text-neutral-400 py-6">
-                <Loader2 size={18} className="animate-spin" /> Loading messages...
-              </div>
+              <NetvantagePreloader statusText="Loading saved messages..." />
             ) : messages.length === 0 ? (
               <div className="bg-white rounded-2xl border border-neutral-200 p-8 text-center">
                 <Inbox size={32} className="text-neutral-300 mx-auto mb-2" />
@@ -482,9 +479,7 @@ export function SmtpPage() {
               </div>
             )}
             {queueLoading ? (
-              <div className="flex items-center gap-2 text-neutral-400 py-6">
-                <Loader2 size={18} className="animate-spin" /> Loading queue...
-              </div>
+              <NetvantagePreloader statusText="Loading the delivery queue..." />
             ) : queue.length === 0 ? (
               <div className="text-center py-8">
                 <Inbox size={32} className="text-neutral-300 mx-auto mb-2" />

@@ -15,8 +15,15 @@ async function callSmtpFunction(
       },
       body: JSON.stringify(payload),
     });
-  } catch {
-    throw new Error("Could not connect to the SMTP service. Check your connection and try again.");
+  } catch (error) {
+    const detail = error instanceof Error ? ` ${error.message}` : "";
+    if (payload.action === "process_queue") {
+      throw new Error(`Could not reach the SMTP dispatch service.${detail} Accepted campaigns remain queued for server-side dispatch and will retry automatically.`);
+    }
+    if (payload.action === "send") {
+      throw new Error(`Could not confirm campaign queueing.${detail} Check the campaign list before retrying to avoid duplicate sends.`);
+    }
+    throw new Error(`Could not connect to the SMTP service.${detail} Check your connection and try again.`);
   }
 }
 
@@ -65,11 +72,35 @@ export async function sendConversationReply(
   accessToken: string,
   threadId: string,
   body: string,
+  options?: {
+    html?: string;
+    attachments?: Array<{
+      id: string;
+      name: string;
+      contentType: string;
+      base64: string;
+      inline: boolean;
+    }>;
+  },
 ): Promise<SmtpSendResponse> {
-  const res = await callSmtpFunction({ action: "reply", thread_id: threadId, body }, accessToken);
+  const res = await callSmtpFunction({ action: "reply", thread_id: threadId, body, ...options }, accessToken);
   const data = await res.json();
   if (!res.ok) {
     return { success: false, message: data.error || `Reply failed (${res.status})` };
   }
+  return data as SmtpSendResponse;
+}
+
+export async function retryConversationReply(accessToken: string, replyId: string): Promise<SmtpSendResponse> {
+  const res = await callSmtpFunction({ action: "retry_reply", reply_id: replyId }, accessToken);
+  const data = await res.json();
+  if (!res.ok) return { success: false, message: data.error || `Reply retry failed (${res.status})` };
+  return data as SmtpSendResponse;
+}
+
+export async function deleteConversationReply(accessToken: string, replyId: string): Promise<SmtpSendResponse> {
+  const res = await callSmtpFunction({ action: "delete_reply", reply_id: replyId }, accessToken);
+  const data = await res.json();
+  if (!res.ok) return { success: false, message: data.error || `Reply deletion failed (${res.status})` };
   return data as SmtpSendResponse;
 }

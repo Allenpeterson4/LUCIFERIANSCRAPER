@@ -1,8 +1,11 @@
-import { Fragment, useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
-  Activity,
+  ArrowLeft,
   AlertCircle,
   BarChart3,
+  CreditCard,
+  ChevronLeft,
+  ChevronRight,
   Coins,
   Database,
   Download,
@@ -15,17 +18,23 @@ import {
   Moon,
   RefreshCw,
   Save,
+  Search,
   Settings,
   Sun,
   Upload,
   UserRound,
   Users,
+  Wallet,
   X,
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { useBranding } from "@/lib/use-branding";
 import { LoadingScreen } from "@/components/LoadingScreen";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
+import { BrandMark } from "@/components/BrandMark";
+import { AdminCreditManagementPage } from "@/components/AdminCreditManagementPage";
+import { AdminPaymentGatewaysPage } from "@/components/AdminPaymentGatewaysPage";
 
 interface AdminUser {
   id: string;
@@ -88,6 +97,7 @@ interface AdminContact {
   email: string;
   domain: string | null;
   source_run_id: string | null;
+  verification_status: string | null;
   last_seen_at: string;
   last_sent_at: string | null;
   suppressed_at: string | null;
@@ -113,6 +123,22 @@ interface AdminUserHistory {
   credit_account: Record<string, unknown> | null;
 }
 
+interface AdminUserProfileSummary {
+  scrape_jobs: number;
+  domain_scrapes: number;
+  domain_results: number;
+  domain_searches: number;
+  contacts: number;
+  messages_sent: number;
+  delivered_messages: number;
+  failed_messages: number;
+  active_subscriptions: number;
+  plan_credits: number;
+  daily_credits: number;
+  wallet_credits: number;
+  daily_reset_date: string | null;
+}
+
 interface AdminDomainRecord {
   id: string;
   user_id: string;
@@ -124,6 +150,22 @@ interface AdminDomainRecord {
   source_page_url?: string | null;
   created_at: string;
 }
+
+interface AdminGeneralDataCounts {
+  scraped_domains: number;
+  parsed_domains: number;
+  contacts: number;
+  email_jobs: number;
+  domain_jobs: number;
+  campaigns: number;
+  templates: number;
+}
+
+type AdminGeneralRecord = Record<string, unknown> & {
+  id: string;
+  user_id: string;
+  created_at: string;
+};
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -161,6 +203,7 @@ function isAdminContact(value: unknown): value is AdminContact {
   return isRecord(value) && isString(value.id) && isString(value.user_id) &&
     isString(value.email) && (isString(value.domain) || value.domain === null) &&
     (isString(value.source_run_id) || value.source_run_id === null) &&
+    (isString(value.verification_status) || value.verification_status === null) &&
     isString(value.last_seen_at) &&
     (isString(value.last_sent_at) || value.last_sent_at === null) &&
     (isString(value.suppressed_at) || value.suppressed_at === null);
@@ -176,6 +219,10 @@ function isAdminDomainRecord(value: unknown): value is AdminDomainRecord {
     isString(value.created_at);
 }
 
+function isAdminGeneralRecord(value: unknown): value is AdminGeneralRecord {
+  return isRecord(value) && isString(value.id) && isString(value.user_id) && isString(value.created_at);
+}
+
 function isAdminUserHistory(value: unknown): value is AdminUserHistory {
   if (!isRecord(value)) return false;
   const arrayFields: Array<keyof AdminUserHistory> = [
@@ -186,6 +233,17 @@ function isAdminUserHistory(value: unknown): value is AdminUserHistory {
   ];
   return arrayFields.every((field) => Array.isArray(value[field]) && (value[field] as unknown[]).every(isRecord)) &&
     (value.credit_account === null || isRecord(value.credit_account));
+}
+
+function isAdminUserProfileSummary(value: unknown): value is AdminUserProfileSummary {
+  if (!isRecord(value)) return false;
+  const numericFields: Array<keyof AdminUserProfileSummary> = [
+    "scrape_jobs", "domain_scrapes", "domain_results", "domain_searches", "contacts",
+    "messages_sent", "delivered_messages", "failed_messages", "active_subscriptions",
+    "plan_credits", "daily_credits", "wallet_credits",
+  ];
+  return numericFields.every((field) => isNumber(value[field])) &&
+    isNullableString(value.daily_reset_date);
 }
 
 function readAdminUserHistoryCache(adminId: string | undefined, userId: string): AdminUserHistory | null {
@@ -295,13 +353,48 @@ function downloadAdminCsv(filename: string, rows: string[][]): void {
   URL.revokeObjectURL(url);
 }
 
+const overviewMetricKeys = [
+  "scraping_runs",
+  "scrape_results",
+  "domain_parsing_runs",
+  "domain_parse_results",
+  "email_contacts",
+  "email_lists",
+  "email_list_contacts",
+  "email_delivery_log",
+  "email_messages",
+  "campaign_queue",
+  "discovery_searches",
+  "user_roles",
+  "admin_audit_log",
+  "user_credit_accounts",
+  "user_credit_transactions",
+  "wallet_payments",
+  "credit_subscriptions",
+] as const;
+
+const ADMIN_SECTION_STORAGE_KEY = "netvantage-admin-section-v1";
+const ADMIN_SECTION_IDS = new Set([
+  "overview", "users", "general-data", "site-settings", "maps-settings", "credit-management", "payment-gateways", "support",
+]);
+
+function sectionFromAdminPath(pathname: string): string | null {
+  const section = pathname.replace(/^\/admin\/?/, "").split("/")[0];
+  return ADMIN_SECTION_IDS.has(section) ? section : null;
+}
+
+function initialAdminSection(): string {
+  const fromPath = sectionFromAdminPath(window.location.pathname);
+  if (fromPath) return fromPath;
+  try {
+    const stored = localStorage.getItem(ADMIN_SECTION_STORAGE_KEY);
+    return stored && ADMIN_SECTION_IDS.has(stored) ? stored : "overview";
+  } catch {
+    return "overview";
+  }
+}
+
 const countLabels: Record<string, string> = {
-  users: "Platform users",
-  active_subscriptions: "Active subscriptions",
-  active_smtp_accounts: "Active SMTP accounts",
-  maps_searches: "Maps searches",
-  verified_emails: "Verified email results",
-  messages_sent: "Messages sent",
   scraping_runs: "Scrape jobs",
   scrape_results: "Domain results",
   domain_parsing_runs: "Domain searches",
@@ -315,10 +408,248 @@ const countLabels: Record<string, string> = {
   discovery_searches: "Discovery searches",
   user_roles: "Assigned roles",
   admin_audit_log: "Admin actions",
+  user_credit_accounts: "user_credit_accounts",
+  user_credit_transactions: "user_credit_transactions",
+  wallet_payments: "wallet_payments",
   credit_subscriptions: "Credit subscriptions",
 };
 
-export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void }) {
+function ProfileRecordList({ records, emptyLabel }: {
+  records: Array<Record<string, unknown>>;
+  emptyLabel: string;
+}) {
+  if (records.length === 0) return <p className="p-4 text-sm text-neutral-500">{emptyLabel}</p>;
+  return <div className="max-h-96 divide-y divide-neutral-100 overflow-y-auto">
+    {records.map((record, index) => (
+      <article key={String(record.id ?? `${emptyLabel}-${index}`)} className="min-w-0 px-4 py-3">
+        <p className="truncate text-sm font-medium">{adminHistoryTitle(record)}</p>
+        <p className="mt-1 truncate text-xs text-neutral-500">{adminHistoryDetail(record)}</p>
+        {typeof record.created_at === "string" && <time className="mt-1 block text-xs text-neutral-400">{new Date(record.created_at).toLocaleString()}</time>}
+      </article>
+    ))}
+  </div>;
+}
+
+function AdminUserDetailProfile({
+  targetUser,
+  currentAdminId,
+  history,
+  historyLoading,
+  grantAmount,
+  onBack,
+  onGrant,
+  onSetRole,
+}: {
+  targetUser: AdminUser;
+  currentAdminId: string | undefined;
+  history: AdminUserHistory | undefined;
+  historyLoading: boolean;
+  grantAmount: number;
+  onBack: () => void;
+  onGrant: (target: AdminUser) => Promise<void>;
+  onSetRole: (target: AdminUser, role: "admin" | "user") => Promise<void>;
+}) {
+  const [summary, setSummary] = useState<AdminUserProfileSummary | null>(null);
+  const [summaryLoading, setSummaryLoading] = useState(true);
+  const [contacts, setContacts] = useState<AdminContact[]>([]);
+  const [contactTotal, setContactTotal] = useState(0);
+  const [contactQuery, setContactQuery] = useState("");
+  const [contactPage, setContactPage] = useState(0);
+  const [contactsLoading, setContactsLoading] = useState(true);
+  const [summaryError, setSummaryError] = useState("");
+  const [contactsError, setContactsError] = useState("");
+  const [granting, setGranting] = useState(false);
+  const [changingRole, setChangingRole] = useState(false);
+
+  const loadSummary = useCallback(async () => {
+    setSummaryLoading(true);
+    const { data, error: invokeError } = await supabase.functions.invoke("admin-console", {
+      body: { action: "user_profile_summary", user_id: targetUser.id },
+    });
+    setSummaryLoading(false);
+    if (invokeError || data?.error) {
+      setSummaryError(data?.error ?? invokeError?.message ?? "Could not load this user's summary.");
+      return;
+    }
+    if (!isAdminUserProfileSummary(data?.summary)) {
+      setSummaryError("The user summary response was incomplete and could not be displayed.");
+      return;
+    }
+    setSummary(data.summary);
+    setSummaryError("");
+  }, [targetUser.id]);
+
+  const loadUserContacts = useCallback(async () => {
+    setContactsLoading(true);
+    const { data, error: invokeError } = await supabase.functions.invoke("admin-console", {
+      body: {
+        action: "user_contacts",
+        user_id: targetUser.id,
+        query: contactQuery,
+        page: contactPage,
+      },
+    });
+    setContactsLoading(false);
+    if (invokeError || data?.error) {
+      setContactsError(data?.error ?? invokeError?.message ?? "Could not load this user's contacts.");
+      return;
+    }
+    if (!Array.isArray(data?.contacts) || !data.contacts.every(isAdminContact) ||
+        !isNumber(data.total)) {
+      setContactsError("The user contacts response was incomplete and could not be displayed.");
+      return;
+    }
+    setContacts(data.contacts);
+    setContactTotal(data.total);
+    setContactsError("");
+  }, [contactPage, contactQuery, targetUser.id]);
+
+  useEffect(() => {
+    void loadSummary();
+  }, [loadSummary]);
+
+  useEffect(() => {
+    void loadUserContacts();
+  }, [loadUserContacts]);
+
+  const activityRecords = useMemo(() => [
+    ...(history?.email_runs ?? []).map((record): Record<string, unknown> & { activity_type: string } => ({ ...record, activity_type: "Email scrape" })),
+    ...(history?.domain_runs ?? []).map((record): Record<string, unknown> & { activity_type: string } => ({ ...record, activity_type: "Domain scrape" })),
+  ].sort((a, b) => String(b.created_at ?? "").localeCompare(String(a.created_at ?? ""))), [history]);
+
+  const summaryCards = [
+    ["Total scrape jobs", summary?.scrape_jobs],
+    ["Recent scrape jobs", history?.email_runs.length],
+    ["Domain scrapes", summary?.domain_scrapes],
+    ["Domain results", summary?.domain_results],
+    ["Recent domain scrapes", history?.domain_runs.length],
+    ["Domain searches", summary?.domain_searches],
+    ["Extracted contacts", summary?.contacts],
+    ["Messages sent", summary?.messages_sent],
+    ["Delivered messages", summary?.delivered_messages],
+    ["Undelivered / failed", summary?.failed_messages],
+    ["Active subscriptions", summary?.active_subscriptions],
+  ] as const;
+
+  const onGrantCredits = async () => {
+    setGranting(true);
+    await onGrant(targetUser);
+    setGranting(false);
+    await loadSummary();
+  };
+
+  const onToggleRole = async () => {
+    setChangingRole(true);
+    await onSetRole(targetUser, targetUser.roles.includes("admin") ? "user" : "admin");
+    setChangingRole(false);
+  };
+
+  return <div className="space-y-6">
+    <header className="flex flex-wrap items-center justify-between gap-4">
+      <div className="flex min-w-0 items-center gap-3">
+        <button type="button" onClick={onBack} className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm font-medium hover:bg-neutral-50">
+          <ArrowLeft size={16} />Back to Users
+        </button>
+        <div className="min-w-0">
+          <h2 className="truncate text-xl font-semibold">User Detail</h2>
+          <p className="truncate text-sm text-neutral-500">{targetUser.email ?? "No email address"} · Joined {new Date(targetUser.created_at).toLocaleDateString()}</p>
+        </div>
+      </div>
+    </header>
+
+    {summaryError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{summaryError}</p>}
+
+    <section aria-label="User summary" className="grid grid-cols-2 gap-3 sm:grid-cols-3 xl:grid-cols-4">
+      {summaryCards.map(([label, count]) => <article key={label} className="min-w-0 rounded-lg border border-neutral-200 bg-white p-4">
+        <p className="text-xs text-neutral-500">{label}</p>
+        <p className="mt-2 text-xl font-semibold">{summaryLoading && count === undefined ? "…" : count === undefined ? "—" : count.toLocaleString()}</p>
+      </article>)}
+      <article className="min-w-0 rounded-lg border border-neutral-200 bg-white p-4">
+        <p className="text-xs text-neutral-500">Plan status</p>
+        <p className="mt-2 text-base font-semibold">{summaryLoading ? "…" : summary ? summary.active_subscriptions > 0 ? "Active" : "No active plan" : "Unavailable"}</p>
+      </article>
+    </section>
+
+    <section className="overflow-hidden rounded-lg border border-neutral-200 bg-white">
+      <header className="border-b border-neutral-200 p-4">
+        <h3 className="font-semibold">Recent Activity &amp; Scrape Logs</h3>
+        <p className="mt-1 text-xs text-neutral-500">Most recent email and domain scraping runs for this account.</p>
+      </header>
+      {historyLoading && !history ? <NetvantagePreloader statusText="Loading account activity..." /> : activityRecords.length > 0 ? <div className="divide-y divide-neutral-100">
+        {activityRecords.map((record, index) => <article key={String(record.id ?? `activity-${index}`)} className="flex min-w-0 flex-wrap items-center justify-between gap-2 px-4 py-3">
+          <div className="min-w-0"><p className="truncate text-sm font-medium">{String(record.activity_type)} · {adminHistoryTitle(record)}</p><p className="mt-1 truncate text-xs text-neutral-500">{adminHistoryDetail(record)}</p></div>
+          <time className="shrink-0 text-xs text-neutral-500">{typeof record.created_at === "string" ? new Date(record.created_at).toLocaleString() : "Date unavailable"}</time>
+        </article>)}
+      </div> : <p className="p-4 text-sm text-neutral-500">{history ? "No scrape runs recorded." : "Account history is unavailable."}</p>}
+    </section>
+
+    <section className="overflow-hidden rounded-lg border border-neutral-200 bg-white">
+      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4">
+        <div><h3 className="font-semibold">Emails / Contacts</h3><p className="mt-1 text-xs text-neutral-500">{contactTotal.toLocaleString()} saved contacts belonging to this user.</p></div>
+        <label className="relative block w-full sm:w-72">
+          <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400" />
+          <input value={contactQuery} onChange={(event) => { setContactQuery(event.target.value); setContactPage(0); }} placeholder="Search this user's contacts" className="w-full rounded-lg border border-neutral-200 py-2 pl-9 pr-3 text-sm" />
+        </label>
+      </header>
+      {contactsError && <p role="alert" className="border-b border-red-200 bg-red-50 p-3 text-sm text-red-700">{contactsError}</p>}
+      <div className="overflow-x-auto">
+        <table className="w-full min-w-[640px] text-left text-sm">
+          <thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Email</th><th className="p-3">Domain</th><th className="p-3">Source run</th><th className="p-3">Last seen</th><th className="p-3">Status</th></tr></thead>
+          <tbody className="divide-y divide-neutral-100">
+            {contactsLoading && contacts.length === 0 ? <tr><td colSpan={5}><NetvantagePreloader statusText="Loading this user's contacts..." /></td></tr> : contacts.map((contact) => <tr key={contact.id}>
+              <td className="p-3 font-mono">{contact.email}</td><td className="p-3">{contact.domain ?? "—"}</td><td className="p-3 font-mono text-xs">{contact.source_run_id ?? "—"}</td><td className="whitespace-nowrap p-3">{new Date(contact.last_seen_at).toLocaleDateString()}</td><td className="p-3">{contact.suppressed_at ? "Suppressed" : contact.last_sent_at ? "Previously sent" : "Available"}</td>
+            </tr>)}
+            {!contactsLoading && contacts.length === 0 && <tr><td colSpan={5} className="p-6 text-center text-neutral-500">No matching contacts for this user.</td></tr>}
+          </tbody>
+        </table>
+      </div>
+      <footer className="flex flex-wrap items-center justify-between gap-2 border-t border-neutral-200 p-3 text-xs text-neutral-500">
+        <span>Page {contactPage + 1} of {Math.max(1, Math.ceil(contactTotal / 50))}</span>
+        <div className="flex gap-2">
+          <button type="button" disabled={contactPage === 0 || contactsLoading} onClick={() => setContactPage((page) => page - 1)} className="inline-flex items-center gap-1 rounded border border-neutral-200 px-2.5 py-1.5 disabled:opacity-40"><ChevronLeft size={14} />Previous</button>
+          <button type="button" disabled={(contactPage + 1) * 50 >= contactTotal || contactsLoading} onClick={() => setContactPage((page) => page + 1)} className="inline-flex items-center gap-1 rounded border border-neutral-200 px-2.5 py-1.5 disabled:opacity-40">Next<ChevronRight size={14} /></button>
+        </div>
+      </footer>
+    </section>
+
+    <div className="grid gap-6 xl:grid-cols-2">
+      <section className="overflow-hidden rounded-lg border border-neutral-200 bg-white">
+        <header className="border-b border-neutral-200 p-4"><h3 className="font-semibold">Message Templates</h3><p className="mt-1 text-xs text-neutral-500">{history ? `${history.saved_messages.length.toLocaleString()} saved templates` : historyLoading ? "Loading templates…" : "Template count unavailable"}</p></header>
+        {historyLoading && !history ? <NetvantagePreloader statusText="Loading user message templates..." /> : history ? <ProfileRecordList records={history.saved_messages} emptyLabel="No message templates saved." /> : <p className="p-4 text-sm text-neutral-500">Template history is unavailable.</p>}
+      </section>
+      <section className="overflow-hidden rounded-lg border border-neutral-200 bg-white">
+        <header className="border-b border-neutral-200 p-4"><h3 className="font-semibold">Campaigns</h3><p className="mt-1 text-xs text-neutral-500">{history ? `${history.campaigns.length.toLocaleString()} saved campaigns` : historyLoading ? "Loading campaigns…" : "Campaign count unavailable"}</p></header>
+        {historyLoading && !history ? <NetvantagePreloader statusText="Loading user campaigns..." /> : history ? <ProfileRecordList records={history.campaigns} emptyLabel="No campaigns saved." /> : <p className="p-4 text-sm text-neutral-500">Campaign history is unavailable.</p>}
+      </section>
+    </div>
+
+    <section className="overflow-hidden rounded-lg border border-neutral-200 bg-white">
+      <header className="border-b border-neutral-200 p-4"><h3 className="font-semibold">Subscriptions &amp; Credits</h3><p className="mt-1 text-xs text-neutral-500">Current balance, plan status, transaction history, and account controls.</p></header>
+      <div className="grid gap-3 border-b border-neutral-100 p-4 sm:grid-cols-3">
+        <article className="rounded-lg bg-neutral-50 p-3"><p className="text-xs text-neutral-500">Daily credits</p><p className="mt-1 font-semibold">{(summary?.daily_credits ?? targetUser.credit_balance?.daily_remaining ?? 0).toLocaleString()}</p><p className="mt-1 text-xs text-neutral-400">Reset {summary?.daily_reset_date ?? targetUser.credit_balance?.daily_reset_date ?? "unavailable"}</p></article>
+        <article className="rounded-lg bg-neutral-50 p-3"><p className="text-xs text-neutral-500">Plan credits</p><p className="mt-1 font-semibold">{(summary?.plan_credits ?? targetUser.credit_balance?.subscription_remaining ?? 0).toLocaleString()}</p><p className="mt-1 text-xs text-neutral-400">{summary?.active_subscriptions ?? 0} active subscription(s)</p></article>
+        <article className="rounded-lg bg-neutral-50 p-3"><p className="text-xs text-neutral-500">Wallet credits</p><p className="mt-1 font-semibold">{(summary?.wallet_credits ?? targetUser.credit_balance?.purchased_credits ?? 0).toLocaleString()}</p></article>
+      </div>
+      <div className="grid gap-4 p-4 lg:grid-cols-2">
+        <div><h4 className="mb-2 text-sm font-semibold">Subscriptions</h4>{history ? <ProfileRecordList records={history.subscriptions} emptyLabel="No subscriptions recorded." /> : historyLoading ? <NetvantagePreloader statusText="Loading subscriptions..." /> : <p className="text-sm text-neutral-500">Subscription history is unavailable.</p>}</div>
+        <div><h4 className="mb-2 text-sm font-semibold">Credit transactions &amp; wallet payments</h4>{history ? <ProfileRecordList records={[...history.credit_transactions, ...history.wallet_payments]} emptyLabel="No credit transactions or wallet payments recorded." /> : historyLoading ? <NetvantagePreloader statusText="Loading credit history..." /> : <p className="text-sm text-neutral-500">Transaction history is unavailable.</p>}</div>
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-neutral-200 p-4">
+        <button type="button" onClick={() => void onGrantCredits()} disabled={!Number.isInteger(grantAmount) || grantAmount < 1 || granting} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">
+          {granting ? <Loader2 className="animate-spin" size={15} /> : <Coins size={15} />}Grant {grantAmount.toLocaleString()} credits
+        </button>
+        <button type="button" onClick={() => void onToggleRole()} disabled={targetUser.id === currentAdminId || changingRole} className="rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium disabled:opacity-50">
+          {changingRole ? "Updating…" : targetUser.roles.includes("admin") ? "Remove admin access" : "Make admin"}
+        </button>
+      </div>
+    </section>
+  </div>;
+}
+
+export function AdminDashboard({ onUnauthorized, startupPreloaderVisible }: {
+  onUnauthorized: () => void;
+  startupPreloaderVisible: boolean;
+}) {
   const { user, signOut } = useAuth();
   const { branding, error: brandingError } = useBranding();
   const [initialCache] = useState(() => ({
@@ -357,16 +688,31 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
   const [domainSource, setDomainSource] = useState<"scraped" | "parsed">("scraped");
   const [domainQuery, setDomainQuery] = useState("");
   const [domainSearchDraft, setDomainSearchDraft] = useState("");
-  const [generalView, setGeneralView] = useState<"emails" | "domains">("emails");
-  const [expandedUserId, setExpandedUserId] = useState("");
+  const [generalView, setGeneralView] = useState<"domains" | "emails" | "jobs" | "campaigns">("domains");
+  const [generalCounts, setGeneralCounts] = useState<AdminGeneralDataCounts | null>(null);
+  const [generalJobView, setGeneralJobView] = useState<"email_jobs" | "domain_jobs">("email_jobs");
+  const [generalCampaignView, setGeneralCampaignView] = useState<"campaigns" | "templates">("campaigns");
+  const [generalRecords, setGeneralRecords] = useState<AdminGeneralRecord[]>([]);
+  const [generalRecordsTotal, setGeneralRecordsTotal] = useState(0);
+  const [generalRecordsQuery, setGeneralRecordsQuery] = useState("");
+  const [generalRecordsPage, setGeneralRecordsPage] = useState(0);
+  const [generalRecordsLoading, setGeneralRecordsLoading] = useState(false);
+  const generalRecordsRequestId = useRef(0);
+  const [profileUserId, setProfileUserId] = useState("");
   const [userHistory, setUserHistory] = useState<Record<string, AdminUserHistory>>({});
   const [loadingHistoryId, setLoadingHistoryId] = useState("");
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [creditGrantAmount, setCreditGrantAmount] = useState(1000);
-  const [activeSection, setActiveSection] = useState("overview");
+  const [activeSection, setActiveSection] = useState(initialAdminSection);
   const [mobileSidebarOpen, setMobileSidebarOpen] = useState(false);
-  const [blackTheme, setBlackTheme] = useState(() => localStorage.getItem("mailharvest-theme") === "black");
+  const [blackTheme, setBlackTheme] = useState(() => {
+    try {
+      return localStorage.getItem("mailharvest-theme") === "black";
+    } catch {
+      return false;
+    }
+  });
 
   const adminSections = [
     { id: "overview", label: "Overview", icon: LayoutDashboard },
@@ -374,19 +720,66 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
     { id: "general-data", label: "General Data / Contacts", icon: Database },
     { id: "site-settings", label: "Site & Global Settings", icon: Settings },
     { id: "maps-settings", label: "Maps Settings", icon: MapPinned },
+    { id: "credit-management", label: "Credit Management", icon: Wallet },
+    { id: "payment-gateways", label: "Payment Gateways", icon: CreditCard },
     { id: "support", label: "Support", icon: LifeBuoy },
   ];
 
   useEffect(() => {
     document.documentElement.classList.toggle("theme-black", blackTheme);
-    localStorage.setItem("mailharvest-theme", blackTheme ? "black" : "light");
+    try {
+      localStorage.setItem("mailharvest-theme", blackTheme ? "black" : "light");
+    } catch {
+      setError("Theme changed, but could not be saved in this browser.");
+    }
   }, [blackTheme]);
 
   const navigateAdminSection = (sectionId: string) => {
     setActiveSection(sectionId);
+    const path = sectionId === "overview" ? "/admin" : `/admin/${sectionId}`;
+    if (window.location.pathname !== path) window.history.pushState(null, "", path);
+    try {
+      localStorage.setItem(ADMIN_SECTION_STORAGE_KEY, sectionId);
+    } catch (storageError) {
+      setError(storageError instanceof Error ? `Admin section changed, but could not persist it: ${storageError.message}` : "Admin section changed, but could not persist it.");
+    }
     setMobileSidebarOpen(false);
-    document.getElementById(`admin-${sectionId}`)?.scrollIntoView({ behavior: "smooth", block: "start" });
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
+
+  useEffect(() => {
+    const syncSectionFromPath = () => {
+      const pathSection = sectionFromAdminPath(window.location.pathname);
+      if (pathSection) {
+        setActiveSection(pathSection);
+        return;
+      }
+      try {
+        const stored = localStorage.getItem(ADMIN_SECTION_STORAGE_KEY);
+        if (stored && ADMIN_SECTION_IDS.has(stored)) setActiveSection(stored);
+      } catch {
+        setActiveSection("overview");
+      }
+    };
+    const syncSectionFromStorage = (event: StorageEvent) => {
+      if (event.key && event.key !== ADMIN_SECTION_STORAGE_KEY) return;
+      if (event.newValue && ADMIN_SECTION_IDS.has(event.newValue)) setActiveSection(event.newValue);
+    };
+    if (window.location.pathname === "/admin" && activeSection !== "overview") {
+      window.history.replaceState(null, "", `/admin/${activeSection}`);
+    }
+    try {
+      localStorage.setItem(ADMIN_SECTION_STORAGE_KEY, activeSection);
+    } catch {
+      setError("Could not persist the active administration section in this browser.");
+    }
+    window.addEventListener("popstate", syncSectionFromPath);
+    window.addEventListener("storage", syncSectionFromStorage);
+    return () => {
+      window.removeEventListener("popstate", syncSectionFromPath);
+      window.removeEventListener("storage", syncSectionFromStorage);
+    };
+  }, [activeSection]);
 
   const loadOverview = async () => {
     setLoading(true);
@@ -414,9 +807,20 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
   useEffect(() => {
     let active = true;
     const checkRole = async () => {
-      if (!user) { onUnauthorized(); return; }
-      const { data } = await supabase.from("user_roles").select("role").eq("user_id", user.id).eq("role", "admin").maybeSingle();
+      const currentUserId = user?.id;
+      if (!currentUserId) {
+        setCheckingRole(false);
+        return;
+      }
+      setCheckingRole(true);
+      const { data, error: roleError } = await supabase.from("user_roles")
+        .select("role").eq("user_id", currentUserId).eq("role", "admin").maybeSingle();
       if (!active) return;
+      if (roleError) {
+        setError(`Could not verify administrator access: ${roleError.message}`);
+        setCheckingRole(false);
+        return;
+      }
       setAuthorized(Boolean(data));
       setCheckingRole(false);
       if (data) {
@@ -427,7 +831,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
     };
     void checkRole();
     return () => { active = false; };
-  }, [user, onUnauthorized]);
+  }, [user?.id, onUnauthorized]);
 
   useEffect(() => {
     if (!authorized || !user?.id || !overview) return;
@@ -530,15 +934,84 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
   }, [domainPage, domainQuery, domainSource, user?.id]);
 
   useEffect(() => {
-    if (authorized && generalView === "domains") void loadDomainRecords();
-  }, [authorized, generalView, loadDomainRecords]);
+    if (authorized && activeSection === "general-data" && generalView === "domains") void loadDomainRecords();
+  }, [activeSection, authorized, generalView, loadDomainRecords]);
 
-  const toggleUserHistory = async (target: AdminUser) => {
-    if (expandedUserId === target.id) {
-      setExpandedUserId("");
+  const loadGeneralDataCounts = useCallback(async () => {
+    const { data, error: invokeError } = await supabase.functions.invoke("admin-console", {
+      body: { action: "general_data_counts" },
+    });
+    if (invokeError || data?.error) {
+      setError(data?.error ?? invokeError?.message ?? "Could not load General Data counts.");
       return;
     }
-    setExpandedUserId(target.id);
+    const counts = data?.counts;
+    if (!isRecord(counts) || ![
+      "scraped_domains", "parsed_domains", "contacts", "email_jobs", "domain_jobs", "campaigns", "templates",
+    ].every((key) => isNumber(counts[key]))) {
+      setError("The General Data counts response was incomplete.");
+      return;
+    }
+    setGeneralCounts({
+      scraped_domains: counts.scraped_domains as number,
+      parsed_domains: counts.parsed_domains as number,
+      contacts: counts.contacts as number,
+      email_jobs: counts.email_jobs as number,
+      domain_jobs: counts.domain_jobs as number,
+      campaigns: counts.campaigns as number,
+      templates: counts.templates as number,
+    });
+  }, []);
+
+  useEffect(() => {
+    if (authorized && activeSection === "general-data") void loadGeneralDataCounts();
+  }, [activeSection, authorized, loadGeneralDataCounts]);
+
+  const generalRecordKind = generalView === "jobs"
+    ? generalJobView
+    : generalView === "campaigns"
+      ? generalCampaignView
+      : null;
+
+  const loadGeneralRecords = useCallback(async () => {
+    if (!generalRecordKind) return;
+    const requestId = ++generalRecordsRequestId.current;
+    setGeneralRecordsLoading(true);
+    const { data, error: invokeError } = await supabase.functions.invoke("admin-console", {
+      body: {
+        action: "general_records",
+        kind: generalRecordKind,
+        query: generalRecordsQuery,
+        page: generalRecordsPage,
+      },
+    });
+    if (requestId !== generalRecordsRequestId.current) return;
+    setGeneralRecordsLoading(false);
+    if (invokeError || data?.error) {
+      setError(data?.error ?? invokeError?.message ?? "Could not load General Data records.");
+      return;
+    }
+    if (!Array.isArray(data?.records) || !data.records.every(isAdminGeneralRecord) || !isNumber(data.total)) {
+      setError("The General Data records response was incomplete.");
+      return;
+    }
+    setGeneralRecords(data.records);
+    setGeneralRecordsTotal(data.total);
+  }, [generalRecordKind, generalRecordsPage, generalRecordsQuery]);
+
+  useEffect(() => {
+    if (authorized && activeSection === "general-data" && generalRecordKind) void loadGeneralRecords();
+    else {
+      generalRecordsRequestId.current += 1;
+      setGeneralRecordsLoading(false);
+    }
+  }, [activeSection, authorized, generalRecordKind, loadGeneralRecords]);
+
+  const openUserProfile = async (target: AdminUser) => {
+    setProfileUserId(target.id);
+    setError("");
+    setNotice("");
+    window.scrollTo({ top: 0, behavior: "smooth" });
     const cachedHistory = userHistory[target.id] ?? readAdminUserHistoryCache(user?.id, target.id);
     if (cachedHistory && !userHistory[target.id]) {
       setUserHistory((current) => ({ ...current, [target.id]: cachedHistory }));
@@ -547,7 +1020,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
     const { data, error: invokeError } = await supabase.functions.invoke("admin-console", {
       body: { action: "user_history", user_id: target.id },
     });
-    if (!cachedHistory) setLoadingHistoryId("");
+    if (!cachedHistory) setLoadingHistoryId((current) => current === target.id ? "" : current);
     if (invokeError || data?.error) {
       setError(data?.error ?? invokeError?.message ?? "Could not load account history.");
       return;
@@ -726,16 +1199,29 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
     await loadOverview();
   };
 
-  if (checkingRole) return <LoadingScreen message="Verifying administrator access" />;
+  const selectedProfile = overview?.users.find((item) => item.id === profileUserId) ?? null;
 
-  if (!authorized) return null;
+  if (checkingRole) {
+    return startupPreloaderVisible ? null : <LoadingScreen message="Verifying administrator access" />;
+  }
+
+  if (!authorized) {
+    if (!error) return null;
+    return <main className="flex min-h-screen items-center justify-center bg-neutral-50 px-4 text-neutral-900">
+      <section role="alert" className="w-full max-w-lg rounded-xl border border-red-200 bg-white p-6">
+        <h1 className="text-lg font-semibold">Administrator access could not be verified</h1>
+        <p className="mt-2 text-sm text-neutral-600">{error}</p>
+        <button type="button" onClick={() => window.location.reload()} className="mt-4 rounded-lg bg-primary-600 px-4 py-2 text-sm font-medium text-white">Retry</button>
+      </section>
+    </main>;
+  }
 
   return (
     <div className="min-h-screen bg-neutral-50 text-neutral-900">
       {mobileSidebarOpen && <button type="button" aria-label="Close admin navigation" onClick={() => setMobileSidebarOpen(false)} className="fixed inset-0 z-40 bg-black/50 lg:hidden" />}
       <aside className={`fixed inset-y-0 left-0 z-50 flex w-64 flex-col border-r border-neutral-200 bg-white transition-transform duration-200 lg:translate-x-0 ${mobileSidebarOpen ? "translate-x-0" : "-translate-x-full"}`}>
-        <div className="flex h-20 items-center justify-between border-b border-neutral-200 px-5">
-          <img src={branding.logoUrl ?? "/pwa-icon.svg"} alt="NetVantage" onError={(event) => { event.currentTarget.src = "/pwa-icon.svg"; }} className="h-11 max-w-[190px] object-contain object-left" />
+        <div className="flex h-20 items-center justify-between gap-2 border-b border-neutral-200 px-3">
+          <BrandMark markClassName="h-24 w-40 max-w-[190px] object-contain p-1" />
           <button type="button" onClick={() => setMobileSidebarOpen(false)} aria-label="Close navigation" className="rounded-lg p-2 text-neutral-500 hover:bg-neutral-100 lg:hidden"><X size={18} /></button>
         </div>
         <nav aria-label="Admin navigation" className="flex-1 space-y-1 overflow-y-auto p-3">
@@ -761,6 +1247,7 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
           </div>
         </div>
         <div className="flex shrink-0 items-center gap-1.5 sm:gap-2">
+          <span className="max-w-20 truncate text-[10px] text-neutral-500 sm:max-w-36 sm:text-xs" title={user?.email ?? undefined}>{user?.email}</span>
           <button type="button" onClick={() => setBlackTheme((current) => !current)} aria-label={`Switch to ${blackTheme ? "light" : "dark"} theme`} title={`Switch to ${blackTheme ? "light" : "dark"} theme`} className="rounded-lg border border-neutral-200 p-2 text-neutral-600 hover:bg-neutral-50">{blackTheme ? <Sun size={17} /> : <Moon size={17} />}</button>
           <button type="button" onClick={() => void loadOverview()} disabled={loading} title="Refresh dashboard" aria-label="Refresh dashboard" className="rounded-lg border border-neutral-200 p-2 text-neutral-600 hover:bg-neutral-50 disabled:opacity-50">{loading ? <Loader2 className="animate-spin" size={17} /> : <RefreshCw size={17} />}</button>
           <button type="button" onClick={() => void signOut()} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-2.5 py-2 text-sm font-medium text-neutral-600 hover:bg-neutral-50 sm:px-3"><LogOut size={16} /><span className="hidden sm:inline">Log out</span></button>
@@ -769,53 +1256,21 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
       <main className="min-h-screen px-4 pb-10 pt-20 sm:px-6 lg:ml-64 lg:px-8">
       {error && <div role="alert" className="mb-5 flex gap-2 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700"><AlertCircle size={16} className="mt-0.5 shrink-0" />{error}</div>}
       {notice && <div role="status" className="mb-5 rounded-lg border border-green-300 bg-green-50 p-3 text-sm text-green-800">{notice}</div>}
-      {!overview && loading && <section aria-label="Loading dashboard overview" className="grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-        {Array.from({ length: 5 }, (_, index) => <div key={index} className="h-28 animate-pulse rounded-2xl border border-neutral-200 bg-white" />)}
-      </section>}
-      {overview && <>
-        <section id="admin-overview" className="scroll-mt-24">
+      {activeSection === "overview" && loading && <NetvantagePreloader statusText={overview ? "Refreshing dashboard metrics..." : "Loading admin analytics..."} />}
+      {overview && activeSection === "overview" && <section id="admin-overview" className="scroll-mt-24">
           <div className="mb-5">
             <p className="flex items-center gap-2 text-xs font-semibold uppercase tracking-wider text-primary-700"><BarChart3 size={14} />Platform overview</p>
             <h2 className="mt-1 text-2xl font-bold">Operational snapshot</h2>
             <p className="mt-1 text-sm text-neutral-500">Live totals from the platform’s existing account, scraping, verification, messaging, and billing records.</p>
           </div>
-          <div className="mb-6 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-            {[
-              { label: "Users & active plans", value: `${overview.counts.users ?? overview.users.length} · ${overview.counts.active_subscriptions ?? 0}`, detail: "Users · subscriptions" },
-              { label: "Scrape jobs", value: (overview.counts.scraping_runs ?? 0) + (overview.counts.domain_parsing_runs ?? 0) + (overview.counts.maps_searches ?? 0), detail: "Email · domain · Maps" },
-              { label: "Domains discovered / valid", value: `${((overview.counts.scrape_results ?? 0) + (overview.counts.domain_parse_results ?? 0)).toLocaleString()} · ${(overview.counts.valid_domains ?? 0).toLocaleString()}`, detail: "Domain records · completed results" },
-              { label: "Emails extracted & verified", value: `${(overview.counts.email_contacts ?? 0).toLocaleString()} · ${(overview.counts.verified_emails ?? 0).toLocaleString()}`, detail: "Contacts · verified results" },
-              { label: "Messages & active SMTP", value: `${(overview.counts.messages_sent ?? 0).toLocaleString()} · ${(overview.counts.active_smtp_accounts ?? 0).toLocaleString()}`, detail: "Sent · active accounts" },
-            ].map((metric) => <article key={metric.label} className="rounded-2xl border border-neutral-200 bg-white p-4 shadow-sm">
-              <p className="text-xs font-medium text-neutral-500">{metric.label}</p>
-              <p className="mt-3 text-2xl font-semibold tracking-tight">{typeof metric.value === "number" ? metric.value.toLocaleString() : metric.value}</p>
-              <p className="mt-1 text-[11px] text-neutral-400">{metric.detail}</p>
+          <div className="grid grid-cols-1 gap-4 min-[400px]:grid-cols-2 md:grid-cols-3 xl:grid-cols-6">
+            {overviewMetricKeys.map((key) => <article key={key} className="rounded-xl border border-neutral-200 bg-white p-4 shadow-sm sm:p-5">
+              <p className="text-sm font-medium text-neutral-500">{countLabels[key] ?? key}</p>
+              <p className="mt-3 text-3xl font-semibold tracking-tight">{(overview.counts[key] ?? 0).toLocaleString()}</p>
             </article>)}
           </div>
-          <section aria-label="Recent platform activity" className="mb-8 grid gap-5 xl:grid-cols-2">
-            <article className="overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm">
-              <header className="flex items-center gap-2 border-b border-neutral-200 p-4 font-semibold"><Activity size={16} />Recent platform jobs</header>
-              <div className="divide-y divide-neutral-100">
-                {overview.recent_runs.map((run) => <div key={run.id} className="flex items-center justify-between gap-3 p-4">
-                  <div className="min-w-0"><p className="truncate text-sm font-medium">{run.domain}</p><p className="mt-1 text-xs text-neutral-500">{run.total_emails.toLocaleString()} extracted emails</p></div>
-                  <div className="shrink-0 text-right"><span className="rounded-full bg-neutral-100 px-2.5 py-1 text-[10px] font-medium capitalize text-neutral-600">{run.status}</span><time className="mt-2 block text-[11px] text-neutral-400">{new Date(run.created_at).toLocaleString()}</time></div>
-                </div>)}
-                {overview.recent_runs.length === 0 && <p className="p-5 text-sm text-neutral-500">No recent scrape jobs.</p>}
-              </div>
-            </article>
-            <article id="admin-support" className="scroll-mt-24 overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm">
-              <header className="flex items-center gap-2 border-b border-neutral-200 p-4 font-semibold"><LifeBuoy size={16} />Support &amp; system activity</header>
-              <p className="border-b border-neutral-100 px-4 py-3 text-xs text-neutral-500">Recent administrative notices from the existing audit log. A ticket inbox is not configured in the current database.</p>
-              <div className="divide-y divide-neutral-100">
-                {overview.audit_log.map((entry) => <article key={entry.id} className="p-4">
-                  <p className="text-sm font-medium capitalize">{entry.action.replace(/_/g, " ")}</p>
-                  <time className="mt-1 block text-xs text-neutral-500">{new Date(entry.created_at).toLocaleString()}</time>
-                </article>)}
-                {overview.audit_log.length === 0 && <p className="p-5 text-sm text-neutral-500">No system notices or administrative activity recorded.</p>}
-              </div>
-            </article>
-          </section>
-        </section>
+      </section>}
+      {overview && activeSection === "site-settings" && <>
         <section id="admin-site-settings" className="mb-6 scroll-mt-24 border border-neutral-200 bg-white rounded-lg">
           <header className="p-5 border-b border-neutral-200"><h2 className="font-semibold">Global settings</h2></header>
           {settingsDraft && <div className="p-5 grid gap-5 md:grid-cols-3 xl:grid-cols-5 items-end">
@@ -885,11 +1340,13 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
         </section>
         <section className="mb-6 overflow-hidden rounded-lg border border-neutral-200 bg-white">
           <header className="flex items-center justify-between gap-3 border-b border-neutral-200 p-5"><div><h2 className="font-semibold">Manual deposit review</h2><p className="mt-1 text-sm text-neutral-500">Approving a deposit immediately adds its purchased credits.</p></div><button onClick={() => void loadManualDeposits()} disabled={loadingDeposits} aria-label="Refresh manual deposits" title="Refresh deposits" className="rounded-lg border border-neutral-200 p-2 disabled:opacity-50">{loadingDeposits ? <Loader2 className="animate-spin" size={17} /> : <RefreshCw size={17} />}</button></header>
-          {loadingDeposits ? <p className="p-6 text-sm text-neutral-500">Loading deposits…</p> : manualDeposits.length === 0 ? <p className="p-6 text-sm text-neutral-500">No deposits are waiting for review.</p> : <div className="divide-y divide-neutral-100">{manualDeposits.map((deposit) => <article key={deposit.reference} className="flex flex-wrap items-center justify-between gap-4 p-5">
+          {loadingDeposits ? <NetvantagePreloader statusText="Loading manual deposits..." /> : manualDeposits.length === 0 ? <p className="p-6 text-sm text-neutral-500">No deposits are waiting for review.</p> : <div className="divide-y divide-neutral-100">{manualDeposits.map((deposit) => <article key={deposit.reference} className="flex flex-wrap items-center justify-between gap-4 p-5">
             <div className="min-w-0"><p className="text-sm font-medium">{deposit.user_email}</p><p className="mt-1 font-mono text-xs text-neutral-500">{deposit.reference}</p><p className="mt-1 text-xs text-neutral-500">{deposit.currency} {(deposit.amount_minor / 100).toLocaleString()} · {deposit.credits.toLocaleString()} credits · {new Date(deposit.created_at).toLocaleString()}</p></div>
             <div className="flex items-center gap-2">{deposit.proof_url && <a href={deposit.proof_url} target="_blank" rel="noreferrer" className="rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium">View proof</a>}<button onClick={() => void reviewManualDeposit(deposit, "reject")} disabled={reviewingReference === deposit.reference} className="rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium text-red-700 disabled:opacity-50">Reject</button><button onClick={() => void reviewManualDeposit(deposit, "approve")} disabled={reviewingReference === deposit.reference} className="rounded-lg bg-green-700 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">{reviewingReference === deposit.reference ? "Reviewing…" : "Approve"}</button></div>
           </article>)}</div>}
         </section>
+      </>}
+      {overview && activeSection === "maps-settings" && <>
         <section id="admin-maps-settings" className="mb-6 scroll-mt-24 border border-neutral-200 bg-white rounded-lg">
           <header className="p-5 border-b border-neutral-200"><h2 className="font-semibold">Maps &amp; search provider settings</h2><p className="mt-1 text-sm text-neutral-500">Credentials are saved server-side and never returned to this page. The current schema stores Maps search queries and result counts, not individual Places results.</p></header>
           <div className="grid gap-5 p-5 md:grid-cols-2">
@@ -929,89 +1386,155 @@ export function AdminDashboard({ onUnauthorized }: { onUnauthorized: () => void 
             </div>
           </div>
         </section>
-        <section className="grid grid-cols-2 md:grid-cols-3 xl:grid-cols-6 gap-3 mb-8">{Object.entries(overview.counts).map(([key, count]) => <div key={key} className="border border-neutral-200 bg-white rounded-lg p-4"><p className="text-xs text-neutral-500">{countLabels[key] ?? key}</p><p className="text-2xl font-semibold mt-2">{count.toLocaleString()}</p></div>)}</section>
-        <div className="grid xl:grid-cols-[minmax(0,1.3fr)_minmax(320px,0.7fr)] gap-6 items-start">
-          <section id="admin-users" className="scroll-mt-24 border border-neutral-200 bg-white rounded-lg">
-            <header className="p-5 border-b border-neutral-200 flex flex-wrap items-center justify-between gap-3"><h2 className="font-semibold flex items-center gap-2"><Users size={17} />Accounts</h2><div className="flex flex-wrap items-center gap-2"><label className="text-xs text-neutral-500">Grant<input type="number" min={1} max={100000000} value={creditGrantAmount} onChange={(event) => setCreditGrantAmount(Number(event.target.value))} className="ml-2 w-28 px-2 py-1.5 border border-neutral-200 rounded text-sm text-neutral-800" /></label><input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Filter by email" className="max-w-56 min-w-0 px-3 py-2 border border-neutral-200 rounded-lg text-sm" /></div></header>
-            <div className="overflow-x-auto"><table className="w-full min-w-[760px] text-sm text-left"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Account</th><th className="p-3">Joined</th><th className="p-3">Last active</th><th className="p-3">Available credits</th><th className="p-3">Access</th></tr></thead><tbody className="divide-y divide-neutral-100">{filteredUsers.map((item) => <Fragment key={item.id}>
-              <tr>
-                <td className="p-3"><div className="flex items-center gap-2.5"><span className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-50 text-primary-700"><UserRound size={17} /></span><div className="min-w-0"><p className="truncate font-medium">{item.email ?? "No email"}</p><button type="button" onClick={() => void toggleUserHistory(item)} aria-expanded={expandedUserId === item.id} className="mt-0.5 text-xs font-medium text-primary-700 hover:underline">{expandedUserId === item.id ? "Hide account history" : "View account history"}</button></div></div></td>
-                <td className="whitespace-nowrap p-3">{new Date(item.created_at).toLocaleDateString()}</td>
-                <td className="whitespace-nowrap p-3"><span>{item.last_sign_in_at ? new Date(item.last_sign_in_at).toLocaleDateString() : "Never"}</span><span className={`mt-1 block text-[11px] ${item.last_sign_in_at && Date.now() - new Date(item.last_sign_in_at).getTime() < 30 * 86400000 ? "text-green-700" : "text-neutral-400"}`}>{item.last_sign_in_at && Date.now() - new Date(item.last_sign_in_at).getTime() < 30 * 86400000 ? "Recently active" : "No recent sign-in"}</span></td>
-                <td className="p-3"><span className="block whitespace-nowrap">{item.credit_balance ? (Number(item.credit_balance.daily_remaining) + Number(item.credit_balance.subscription_remaining) + Number(item.credit_balance.purchased_credits)).toLocaleString() : "Not initialized"}</span>{item.credit_balance && <span className="text-xs text-neutral-500">{Number(item.credit_balance.daily_remaining).toLocaleString()} daily + {Number(item.credit_balance.subscription_remaining).toLocaleString()} plan + {Number(item.credit_balance.purchased_credits).toLocaleString()} wallet</span>}<button onClick={() => void grantCredits(item)} disabled={!Number.isInteger(creditGrantAmount) || creditGrantAmount < 1} className="mt-1 inline-flex items-center gap-1 rounded border border-neutral-200 px-2 py-1 text-xs hover:border-primary-300 hover:text-primary-700 disabled:opacity-50"><Coins size={12} />Grant</button></td>
-                <td className="p-3"><button onClick={() => void setRole(item, item.roles.includes("admin") ? "user" : "admin")} disabled={item.id === user?.id} className="rounded border border-neutral-200 px-2.5 py-1 text-xs disabled:opacity-50">{item.roles.includes("admin") ? "Remove admin" : "Make admin"}</button></td>
-              </tr>
-              {expandedUserId === item.id && <tr><td colSpan={5} className="bg-neutral-50 p-4">
-                {loadingHistoryId === item.id ? <p className="py-6 text-center text-sm text-neutral-500"><Loader2 className="mr-2 inline animate-spin" size={16} />Loading account history...</p> : userHistory[item.id] ? <div>
-                  {userHistory[item.id].credit_account && <p className="mb-3 rounded-lg border border-neutral-200 bg-white p-3 text-xs text-neutral-600">Credit account: {String(userHistory[item.id].credit_account?.daily_remaining ?? 0)} daily · {String(userHistory[item.id].credit_account?.purchased_credits ?? 0)} wallet · reset {String(userHistory[item.id].credit_account?.daily_reset_date ?? "unavailable")}</p>}
-                  <div className="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
-                    {[
-                      { title: "Domain Scraping History", records: [...userHistory[item.id].domain_runs, ...userHistory[item.id].domain_results] },
-                      { title: "Maps Search History", records: userHistory[item.id].map_searches },
-                      { title: "Email Scraping History", records: [...userHistory[item.id].email_runs, ...userHistory[item.id].email_results] },
-                      { title: "Email Verifier History", records: [...userHistory[item.id].verifier_runs, ...userHistory[item.id].verifier_results] },
-                      { title: "Messages, Campaigns & Replies", records: [...userHistory[item.id].saved_messages, ...userHistory[item.id].campaigns, ...userHistory[item.id].message_threads, ...userHistory[item.id].message_replies] },
-                      { title: "SMTP Accounts & Delivery Stats", records: userHistory[item.id].smtp_accounts.map((account): Record<string, unknown> => {
-                        const attempts = userHistory[item.id].smtp_attempts.filter((attempt) => attempt.smtp_config_id === account.id);
-                        return {
-                          ...account,
-                          attempts: attempts.length,
-                          sent_attempts: attempts.filter((attempt) => attempt.outcome === "sent").length,
-                          failed_attempts: attempts.filter((attempt) => attempt.outcome === "failed").length,
-                          throttled_attempts: attempts.filter((attempt) => attempt.outcome === "throttled").length,
-                        };
-                      }) },
-                      { title: "Subscription & Billing", records: [...userHistory[item.id].subscriptions, ...userHistory[item.id].wallet_payments, ...userHistory[item.id].credit_transactions] },
-                    ].map((panel) => <section key={panel.title} className="overflow-hidden rounded-lg border border-neutral-200 bg-white">
-                      <header className="flex items-center justify-between gap-2 border-b border-neutral-100 px-3 py-2.5"><h3 className="text-xs font-semibold">{panel.title}</h3><span className="rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] text-neutral-500">{panel.records.length}</span></header>
-                      <div className="max-h-52 divide-y divide-neutral-100 overflow-y-auto">
-                        {panel.records.slice(0, 12).map((record, index) => <article key={String(record.id ?? `${panel.title}-${index}`)} className="px-3 py-2">
-                          <p className="truncate text-xs font-medium">{adminHistoryTitle(record)}</p>
-                          <p className="mt-0.5 truncate text-[10px] text-neutral-500">{adminHistoryDetail(record)}</p>
-                          {typeof record.created_at === "string" && <time className="mt-0.5 block text-[10px] text-neutral-400">{new Date(record.created_at).toLocaleString()}</time>}
-                        </article>)}
-                        {panel.records.length === 0 && <p className="p-3 text-[11px] text-neutral-400">No records available.</p>}
-                      </div>
-                    </section>)}
-                  </div>
-                </div> : <p className="py-6 text-center text-sm text-neutral-500">Account history is unavailable.</p>}
-              </td></tr>}
-            </Fragment>)}{filteredUsers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-neutral-500">No matching accounts.</td></tr>}</tbody></table></div>
+      </>}
+      {overview && activeSection === "users" && <>
+        {selectedProfile ? <AdminUserDetailProfile
+          targetUser={selectedProfile}
+          currentAdminId={user?.id}
+          history={userHistory[selectedProfile.id]}
+          historyLoading={loadingHistoryId === selectedProfile.id}
+          grantAmount={creditGrantAmount}
+          onBack={() => {
+            setProfileUserId("");
+            window.scrollTo({ top: 0, behavior: "smooth" });
+          }}
+          onGrant={grantCredits}
+          onSetRole={setRole}
+        /> : <>
+          <section className="mb-6 flex items-center gap-4 rounded-lg border border-neutral-200 bg-white p-4 sm:p-5">
+            <span className="flex h-11 w-11 shrink-0 items-center justify-center rounded-full bg-primary-50 text-primary-700"><Users size={20} /></span>
+            <div><p className="text-sm text-neutral-500">Registered users</p><p className="mt-1 text-2xl font-semibold">{overview.counts.users.toLocaleString()}</p></div>
+          </section>
+          <section id="admin-users" className="scroll-mt-24 overflow-hidden rounded-lg border border-neutral-200 bg-white">
+            <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4 sm:p-5">
+              <h2 className="flex items-center gap-2 font-semibold"><Users size={17} />Accounts</h2>
+              <div className="flex w-full flex-wrap items-center gap-3 sm:w-auto">
+                <label className="text-xs text-neutral-500">Grant credits<input type="number" min={1} max={100000000} value={creditGrantAmount} onChange={(event) => setCreditGrantAmount(Number(event.target.value))} className="ml-2 w-28 rounded border border-neutral-200 px-2 py-1.5 text-sm text-neutral-800" /></label>
+                <input value={query} onChange={(event) => setQuery(event.target.value)} placeholder="Filter by email" className="min-w-0 flex-1 rounded-lg border border-neutral-200 px-3 py-2 text-sm sm:max-w-56" />
+              </div>
+            </header>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[760px] text-left text-sm">
+                <thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Account</th><th className="p-3">Joined</th><th className="p-3">Last active</th><th className="p-3">Available credits</th><th className="p-3">Access</th></tr></thead>
+                <tbody className="divide-y divide-neutral-100">
+                  {filteredUsers.map((item) => <tr key={item.id} tabIndex={0} role="button" aria-label={`Open ${item.email ?? "user"} profile`} onClick={() => void openUserProfile(item)} onKeyDown={(event) => {
+                    if (event.target === event.currentTarget && (event.key === "Enter" || event.key === " ")) {
+                      event.preventDefault();
+                      void openUserProfile(item);
+                    }
+                  }} className="cursor-pointer outline-none hover:bg-neutral-50 focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-primary-500">
+                    <td className="p-3"><div className="flex min-w-0 items-center gap-2.5">
+                      <button type="button" onClick={(event) => { event.stopPropagation(); void openUserProfile(item); }} aria-label={`View ${item.email ?? "user"} profile`} className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-50 text-primary-700"><UserRound size={17} /></button>
+                      <button type="button" onClick={(event) => { event.stopPropagation(); void openUserProfile(item); }} className="min-w-0 truncate text-left font-medium hover:text-primary-700">{item.email ?? "No email"}<span className="mt-0.5 block text-xs font-normal text-primary-700">View profile</span></button>
+                    </div></td>
+                    <td className="whitespace-nowrap p-3">{new Date(item.created_at).toLocaleDateString()}</td>
+                    <td className="whitespace-nowrap p-3"><span>{item.last_sign_in_at ? new Date(item.last_sign_in_at).toLocaleDateString() : "Never"}</span><span className={`mt-1 block text-[11px] ${item.last_sign_in_at && Date.now() - new Date(item.last_sign_in_at).getTime() < 30 * 86400000 ? "text-green-700" : "text-neutral-400"}`}>{item.last_sign_in_at && Date.now() - new Date(item.last_sign_in_at).getTime() < 30 * 86400000 ? "Recently active" : "No recent sign-in"}</span></td>
+                    <td className="p-3"><span className="block whitespace-nowrap">{item.credit_balance ? (Number(item.credit_balance.daily_remaining) + Number(item.credit_balance.subscription_remaining) + Number(item.credit_balance.purchased_credits)).toLocaleString() : "Not initialized"}</span>{item.credit_balance && <span className="text-xs text-neutral-500">{Number(item.credit_balance.daily_remaining).toLocaleString()} daily + {Number(item.credit_balance.subscription_remaining).toLocaleString()} plan + {Number(item.credit_balance.purchased_credits).toLocaleString()} wallet</span>}<button type="button" onClick={(event) => { event.stopPropagation(); void grantCredits(item); }} disabled={!Number.isInteger(creditGrantAmount) || creditGrantAmount < 1} className="mt-1 inline-flex items-center gap-1 rounded border border-neutral-200 px-2 py-1 text-xs hover:border-primary-300 hover:text-primary-700 disabled:opacity-50"><Coins size={12} />Grant</button></td>
+                    <td className="p-3"><button type="button" onClick={(event) => { event.stopPropagation(); void setRole(item, item.roles.includes("admin") ? "user" : "admin"); }} disabled={item.id === user?.id} className="whitespace-nowrap rounded border border-neutral-200 px-2.5 py-1 text-xs disabled:opacity-50">{item.roles.includes("admin") ? "Remove admin" : "Make admin"}</button></td>
+                  </tr>)}
+                  {filteredUsers.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-neutral-500">No matching accounts.</td></tr>}
+                </tbody>
+              </table>
+            </div>
             <p className="border-t border-neutral-200 p-4 text-xs text-neutral-500">Showing {filteredUsers.length.toLocaleString()} of {overview.users.length.toLocaleString()} accounts.</p>
           </section>
-          <div className="space-y-6">
-            <section className="border border-neutral-200 bg-white rounded-lg"><h2 className="p-5 font-semibold border-b border-neutral-200">Recent scrape jobs</h2><div className="divide-y divide-neutral-100">{overview.recent_runs.map((run) => <article key={run.id} className="p-4"><div className="flex justify-between gap-3"><span className="font-mono text-sm truncate">{run.domain}</span><span className="text-xs text-neutral-500">{run.status}</span></div><p className="mt-1 text-xs text-neutral-500">{run.total_emails} contacts · {new Date(run.created_at).toLocaleString()}</p></article>)}{overview.recent_runs.length === 0 && <p className="p-5 text-sm text-neutral-500">No jobs recorded.</p>}</div></section>
-            <section className="border border-neutral-200 bg-white rounded-lg"><h2 className="p-5 font-semibold border-b border-neutral-200">Admin activity</h2><div className="divide-y divide-neutral-100">{overview.audit_log.map((entry) => <article key={entry.id} className="p-4"><p className="text-sm">{entry.action.replace(/_/g, " ")}</p><p className="mt-1 text-xs text-neutral-500">{new Date(entry.created_at).toLocaleString()}</p></article>)}{overview.audit_log.length === 0 && <p className="p-5 text-sm text-neutral-500">No admin actions recorded.</p>}</div></section>
-          </div>
-        </div>
+        </>}
+      </>}
+      {overview && activeSection === "general-data" && <>
         <section id="admin-general-data" className="mt-6 scroll-mt-24 overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm">
           <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-5">
-            <div><h2 className="font-semibold">General Data</h2><p className="mt-1 text-sm text-neutral-500">Platform-wide emails and domain records, grouped by source batch.</p></div>
-            <div className="flex rounded-lg bg-neutral-100 p-1" role="group" aria-label="General data type">
-              <button type="button" onClick={() => setGeneralView("emails")} aria-pressed={generalView === "emails"} className={`rounded-md px-3 py-2 text-xs font-medium ${generalView === "emails" ? "bg-white text-primary-700 shadow-sm" : "text-neutral-500"}`}>General Emails</button>
-              <button type="button" onClick={() => setGeneralView("domains")} aria-pressed={generalView === "domains"} className={`rounded-md px-3 py-2 text-xs font-medium ${generalView === "domains" ? "bg-white text-primary-700 shadow-sm" : "text-neutral-500"}`}>General Domains</button>
-            </div>
+            <div><h2 className="font-semibold">General Data / Contacts</h2><p className="mt-1 text-sm text-neutral-500">Browse platform-wide records by category with search and pagination.</p></div>
           </header>
+          <nav aria-label="General Data groups" className="grid grid-cols-2 gap-2 border-b border-neutral-200 p-3 sm:grid-cols-4">
+            {([
+              ["domains", "Domains", generalCounts ? generalCounts.scraped_domains + generalCounts.parsed_domains : null],
+              ["emails", "Emails / Contacts", generalCounts?.contacts ?? null],
+              ["jobs", "Scrape Jobs", generalCounts ? generalCounts.email_jobs + generalCounts.domain_jobs : null],
+              ["campaigns", "Campaigns & Templates", generalCounts ? generalCounts.campaigns + generalCounts.templates : null],
+            ] as const).map(([view, label, count]) => <button
+              key={view}
+              type="button"
+              onClick={() => {
+                setGeneralView(view);
+                setGeneralRecordsQuery("");
+                setGeneralRecordsPage(0);
+              }}
+              aria-pressed={generalView === view}
+              className={`flex min-w-0 items-center justify-between gap-2 rounded-lg border px-3 py-2.5 text-left text-xs font-semibold sm:text-sm ${generalView === view ? "border-primary-300 bg-primary-50 text-primary-800" : "border-neutral-200 text-neutral-600 hover:bg-neutral-50"}`}
+            ><span className="truncate">{label}</span><span className="shrink-0 rounded-full bg-white px-2 py-0.5 text-[11px] text-neutral-600">{count === null ? "…" : count.toLocaleString()}</span></button>)}
+          </nav>
           {generalView === "emails" ? <>
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4">
-              <p className="text-xs text-neutral-500">Collected email addresses across accounts, with source run, owner, and suppression status.</p>
+              <p className="text-xs text-neutral-500">Extracted addresses across accounts, including owner, source, verification and contact status.</p>
               <div className="flex w-full gap-2 sm:w-auto"><input value={contactQuery} onChange={(event) => { setContactQuery(event.target.value); setContactPage(0); }} placeholder="Search email addresses" className="min-w-0 flex-1 rounded-lg border border-neutral-200 px-3 py-2 text-sm sm:w-64" /><button type="button" onClick={() => downloadAdminCsv("general-emails-page.csv", [["email", "domain", "user_id", "source_run_id", "status", "last_seen_at"], ...contacts.map((contact) => [contact.email, contact.domain ?? "", contact.user_id, contact.source_run_id ?? "", contact.suppressed_at ? "suppressed" : contact.last_sent_at ? "previously_sent" : "available", contact.last_seen_at])])} disabled={!contacts.length} className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium disabled:opacity-50"><Download size={14} />Export page</button></div>
             </div>
-            <div className="overflow-x-auto"><table className="w-full min-w-[850px] text-left text-sm"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Email</th><th className="p-3">Domain</th><th className="p-3">Owner</th><th className="p-3">Source batch</th><th className="p-3">Last seen</th><th className="p-3">Status / action</th></tr></thead><tbody className="divide-y divide-neutral-100">{contactsLoading && contacts.length === 0 ? <tr><td colSpan={6} className="p-8 text-center text-neutral-500"><Loader2 className="mx-auto mb-2 animate-spin" size={18} />Loading email records</td></tr> : contacts.map((contact) => <tr key={contact.id}><td className="p-3 font-mono">{contact.email}</td><td className="p-3">{contact.domain ?? "—"}</td><td className="p-3 font-mono text-xs">{contact.user_id}</td><td className="p-3 font-mono text-xs">{contact.source_run_id ?? "Unknown source"}</td><td className="whitespace-nowrap p-3">{new Date(contact.last_seen_at).toLocaleDateString()}</td><td className="p-3"><span className="mr-2 text-xs">{contact.suppressed_at ? "Suppressed" : contact.last_sent_at ? "Previously sent" : "Available"}</span><button onClick={() => void setSuppressed(contact, !contact.suppressed_at)} className="rounded border border-neutral-200 px-2 py-1 text-xs">{contact.suppressed_at ? "Restore" : "Suppress"}</button></td></tr>)}{!contactsLoading && contacts.length === 0 && <tr><td colSpan={6} className="p-8 text-center text-neutral-500">No matching email records.</td></tr>}</tbody></table></div>
+            <div className="overflow-x-auto"><table className="w-full min-w-[950px] text-left text-sm"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Email</th><th className="p-3">Domain</th><th className="p-3">Owner</th><th className="p-3">Source batch</th><th className="p-3">Verification</th><th className="p-3">Contact status</th><th className="p-3">Last seen</th></tr></thead><tbody className="divide-y divide-neutral-100">{contactsLoading && contacts.length === 0 ? <tr><td colSpan={7} className="p-8 text-center text-neutral-500"><Loader2 className="mx-auto mb-2 animate-spin" size={18} />Loading email records</td></tr> : contacts.map((contact) => <tr key={contact.id}><td className="p-3 font-mono">{contact.email}</td><td className="p-3">{contact.domain ?? "—"}</td><td className="p-3 font-mono text-xs">{contact.user_id}</td><td className="p-3 font-mono text-xs">{contact.source_run_id ?? "Unknown source"}</td><td className="p-3 capitalize">{contact.verification_status?.replace(/_/g, " ") ?? "Not verified"}</td><td className="p-3"><span className="mr-2 text-xs">{contact.suppressed_at ? "Suppressed" : contact.last_sent_at ? "Previously sent" : "Available"}</span><button type="button" onClick={() => void setSuppressed(contact, !contact.suppressed_at)} className="rounded border border-neutral-200 px-2 py-1 text-xs">{contact.suppressed_at ? "Restore" : "Suppress"}</button></td><td className="whitespace-nowrap p-3">{new Date(contact.last_seen_at).toLocaleDateString()}</td></tr>)}{!contactsLoading && contacts.length === 0 && <tr><td colSpan={7} className="p-8 text-center text-neutral-500">No matching email records.</td></tr>}</tbody></table></div>
             <footer className="flex items-center justify-between border-t border-neutral-200 p-4 text-xs text-neutral-500"><span>{contactTotal.toLocaleString()} emails · page {contactPage + 1}</span><div className="flex gap-2"><button disabled={contactPage === 0 || contactsLoading} onClick={() => setContactPage((page) => page - 1)} className="rounded border border-neutral-200 px-3 py-1.5 disabled:opacity-40">Previous</button><button disabled={(contactPage + 1) * 50 >= contactTotal || contactsLoading} onClick={() => setContactPage((page) => page + 1)} className="rounded border border-neutral-200 px-3 py-1.5 disabled:opacity-40">Next</button></div></footer>
-          </> : <>
+          </> : generalView === "domains" ? <>
             <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4">
               <div className="flex flex-wrap gap-2" role="group" aria-label="Domain source">
-                <button type="button" onClick={() => { setDomainSource("scraped"); setDomainPage(0); }} aria-pressed={domainSource === "scraped"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${domainSource === "scraped" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Scraped domains</button>
-                <button type="button" onClick={() => { setDomainSource("parsed"); setDomainPage(0); }} aria-pressed={domainSource === "parsed"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${domainSource === "parsed" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Extracted domains</button>
+                <button type="button" onClick={() => { setDomainSource("scraped"); setDomainPage(0); }} aria-pressed={domainSource === "scraped"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${domainSource === "scraped" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Scraped domains ({generalCounts?.scraped_domains.toLocaleString() ?? "…"})</button>
+                <button type="button" onClick={() => { setDomainSource("parsed"); setDomainPage(0); }} aria-pressed={domainSource === "parsed"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${domainSource === "parsed" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Extracted domains ({generalCounts?.parsed_domains.toLocaleString() ?? "…"})</button>
               </div>
               <div className="flex w-full gap-2 sm:w-auto"><input value={domainSearchDraft} onChange={(event) => setDomainSearchDraft(event.target.value)} onKeyDown={(event) => { if (event.key === "Enter") { setDomainQuery(domainSearchDraft); setDomainPage(0); } }} placeholder="Search domains" className="min-w-0 flex-1 rounded-lg border border-neutral-200 px-3 py-2 text-sm sm:w-64" /><button type="button" onClick={() => { setDomainQuery(domainSearchDraft); setDomainPage(0); }} disabled={contactsLoading} className="rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium disabled:opacity-50">Search</button><button type="button" onClick={() => downloadAdminCsv("general-domains-page.csv", [["domain", "run_id", "user_id", "status", "created_at"], ...domainRecords.map((record) => [record.domain ?? "", record.run_id, record.user_id, record.status ?? record.category ?? "", record.created_at])])} disabled={!domainRecords.length} className="inline-flex shrink-0 items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium disabled:opacity-50"><Download size={14} />Export page</button></div>
             </div>
             <div className="overflow-x-auto"><table className="w-full min-w-[750px] text-left text-sm"><thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3">Domain</th><th className="p-3">Batch / run</th><th className="p-3">Owner</th><th className="p-3">Classification</th><th className="p-3">Source / date</th></tr></thead><tbody className="divide-y divide-neutral-100">{contactsLoading && domainRecords.length === 0 ? <tr><td colSpan={5} className="p-8 text-center text-neutral-500"><Loader2 className="mx-auto mb-2 animate-spin" size={18} />Loading domain records</td></tr> : domainRecords.map((record) => <tr key={record.id}><td className="p-3 font-mono">{record.domain ?? "No official domain"}</td><td className="p-3 font-mono text-xs">{record.run_id}</td><td className="p-3 font-mono text-xs">{record.user_id}</td><td className="p-3">{record.status ?? record.category ?? "Extracted"}</td><td className="p-3 text-xs text-neutral-500">{record.source_page_url ?? new Date(record.created_at).toLocaleString()}</td></tr>)}{!contactsLoading && domainRecords.length === 0 && <tr><td colSpan={5} className="p-8 text-center text-neutral-500">No domain records match this filter.</td></tr>}</tbody></table></div>
             <footer className="flex items-center justify-between border-t border-neutral-200 p-4 text-xs text-neutral-500"><span>{domainTotal.toLocaleString()} domain records · page {domainPage + 1}</span><div className="flex gap-2"><button disabled={domainPage === 0 || contactsLoading} onClick={() => setDomainPage((page) => page - 1)} className="rounded border border-neutral-200 px-3 py-1.5 disabled:opacity-40">Previous</button><button disabled={(domainPage + 1) * 50 >= domainTotal || contactsLoading} onClick={() => setDomainPage((page) => page + 1)} className="rounded border border-neutral-200 px-3 py-1.5 disabled:opacity-40">Next</button></div></footer>
+          </> : <>
+            <div className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4">
+              <div className="flex flex-wrap gap-2">
+                {generalView === "jobs" ? <>
+                  <button type="button" onClick={() => { setGeneralJobView("email_jobs"); setGeneralRecordsPage(0); }} aria-pressed={generalJobView === "email_jobs"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${generalJobView === "email_jobs" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Email jobs ({generalCounts?.email_jobs.toLocaleString() ?? "…"})</button>
+                  <button type="button" onClick={() => { setGeneralJobView("domain_jobs"); setGeneralRecordsPage(0); }} aria-pressed={generalJobView === "domain_jobs"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${generalJobView === "domain_jobs" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Domain jobs ({generalCounts?.domain_jobs.toLocaleString() ?? "…"})</button>
+                </> : <>
+                  <button type="button" onClick={() => { setGeneralCampaignView("campaigns"); setGeneralRecordsPage(0); }} aria-pressed={generalCampaignView === "campaigns"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${generalCampaignView === "campaigns" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Campaigns ({generalCounts?.campaigns.toLocaleString() ?? "…"})</button>
+                  <button type="button" onClick={() => { setGeneralCampaignView("templates"); setGeneralRecordsPage(0); }} aria-pressed={generalCampaignView === "templates"} className={`rounded-full px-3 py-1.5 text-xs font-medium ${generalCampaignView === "templates" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}>Templates ({generalCounts?.templates.toLocaleString() ?? "…"})</button>
+                </>}
+              </div>
+              <input value={generalRecordsQuery} onChange={(event) => { setGeneralRecordsQuery(event.target.value); setGeneralRecordsPage(0); }} placeholder={generalView === "jobs" ? "Filter by domain or source" : generalCampaignView === "campaigns" ? "Filter by campaign status" : "Filter by template subject"} className="min-w-0 flex-1 rounded-lg border border-neutral-200 px-3 py-2 text-sm sm:max-w-72" />
+            </div>
+            <div className="overflow-x-auto">
+              <table className="w-full min-w-[850px] text-left text-sm">
+                <thead className="bg-neutral-50 text-neutral-500"><tr>
+                  <th className="p-3">{generalView === "jobs" ? "Job / source" : generalCampaignView === "campaigns" ? "Campaign" : "Template"}</th>
+                  <th className="p-3">Owner</th>
+                  {generalView === "jobs" ? <><th className="p-3">Status</th><th className="p-3">Processed count</th></> : generalCampaignView === "campaigns" ? <><th className="p-3">Status</th><th className="p-3">Sent</th><th className="p-3">Delivered / failed</th></> : <th className="p-3">Recipients</th>}
+                  <th className="p-3">Created</th>
+                </tr></thead>
+                <tbody className="divide-y divide-neutral-100">
+                  {generalRecordsLoading && generalRecords.length === 0 ? <tr><td colSpan={generalView === "jobs" || generalCampaignView === "templates" ? 5 : 6} className="p-8 text-center text-neutral-500"><Loader2 className="mx-auto mb-2 animate-spin" size={18} />Loading records</td></tr> : generalRecords.map((record) => <tr key={record.id}>
+                    <td className="max-w-sm p-3"><p className="truncate font-medium">{String(record.domain ?? record.source_url ?? record.subject ?? "Campaign")}</p>{generalView === "jobs" && <p className="mt-1 text-xs text-neutral-500">{String(record.source_type ?? (generalJobView === "email_jobs" ? "Email scrape" : "Domain scrape"))}</p>}</td>
+                    <td className="p-3 font-mono text-xs">{record.user_id}</td>
+                    {generalView === "jobs" ? <><td className="p-3">{String(record.status ?? "Unknown")}</td><td className="p-3">{Number(record.total_emails ?? record.total_domains ?? 0).toLocaleString()}</td></> : generalCampaignView === "campaigns" ? <><td className="p-3">{String(record.status ?? "Unknown")}</td><td className="p-3">{Number(record.total_sent ?? 0).toLocaleString()}</td><td className="p-3">{Number(record.delivered_count ?? 0).toLocaleString()} delivered · {Number(record.total_failed ?? 0).toLocaleString()} failed</td></> : <td className="p-3">{String(record.recipient_type ?? "All recipients")}</td>}
+                    <td className="whitespace-nowrap p-3 text-xs text-neutral-500">{new Date(record.created_at).toLocaleString()}</td>
+                  </tr>)}
+                  {!generalRecordsLoading && generalRecords.length === 0 && <tr><td colSpan={generalView === "jobs" || generalCampaignView === "templates" ? 5 : 6} className="p-8 text-center text-neutral-500">No matching records.</td></tr>}
+                </tbody>
+              </table>
+            </div>
+            <footer className="flex items-center justify-between border-t border-neutral-200 p-4 text-xs text-neutral-500">
+              <span>{generalRecordsTotal.toLocaleString()} records · page {generalRecordsPage + 1}</span>
+              <div className="flex gap-2">
+                <button type="button" disabled={generalRecordsPage === 0 || generalRecordsLoading} onClick={() => setGeneralRecordsPage((page) => page - 1)} className="rounded border border-neutral-200 px-3 py-1.5 disabled:opacity-40">Previous</button>
+                <button type="button" disabled={(generalRecordsPage + 1) * 50 >= generalRecordsTotal || generalRecordsLoading} onClick={() => setGeneralRecordsPage((page) => page + 1)} className="rounded border border-neutral-200 px-3 py-1.5 disabled:opacity-40">Next</button>
+              </div>
+            </footer>
           </>}
         </section>
       </>}
+      {overview && activeSection === "support" && <section id="admin-support" className="scroll-mt-24 overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm">
+        <header className="flex items-center gap-2 border-b border-neutral-200 p-4 font-semibold"><LifeBuoy size={16} />Support &amp; system activity</header>
+        <p className="border-b border-neutral-100 px-4 py-3 text-xs text-neutral-500">Recent administrative notices from the existing audit log. A ticket inbox is not configured in the current database.</p>
+        <div className="divide-y divide-neutral-100">
+          {overview.audit_log.map((entry) => <article key={entry.id} className="p-4">
+            <p className="text-sm font-medium capitalize">{entry.action.replace(/_/g, " ")}</p>
+            <time className="mt-1 block text-xs text-neutral-500">{new Date(entry.created_at).toLocaleString()}</time>
+          </article>)}
+          {overview.audit_log.length === 0 && <p className="p-5 text-sm text-neutral-500">No system notices or administrative activity recorded.</p>}
+        </div>
+      </section>}
+      {activeSection === "credit-management" && <AdminCreditManagementPage />}
+      {activeSection === "payment-gateways" && <AdminPaymentGatewaysPage />}
       </main>
     </div>
   );

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "reac
 import { CalendarDays, ChevronDown, ChevronUp, Download, Filter, FolderPlus, Layers3, Loader2, Mail, MessageSquare, Plus, Printer, Search, Send, Trash2, Users } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import type { ScrapeCampaignBatch, ScrapingRun } from "@/lib/types";
 
 interface Contact {
@@ -1218,7 +1219,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
             </div>
             {isExpanded && <div className="border-t border-neutral-200 px-4 py-4 sm:px-5">
               {loadingBatches.has(run.id)
-                ? <p className="flex items-center gap-2 py-5 text-sm text-neutral-500"><Loader2 size={16} className="animate-spin" />Loading batch contacts…</p>
+                ? <NetvantagePreloader statusText="Loading batch contacts..." />
                 : visibleRows.length === 0
                   ? <p className="py-5 text-sm text-neutral-500">No contacts from this batch match the current filters.</p>
                   : <div className="overflow-x-auto">
@@ -1297,7 +1298,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
             <table className="w-full min-w-[760px] text-sm text-left">
               <thead className="bg-neutral-50 text-neutral-500"><tr><th className="p-3 w-10"></th><th className="p-3">Email</th><th className="p-3">Domain</th><th className="p-3">Origin batch</th><th className="p-3">Last scraped</th><th className="p-3">Delivery</th><th className="p-3 w-12"></th></tr></thead>
               <tbody className="divide-y divide-neutral-100">
-                {loading ? <tr><td colSpan={7} className="p-10 text-center text-neutral-500"><Loader2 size={20} className="animate-spin mx-auto mb-2" />Loading contacts</td></tr>
+                {loading ? <tr><td colSpan={7}><NetvantagePreloader statusText="Loading saved contacts..." /></td></tr>
                   : contacts.length === 0 ? <tr><td colSpan={7} className="p-10 text-center text-neutral-500">No contacts match these filters.</td></tr>
                   : contacts.map((contact) => <tr key={contact.id} className="hover:bg-neutral-50">
                     <td className="p-3"><input aria-label={`Select ${contact.email}`} type="checkbox" checked={selected.has(contact.id)} onChange={() => toggleContact(contact.id)} /></td>
@@ -1379,7 +1380,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
             </div>
             {isExpanded && <div className="border-t border-neutral-200 px-4 py-4 sm:px-5">
               {loadingLists.has(list.id)
-                ? <p className="flex items-center gap-2 py-5 text-sm text-neutral-500"><Loader2 size={16} className="animate-spin" />Loading saved-list contacts…</p>
+                ? <NetvantagePreloader statusText="Loading saved-list contacts..." />
                 : rows.length === 0
                   ? <p className="py-5 text-sm text-neutral-500">This list is empty.</p>
                   : <div className="overflow-x-auto">

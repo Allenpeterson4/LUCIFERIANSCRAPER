@@ -4,6 +4,7 @@ import { supabase } from "@/lib/supabase";
 import type { ScrapeCampaignBatch } from "@/lib/types";
 import { useAuth } from "@/lib/auth";
 import { extractEmailAddresses, parseEmailFiles } from "@/lib/emailFileParser";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 
 interface SavedList {
   id: string;
@@ -1015,6 +1016,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
                   className="sr-only" />
               </label>
             </div>
+            {importingFiles && <NetvantagePreloader statusText="Extracting email addresses from your files..." />}
             {importedFiles.length > 0 && <div className="mt-4 rounded-lg border border-green-200 bg-green-50 p-3">
               <p className="mb-2 text-sm font-semibold text-green-900">Imported files · {previewEmailCount.toLocaleString()} unique emails in preview</p>
               <ul className="space-y-1">
@@ -1038,6 +1040,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
             <button onClick={() => void loadList()} disabled={!selectedList || loadingList} className="mt-3 inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium disabled:opacity-50">
               {loadingList ? <Loader2 size={16} className="animate-spin" /> : <ListFilter size={16} />}Load list for review
             </button>
+            {loadingList && <NetvantagePreloader statusText="Loading addresses from the saved list..." />}
             <label className="mt-4 block text-sm font-medium">Loaded addresses<textarea value={input} onChange={(event) => updateInput(event.target.value)} rows={8} placeholder="Choose a saved list to load its addresses" className="mt-2 w-full resize-y rounded-lg border border-neutral-200 px-3 py-2.5 font-mono text-sm" /></label>
           </section>}
 
@@ -1047,6 +1050,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
           <button onClick={() => void verify()} disabled={busy || loadingList || importingFiles || !input.trim()} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50">
             {busy ? <Loader2 size={17} className="animate-spin" /> : <BadgeCheck size={17} />}Check address and domain signals
           </button>
+          {busy && <NetvantagePreloader statusText="Checking address and domain signals..." />}
         </div>
 
         <aside className="h-fit rounded-lg border border-amber-200 bg-amber-50 p-5">
@@ -1138,7 +1142,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
         </div>
         {historyError && <p role="alert" className="mb-3 rounded-lg border border-red-300 bg-red-50 p-3 text-sm text-red-700">{historyError}</p>}
         {historyCacheError && <p role="alert" className="mb-3 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-800">{historyCacheError}</p>}
-        {historyLoading && history.length === 0 ? <p className="rounded-lg border border-neutral-200 bg-white p-5 text-sm text-neutral-500">Loading saved checks...</p>
+        {historyLoading && history.length === 0 ? <NetvantagePreloader statusText="Loading saved verification checks..." />
           : history.length === 0 ? <p className="rounded-lg border border-neutral-200 bg-white p-5 text-sm text-neutral-500">No saved checks yet. Verification results will appear here.</p>
             : <div className="space-y-3">
               {history.map((run) => {
@@ -1207,7 +1211,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
                     </div>
                   </div>
                   {isExpanded && <div className="border-t border-neutral-200">
-                    {loadingRun === run.id ? <p className="p-4 text-sm text-neutral-500">Loading results...</p>
+                    {loadingRun === run.id ? <NetvantagePreloader statusText="Loading verification results..." />
                       : rows ? renderResultTable(rows, historyFilter)
                         : <p className="p-4 text-sm text-neutral-500">No result rows were found for this check.</p>}
                   </div>}

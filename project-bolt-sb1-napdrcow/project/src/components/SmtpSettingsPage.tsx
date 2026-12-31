@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from "react";
 import { AlertCircle, Activity, Check, CheckCircle2, Clock, Edit2, Loader2, Plus, RefreshCw, Server, Trash2, Zap } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { testSmtpConnection } from "@/lib/smtp";
 
 interface SmtpSettings {
@@ -17,6 +18,8 @@ interface SmtpSettings {
   imap_encryption: string;
   imap_username: string | null;
   inbound_webhook_token: string | null;
+  baseline_hourly_limit: number;
+  hourly_limit: number;
   is_active: boolean;
 }
 
@@ -24,15 +27,31 @@ interface SmtpRateState {
   messages_per_minute: number;
   attempts_this_minute: number;
   minute_started_at: string;
+  hourly_attempts: number;
+  hourly_window_started_at: string;
   paused_until: string | null;
+  pause_reason: string | null;
   last_provider_response: string | null;
+  adaptive_hourly_limit: number;
+  baseline_hourly_limit: number;
+  health_score: number;
+  last_adjustment: "up" | "held" | "throttled_down" | "quarantined";
+  last_adjustment_reason: string;
+  last_provider_code: number | null;
+  last_provider_response_at: string | null;
+  cooldown_until: string | null;
+  quarantined_until: string | null;
+  last_latency_ms: number | null;
 }
 
 interface SmtpAttempt {
   id: number;
   recipient: string;
-  outcome: "sent" | "failed" | "throttled";
+  outcome: "sent" | "failed" | "throttled" | "retrying";
   provider_response: string | null;
+  provider_code: number | null;
+  response_category: string | null;
+  latency_ms: number | null;
   created_at: string;
 }
 
@@ -42,6 +61,9 @@ interface SmtpAnalytics {
   failed: number;
   bounced: number;
   pending: number;
+  acceptanceRate: number;
+  throughputMinute: number;
+  throughputHour: number;
   recentAttempts: SmtpAttempt[];
   rateState: SmtpRateState | null;
 }
@@ -56,6 +78,12 @@ function smtpCacheKey(userId: string): string {
   return `netvantage-smtp-page-v1:${userId}`;
 }
 
+function countdownText(value: string | null | undefined, now: number): string {
+  if (!value) return "soon";
+  const seconds = Math.max(0, Math.ceil((new Date(value).getTime() - now) / 1000));
+  return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
+}
+
 function isSmtpSettings(value: unknown): value is SmtpSettings {
   if (!value || typeof value !== "object") return false;
   const config = value as Partial<SmtpSettings>;
@@ -66,6 +94,8 @@ function isSmtpSettings(value: unknown): value is SmtpSettings {
     typeof config.from_email === "string" &&
     typeof config.port === "number" &&
     typeof config.imap_port === "number" &&
+    (typeof config.hourly_limit === "number" || config.hourly_limit === undefined) &&
+    (typeof config.baseline_hourly_limit === "number" || config.baseline_hourly_limit === undefined) &&
     typeof config.is_active === "boolean";
 }
 
@@ -74,18 +104,25 @@ function isSmtpAnalytics(value: unknown): value is SmtpAnalytics {
   const analytics = value as Partial<SmtpAnalytics>;
   const validCounters = ["sent", "delivered", "failed", "bounced", "pending"].every((key) =>
     typeof analytics[key as keyof SmtpAnalytics] === "number"
-  );
+  ) && typeof analytics.acceptanceRate === "number" &&
+    typeof analytics.throughputMinute === "number" &&
+    typeof analytics.throughputHour === "number";
   const validAttempts = Array.isArray(analytics.recentAttempts) && analytics.recentAttempts.every((attempt) =>
     Boolean(attempt) &&
     typeof attempt.id === "number" &&
     typeof attempt.recipient === "string" &&
     typeof attempt.outcome === "string" &&
+    (typeof attempt.provider_code === "number" || attempt.provider_code === null) &&
+    (typeof attempt.response_category === "string" || attempt.response_category === null) &&
+    (typeof attempt.latency_ms === "number" || attempt.latency_ms === null) &&
     typeof attempt.created_at === "string"
   );
   const rate = analytics.rateState;
   const validRate = rate === null || Boolean(rate && typeof rate === "object" &&
     typeof rate.messages_per_minute === "number" &&
-    typeof rate.attempts_this_minute === "number");
+    typeof rate.attempts_this_minute === "number" &&
+    typeof rate.adaptive_hourly_limit === "number" &&
+    typeof rate.health_score === "number");
   return validCounters && validAttempts && validRate;
 }
 
@@ -104,7 +141,11 @@ function readSmtpCache(userId: string | undefined): SmtpPageCache | null {
       }
     }
     return {
-      configs: Array.isArray(cache.configs) ? cache.configs.filter(isSmtpSettings) : [],
+      configs: Array.isArray(cache.configs) ? cache.configs.filter(isSmtpSettings).map((item) => ({
+        ...item,
+        hourly_limit: item.hourly_limit ?? 100,
+        baseline_hourly_limit: item.baseline_hourly_limit ?? 20,
+      })) : [],
       selectedAnalyticsId: typeof cache.selectedAnalyticsId === "string" ? cache.selectedAnalyticsId : null,
       analytics,
     };
@@ -130,6 +171,8 @@ export function SmtpSettingsPage() {
   const [encryption, setEncryption] = useState("tls");
   const [fromEmail, setFromEmail] = useState("");
   const [fromName, setFromName] = useState("");
+  const [hourlyLimit, setHourlyLimit] = useState(100);
+  const [baselineHourlyLimit, setBaselineHourlyLimit] = useState(20);
   const [imapHost, setImapHost] = useState("");
   const [imapPort, setImapPort] = useState(993);
   const [imapEncryption, setImapEncryption] = useState("ssl");
@@ -143,23 +186,32 @@ export function SmtpSettingsPage() {
   const [testingImap, setTestingImap] = useState(false);
   const [statusLoading, setStatusLoading] = useState(false);
   const [feedback, setFeedback] = useState<{ success: boolean; message: string } | null>(null);
+  const [clockNow, setClockNow] = useState(() => Date.now());
 
   const loadAdaptiveStatus = useCallback(async (smtpConfigId: string) => {
     setStatusLoading(true);
-    const [stateResult, attemptsResult, sentResult, failedResult, deliveredResult, bouncedResult, pendingResult] = await Promise.all([
+    const now = new Date();
+    const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1000).toISOString();
+    const hourAgo = new Date(now.getTime() - 60 * 60 * 1000).toISOString();
+    const minuteAgo = new Date(now.getTime() - 60 * 1000).toISOString();
+    const [stateResult, attemptsResult, sentResult, failedResult, deliveredResult, bouncedResult, pendingResult, sentDayResult, attemptsDayResult, attemptsHourResult, attemptsMinuteResult] = await Promise.all([
       supabase.from("smtp_provider_rate_state")
-        .select("messages_per_minute,attempts_this_minute,minute_started_at,paused_until,last_provider_response")
+        .select("messages_per_minute,attempts_this_minute,minute_started_at,hourly_attempts,hourly_window_started_at,paused_until,pause_reason,last_provider_response,adaptive_hourly_limit,baseline_hourly_limit,health_score,last_adjustment,last_adjustment_reason,last_provider_code,last_provider_response_at,cooldown_until,quarantined_until,last_latency_ms")
         .eq("smtp_config_id", smtpConfigId).maybeSingle(),
       supabase.from("smtp_dispatch_attempts")
-        .select("id,recipient,outcome,provider_response,created_at")
+        .select("id,recipient,outcome,provider_response,provider_code,response_category,latency_ms,created_at")
         .eq("smtp_config_id", smtpConfigId).order("created_at", { ascending: false }).limit(20),
       supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).eq("outcome", "sent"),
       supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).eq("outcome", "failed"),
       supabase.from("email_message_threads").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).in("status", ["delivered", "replied"]),
       supabase.from("smtp_bounce_entries").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId),
       supabase.from("campaign_queue").select("recipients,total_sent,total_failed").eq("smtp_config_id", smtpConfigId).in("status", ["queued", "sending"]),
+      supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).eq("outcome", "sent").gte("created_at", dayAgo),
+      supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).gte("created_at", dayAgo),
+      supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).gte("created_at", hourAgo),
+      supabase.from("smtp_dispatch_attempts").select("id", { count: "exact", head: true }).eq("smtp_config_id", smtpConfigId).gte("created_at", minuteAgo),
     ]);
-    const error = stateResult.error ?? attemptsResult.error ?? sentResult.error ?? failedResult.error ?? deliveredResult.error ?? bouncedResult.error ?? pendingResult.error;
+    const error = stateResult.error ?? attemptsResult.error ?? sentResult.error ?? failedResult.error ?? deliveredResult.error ?? bouncedResult.error ?? pendingResult.error ?? sentDayResult.error ?? attemptsDayResult.error ?? attemptsHourResult.error ?? attemptsMinuteResult.error;
     if (error) {
       setStatusLoading(false);
       setFeedback({ success: false, message: `Could not load SMTP analytics: ${error.message}` });
@@ -173,11 +225,19 @@ export function SmtpSettingsPage() {
       bounced: bouncedResult.count ?? 0,
       pending: (pendingResult.data ?? []).reduce((total, campaign) =>
         total + Math.max(0, campaign.recipients.length - campaign.total_sent - campaign.total_failed), 0),
+      acceptanceRate: attemptsDayResult.count ? Math.round((sentDayResult.count ?? 0) * 100 / attemptsDayResult.count) : 0,
+      throughputMinute: attemptsMinuteResult.count ?? 0,
+      throughputHour: attemptsHourResult.count ?? 0,
       recentAttempts: attempts,
       rateState: stateResult.data as SmtpRateState | null,
     };
     setAnalyticsByAccount((current) => ({ ...current, [smtpConfigId]: metrics }));
     setStatusLoading(false);
+  }, []);
+
+  useEffect(() => {
+    const intervalId = window.setInterval(() => setClockNow(Date.now()), 1000);
+    return () => window.clearInterval(intervalId);
   }, []);
 
   useEffect(() => {
@@ -206,6 +266,8 @@ export function SmtpSettingsPage() {
       setEncryption("tls");
       setFromEmail("");
       setFromName("");
+      setHourlyLimit(100);
+      setBaselineHourlyLimit(20);
       setImapHost("");
       setImapPort(993);
       setImapEncryption("ssl");
@@ -222,6 +284,8 @@ export function SmtpSettingsPage() {
     setEncryption(saved.encryption);
     setFromEmail(saved.from_email);
     setFromName(saved.from_name ?? "");
+    setHourlyLimit(saved.hourly_limit ?? 100);
+    setBaselineHourlyLimit(saved.baseline_hourly_limit ?? 20);
     setImapHost(saved.imap_host ?? "");
     setImapPort(saved.imap_port ?? 993);
     setImapEncryption(saved.imap_encryption ?? "ssl");
@@ -237,7 +301,7 @@ export function SmtpSettingsPage() {
       const savedConfigs: SmtpSettings[] = [];
       for (let offset = 0; ; offset += 1000) {
         const { data, error } = await supabase.from("smtp_configs")
-          .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,is_active")
+          .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,hourly_limit,baseline_hourly_limit,is_active")
           .order("created_at", { ascending: true })
           .range(offset, offset + 999);
         if (!active) return;
@@ -267,10 +331,24 @@ export function SmtpSettingsPage() {
     }
   }, [configs, loadAdaptiveStatus, selectedAnalyticsId]);
 
+  useEffect(() => {
+    if (!selectedAnalyticsId) return;
+    const intervalId = window.setInterval(() => void loadAdaptiveStatus(selectedAnalyticsId), 30000);
+    return () => window.clearInterval(intervalId);
+  }, [loadAdaptiveStatus, selectedAnalyticsId]);
+
   const saveSmtpSettings = async () => {
     setFeedback(null);
     if (!host.trim() || !username.trim() || !fromEmail.trim() || (!config && !password)) {
       setFeedback({ success: false, message: "Host, username, sender email, and an initial password are required." });
+      return;
+    }
+    if (!Number.isInteger(Number(hourlyLimit)) || Number(hourlyLimit) < 1 || Number(hourlyLimit) > 10000) {
+      setFeedback({ success: false, message: "Set a provider hourly ceiling between 1 and 10,000 emails." });
+      return;
+    }
+    if (!Number.isInteger(Number(baselineHourlyLimit)) || Number(baselineHourlyLimit) < 1 || Number(baselineHourlyLimit) > Number(hourlyLimit)) {
+      setFeedback({ success: false, message: "The warm-up baseline must be between 1 and the provider hourly ceiling." });
       return;
     }
     setSaving(true);
@@ -278,6 +356,8 @@ export function SmtpSettingsPage() {
       host: host.trim(), port: Number(port), username: username.trim(), encryption,
       from_email: fromEmail.trim(), from_name: fromName.trim() || null,
       inbound_webhook_token: inboundWebhookToken.trim() || null,
+      hourly_limit: Number(hourlyLimit),
+      baseline_hourly_limit: Number(baselineHourlyLimit),
     };
     if (password) payload.password = password;
     const isEdit = Boolean(config);
@@ -293,7 +373,7 @@ export function SmtpSettingsPage() {
     const savedId = data?.id ?? config?.id;
     if (savedId) {
       const { data: refreshed } = await supabase.from("smtp_configs")
-        .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,is_active")
+        .select("id,host,port,username,encryption,from_email,from_name,imap_host,imap_port,imap_encryption,imap_username,inbound_webhook_token,hourly_limit,baseline_hourly_limit,is_active")
         .eq("id", savedId).maybeSingle();
       if (refreshed) {
         const activeConfig = { ...refreshed, is_active: true } as SmtpSettings;
@@ -461,6 +541,13 @@ export function SmtpSettingsPage() {
   const selectedAnalyticsConfig = configs.find((item) => item.id === selectedAnalyticsId) ?? null;
   const rateState = selectedAnalytics?.rateState ?? null;
   const recentAttempts = selectedAnalytics?.recentAttempts ?? [];
+  const quarantineActive = Boolean(rateState?.quarantined_until && new Date(rateState.quarantined_until).getTime() > clockNow);
+  const pauseUntil = quarantineActive ? rateState?.quarantined_until : rateState?.cooldown_until ?? rateState?.paused_until;
+  const pauseActive = Boolean(pauseUntil && new Date(pauseUntil).getTime() > clockNow);
+  const dnsFailure = Boolean(rateState?.last_provider_response &&
+    /ENOTFOUND|EAI_AGAIN|name or service not known|failed to lookup address|DNS lookup|could not resolve/i.test(rateState.last_provider_response));
+  const handshakeFailure = Boolean(rateState?.last_provider_response &&
+    /STARTTLS|TLS handshake|certificate|EHLO|SMTP banner/i.test(rateState.last_provider_response));
 
   return (
     <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
@@ -478,11 +565,12 @@ export function SmtpSettingsPage() {
           <div className="flex items-center gap-3"><div className="p-2 rounded-lg bg-neutral-100"><Server size={19} /></div><div><h2 className="font-semibold">Saved SMTP accounts</h2><p className="text-xs text-neutral-500">Select a card to view its sending analytics; use the active control to choose the account for new campaigns.</p></div></div>
           <button onClick={configureNewAccount} className="inline-flex items-center gap-2 px-3 py-2 bg-primary-600 text-white rounded-lg text-sm font-medium"><Plus size={16} />Add SMTP account</button>
         </header>
-        {configs.length === 0 ? loading ? <div className="flex items-center gap-2 p-8 text-neutral-500"><Loader2 className="animate-spin" size={18} />Loading accounts</div> : <div className="p-8 text-center"><p className="text-sm text-neutral-600">No SMTP accounts saved yet.</p><button onClick={configureNewAccount} className="mt-3 inline-flex items-center gap-2 px-3 py-2 border border-neutral-200 rounded-lg text-sm font-medium"><Plus size={15} />Configure your first account</button></div> : <div className="divide-y divide-neutral-100">
+        {configs.length === 0 ? loading ? <NetvantagePreloader statusText="Loading SMTP accounts..." /> : <div className="p-8 text-center"><p className="text-sm text-neutral-600">No SMTP accounts saved yet.</p><button onClick={configureNewAccount} className="mt-3 inline-flex items-center gap-2 px-3 py-2 border border-neutral-200 rounded-lg text-sm font-medium"><Plus size={15} />Configure your first account</button></div> : <div className="divide-y divide-neutral-100">
           {configs.map((item) => <article key={item.id} className={`flex flex-wrap items-center justify-between gap-3 p-4 transition-colors ${selectedAnalyticsId === item.id ? "bg-primary-50/60" : ""}`}>
             <button type="button" onClick={() => setSelectedAnalyticsId(item.id)} aria-pressed={selectedAnalyticsId === item.id} className="min-w-0 flex-1 text-left">
               <span className="block truncate text-sm font-medium text-neutral-800">{item.from_name || item.from_email}</span>
               <span className="mt-1 block truncate text-xs text-neutral-500">{item.host} · {item.from_email}</span>
+              <span className="mt-1 block text-xs text-neutral-500">Adaptive warm-up: {item.baseline_hourly_limit.toLocaleString()} / hour · ceiling {item.hourly_limit.toLocaleString()}</span>
               <span className="mt-1 block text-xs font-medium text-primary-700">{selectedAnalyticsId === item.id ? "Viewing account analytics" : "View account analytics"}</span>
             </button>
             <div className="flex shrink-0 items-center gap-2">
@@ -509,6 +597,12 @@ export function SmtpSettingsPage() {
             <label className="text-sm font-medium">Encryption<select value={encryption} onChange={(event) => setEncryption(event.target.value)} className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg bg-white text-sm"><option value="tls">STARTTLS</option><option value="ssl">SSL/TLS</option><option value="none">None</option></select></label>
             <label className="text-sm font-medium">From email<input type="email" value={fromEmail} onChange={(event) => setFromEmail(event.target.value)} autoComplete="email" className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg text-sm" /></label>
             <label className="text-sm font-medium">From name<input value={fromName} onChange={(event) => setFromName(event.target.value)} className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg text-sm" /></label>
+            <label className="text-sm font-medium">Provider hourly ceiling<input type="number" min={1} max={10000} step={1} value={hourlyLimit} onChange={(event) => {
+              const nextCeiling = Number(event.target.value);
+              setHourlyLimit(nextCeiling);
+              if (Number.isFinite(nextCeiling)) setBaselineHourlyLimit((current) => Math.min(current, nextCeiling));
+            }} aria-describedby="smtp-hourly-limit-help" className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg text-sm" /><span id="smtp-hourly-limit-help" className="mt-1 block text-xs font-normal text-neutral-500">Maximum hourly capacity for this SMTP provider. Set it at or below the provider’s documented quota.</span></label>
+            <label className="text-sm font-medium">Warm-up baseline (emails/hour)<input type="number" min={1} max={hourlyLimit} step={1} value={baselineHourlyLimit} onChange={(event) => setBaselineHourlyLimit(Number(event.target.value))} aria-describedby="smtp-baseline-help" className="mt-1.5 w-full px-3 py-2.5 border border-neutral-200 rounded-lg text-sm" /><span id="smtp-baseline-help" className="mt-1 block text-xs font-normal text-neutral-500">Adaptive dispatch starts here, scales up after clean delivery, and scales down after provider errors.</span></label>
             <div className="sm:col-span-2 rounded-lg border border-neutral-200 bg-neutral-50 p-4">
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
@@ -580,23 +674,39 @@ export function SmtpSettingsPage() {
         </div>
         <div className="grid sm:grid-cols-2 gap-3 px-5 pb-5">
           <div className="border border-neutral-200 rounded-lg p-4">
-            <p className="text-xs text-neutral-500">Adaptive send rate</p>
-            <p className="mt-1 text-lg font-semibold">{rateState ? `${rateState.messages_per_minute} messages/minute` : "Initial rate: 1 message/minute"}</p>
-            <p className="mt-1 text-xs text-neutral-500">{rateState ? `${rateState.attempts_this_minute} attempts in current window` : "Rate increases after successful sends and backs off on provider throttling."}</p>
+            <p className="text-xs text-neutral-500">Adaptive SMTP capacity</p>
+            <p className="mt-1 text-lg font-semibold">{rateState?.hourly_attempts ?? 0} / {(rateState?.adaptive_hourly_limit ?? selectedAnalyticsConfig.baseline_hourly_limit).toLocaleString()} attempts this UTC hour</p>
+            <p className="mt-1 text-xs text-neutral-500">Warm-up {selectedAnalyticsConfig.baseline_hourly_limit.toLocaleString()} · provider ceiling {selectedAnalyticsConfig.hourly_limit.toLocaleString()} · health {rateState ? `${Math.round(rateState.health_score)}%` : "not measured"}</p>
+            <p className="mt-1 flex flex-wrap items-center gap-1.5 text-xs text-neutral-500">{rateState ? <>
+              <span>{rateState.attempts_this_minute} of {rateState.messages_per_minute} send slots used this minute ·</span>
+              <span className={`rounded-full px-1.5 py-0.5 text-[10px] font-medium ${rateState.last_adjustment === "up" ? "bg-green-50 text-green-700" : rateState.last_adjustment === "throttled_down" || rateState.last_adjustment === "quarantined" ? "bg-amber-50 text-amber-800" : "bg-neutral-100 text-neutral-600"}`}>{rateState.last_adjustment.replace("_", " ")}</span>
+              <span>{rateState.last_adjustment_reason.replace(/_/g, " ")}</span>
+            </> : "The server reserves each send slot before connecting to the provider."}</p>
+            <p className="mt-1 text-xs text-neutral-500">Throughput: {selectedAnalytics?.throughputMinute ?? 0}/min · {selectedAnalytics?.throughputHour ?? 0}/hour · 24h acceptance {selectedAnalytics?.acceptanceRate ?? 0}%</p>
           </div>
           <div className="border border-neutral-200 rounded-lg p-4">
             <p className="text-xs text-neutral-500">Provider response</p>
-            {rateState?.paused_until && new Date(rateState.paused_until) > new Date()
-              ? <p className="mt-1 flex items-center gap-1.5 text-sm font-medium text-amber-700"><Clock size={15} />Paused until {new Date(rateState.paused_until).toLocaleString()}</p>
-              : <p className="mt-1 text-sm font-medium text-green-700">Ready for adaptive dispatch</p>}
+            {pauseActive
+              ? <p className="mt-1 flex items-center gap-1.5 text-sm font-medium text-amber-700"><Clock size={15} />{quarantineActive ? `Account quarantined; retry in ${countdownText(pauseUntil, clockNow)}` : rateState?.pause_reason === "hourly_limit" ? `Adaptive quota reached; resumes in ${countdownText(pauseUntil, clockNow)}` : `Temporarily paused (${rateState?.pause_reason?.replace(/_/g, " ") ?? "provider cooldown"}); retry in ${countdownText(pauseUntil, clockNow)}`}</p>
+              : rateState?.last_provider_response || rateState?.last_provider_code
+                ? <p className="mt-1 text-sm font-medium text-amber-700">Latest provider issue{rateState.last_provider_code ? ` · SMTP ${rateState.last_provider_code}` : ""}{rateState.last_latency_ms !== null ? ` · ${rateState.last_latency_ms} ms` : ""}</p>
+                : <p className="mt-1 text-sm font-medium text-green-700">No active provider errors</p>}
             {rateState?.last_provider_response && <p className="mt-1 text-xs text-neutral-500 break-words">{rateState.last_provider_response}</p>}
+            {rateState?.last_provider_response_at && <p className="mt-1 text-xs text-neutral-500">Latest response recorded {new Date(rateState.last_provider_response_at).toLocaleString()}</p>}
+            {dnsFailure && <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">Verify that the configured SMTP hostname resolves to valid A/AAAA records. Also check the sender domain’s MX and SPF configuration before retrying.</p>}
+            {handshakeFailure && <p className="mt-2 rounded-md border border-amber-200 bg-amber-50 p-2 text-xs text-amber-900">Check the SMTP encryption setting against the provider’s required port and confirm its TLS certificate and EHLO policy.</p>}
+            {quarantineActive && rateState?.quarantined_until &&
+              <p className="mt-1 text-xs font-medium text-red-700">Automatic quarantine expires {new Date(rateState.quarantined_until).toLocaleString()}.</p>}
           </div>
         </div>
         <div className="border-t border-neutral-200">
           <h3 className="px-5 py-3 text-sm font-medium">Recent delivery attempts · {selectedAnalyticsConfig.from_email}</h3>
           {recentAttempts.length ? <div className="divide-y divide-neutral-100">{recentAttempts.map((attempt) => <article key={attempt.id} className="px-5 py-3 flex flex-wrap items-center justify-between gap-2 text-sm">
             <span className="min-w-0 truncate font-mono text-xs">{attempt.recipient}</span>
-            <span className={`text-xs font-medium ${attempt.outcome === "sent" ? "text-green-700" : attempt.outcome === "throttled" ? "text-amber-700" : "text-red-700"}`}>{attempt.outcome}</span>
+            <span className={`text-xs font-medium ${attempt.outcome === "sent" ? "text-green-700" : attempt.outcome === "throttled" || attempt.outcome === "retrying" ? "text-amber-700" : "text-red-700"}`}>{attempt.outcome}</span>
+            {attempt.provider_code && <span className="text-xs text-neutral-500">SMTP {attempt.provider_code}</span>}
+            {attempt.response_category && <span className="text-xs text-neutral-500">{attempt.response_category.replace(/_/g, " ")}</span>}
+            {attempt.latency_ms !== null && <span className="text-xs text-neutral-500">{attempt.latency_ms} ms</span>}
             <time className="text-xs text-neutral-500">{new Date(attempt.created_at).toLocaleString()}</time>
           </article>)}</div> : <p className="px-5 pb-5 text-sm text-neutral-500">No delivery attempts recorded yet.</p>}
         </div>

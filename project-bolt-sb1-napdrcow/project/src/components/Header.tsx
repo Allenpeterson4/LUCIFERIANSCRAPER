@@ -7,7 +7,6 @@ import {
   Globe,
   House,
   Info,
-  LogIn,
   List,
   LogOut,
   MailSearch,
@@ -20,7 +19,6 @@ import {
   ShieldCheck,
   Sun,
   Target,
-  UserPlus,
   X,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
@@ -79,7 +77,9 @@ export function Header({ view, onNavigate }: HeaderProps) {
     () => userId ? { userId, balance: readCachedCreditBalance(userId) } : null,
   );
   const [creditBalanceLoadError, setCreditBalanceLoadError] = useState(false);
-  const creditBalance = creditBalanceSnapshot?.userId === userId ? creditBalanceSnapshot.balance : null;
+  const creditBalance = creditBalanceSnapshot && creditBalanceSnapshot.userId === userId
+    ? creditBalanceSnapshot.balance
+    : null;
   const [unreadMessageCount, setUnreadMessageCount] = useState(0);
   const [blackTheme, setBlackTheme] = useState(
     () => localStorage.getItem("mailharvest-theme") === "black"
@@ -185,7 +185,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
   const themeToggle = (
     <button
       onClick={() => setBlackTheme((current) => !current)}
-      className="rounded-lg p-1.5 text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900 sm:p-2"
+      className="shrink-0 rounded-lg p-1.5 text-primary-600 transition-colors hover:bg-primary-50 hover:text-primary-700 sm:p-2"
       aria-label={`Switch to ${blackTheme ? "light" : "black"} theme`}
       title={`Switch to ${blackTheme ? "light" : "black"} theme`}
     >
@@ -199,21 +199,22 @@ export function Header({ view, onNavigate }: HeaderProps) {
   };
 
   const navIcon = (target: View) => {
+    const size = 16;
     switch (target) {
-      case "maps": return <MapPinned size={16} aria-hidden="true" />;
-      case "domains": return <Globe size={16} aria-hidden="true" />;
-      case "scrape": return <MailSearch size={16} aria-hidden="true" />;
-      case "verifier": return <ShieldCheck size={16} aria-hidden="true" />;
-      case "lists": return <List size={16} aria-hidden="true" />;
-      case "messages": return <MessageSquare size={16} aria-hidden="true" />;
-      case "smtp": return <Server size={16} aria-hidden="true" />;
-      case "credits": return <Coins size={16} aria-hidden="true" />;
-      case "settings": return <Settings size={16} aria-hidden="true" />;
-      case "home": return <House size={16} aria-hidden="true" />;
-      case "about": return <Info size={16} aria-hidden="true" />;
-      case "mission": return <Target size={16} aria-hidden="true" />;
-      case "services": return <BriefcaseBusiness size={16} aria-hidden="true" />;
-      case "how-it-works": return <BookOpen size={16} aria-hidden="true" />;
+      case "maps": return <MapPinned size={size} aria-hidden="true" />;
+      case "domains": return <Globe size={size} aria-hidden="true" />;
+      case "scrape": return <MailSearch size={size} aria-hidden="true" />;
+      case "verifier": return <ShieldCheck size={size} aria-hidden="true" />;
+      case "lists": return <List size={size} aria-hidden="true" />;
+      case "messages": return <MessageSquare size={size} aria-hidden="true" />;
+      case "smtp": return <Server size={size} aria-hidden="true" />;
+      case "credits": return <Coins size={size} aria-hidden="true" />;
+      case "settings": return <Settings size={size} aria-hidden="true" />;
+      case "home": return <House size={size} aria-hidden="true" />;
+      case "about": return <Info size={size} aria-hidden="true" />;
+      case "mission": return <Target size={size} aria-hidden="true" />;
+      case "services": return <BriefcaseBusiness size={size} aria-hidden="true" />;
+      case "how-it-works": return <BookOpen size={size} aria-hidden="true" />;
       default: return null;
     }
   };
@@ -221,26 +222,24 @@ export function Header({ view, onNavigate }: HeaderProps) {
   const creditAction = (compact = false) => (
     <button
       type="button"
-      onClick={() => onNavigate("credits")}
+      onClick={() => {
+        onNavigate("credits");
+        setMobileOpen(false);
+      }}
       title={creditBalance
         ? `${creditBalance.total_remaining.toLocaleString()} available credits: ${creditBalance.daily_remaining.toLocaleString()} daily + ${creditBalance.subscription_remaining.toLocaleString()} subscription + ${creditBalance.purchased_credits.toLocaleString()} purchased. Resets ${new Date(creditBalance.resets_at).toLocaleString()}.`
         : creditBalanceLoadError ? "Credit balance could not be refreshed. Open Credit Balance to retry." : "Credit balance is loading."}
       aria-label={creditBalance
         ? `Credit balance: ${creditBalance.total_remaining.toLocaleString()} available credits`
         : "Open credit balance"}
-      className={`inline-flex min-h-10 shrink-0 items-center gap-1 whitespace-nowrap rounded-lg font-medium text-neutral-700 hover:bg-neutral-100 hover:text-primary-700 ${compact ? "px-2 py-2 text-xs sm:gap-1.5 sm:px-2 sm:text-sm" : "gap-1.5 px-2.5 py-2 text-sm"}`}
+      className={`inline-flex min-h-10 shrink-0 items-center gap-1 whitespace-nowrap rounded-full border border-neutral-200 bg-white px-2.5 py-2 font-semibold text-neutral-800 hover:border-primary-300 hover:bg-neutral-50 hover:text-primary-700 ${compact ? "px-2 text-xs" : "gap-1.5 text-sm"}`}
     >
-      <Coins size={compact ? 14 : 16} className="shrink-0 text-primary-600" />
-      {creditBalance ? (
-        compact ? <>
-          <span className="sm:hidden">{creditBalance.total_remaining.toLocaleString()}</span>
-          <span className="hidden sm:inline">{creditBalance.total_remaining.toLocaleString()} credits</span>
-        </> : `${creditBalance.total_remaining.toLocaleString()} credits`
-      ) : "Credits"}
+      <Coins size={compact ? 15 : 16} className="shrink-0 text-primary-600" />
+      {creditBalance ? `${creditBalance.total_remaining.toLocaleString()} credits` : "Credits"}
     </button>
   );
 
-  const navItem = (label: string, target: View) => (
+  const navItem = (label: string, target: View, compact = false, showIcon = true, emphasized = false) => (
     <button
       onClick={() => {
         onNavigate(target);
@@ -249,19 +248,55 @@ export function Header({ view, onNavigate }: HeaderProps) {
       aria-label={target === "messages" && unreadMessageCount > 0
         ? `Messages, ${unreadMessageCount} unread`
         : label}
-      className={`nav-item flex items-center gap-2 px-3 py-2 rounded-lg font-sans text-sm font-medium transition-colors ${
+      className={`nav-item flex shrink-0 items-center whitespace-nowrap rounded-lg font-sans transition-colors ${
+        emphasized
+          ? "gap-2 px-3 py-2 text-sm font-bold"
+          : compact ? "gap-1 px-0.5 py-2.5 text-xs font-semibold 2xl:text-sm" : "gap-2 px-3 py-2 text-sm font-medium"
+      } ${
         view === target
           ? "nav-item-active text-primary-700 bg-primary-50"
           : "nav-item-idle text-neutral-600 hover:text-neutral-900 hover:bg-neutral-100"
       }`}
     >
-      {navIcon(target)}
+      {showIcon && navIcon(target)}
       <span>{label}</span>
       {target === "messages" && unreadMessageCount > 0 && (
         <span className="nav-unread-badge" aria-hidden="true">
           {unreadMessageCount > 99 ? "99+" : unreadMessageCount}
         </span>
       )}
+    </button>
+  );
+
+  const logoutNavItem = (compact = false) => (
+    <button
+      type="button"
+      onClick={() => {
+        setMobileOpen(false);
+        void signOut();
+      }}
+      className={`nav-item nav-item-idle flex shrink-0 items-center whitespace-nowrap rounded-lg font-sans text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900 ${
+        compact ? "gap-1 px-0.5 py-2.5 text-xs font-semibold 2xl:text-sm" : "gap-2 px-3 py-2 text-sm font-medium"
+      }`}
+    >
+      <LogOut size={compact ? 15 : 16} aria-hidden="true" />
+      <span>Log out</span>
+    </button>
+  );
+
+  const installNavItem = (compact = false, showIcon = true) => !isInstalled && (
+    <button
+      type="button"
+      onClick={() => {
+        void handleInstall();
+        setMobileOpen(false);
+      }}
+      className={`install-app-button flex shrink-0 items-center whitespace-nowrap rounded-full font-sans font-semibold transition-colors focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 ${
+        compact ? "gap-1 px-1.5 py-2.5 text-xs 2xl:text-sm" : "gap-2 px-3 py-2 text-sm"
+      }`}
+    >
+      {showIcon && <Download size={compact ? 15 : 16} aria-hidden="true" />}
+      <span>Install App</span>
     </button>
   );
 
@@ -272,81 +307,62 @@ export function Header({ view, onNavigate }: HeaderProps) {
   return (
     <header className="sticky top-0 z-40 glass border-b border-neutral-200/60">
       <div className="w-full px-2 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-16">
+        <div className="flex h-16 items-center justify-between">
           <button
             onClick={() => onNavigate(user ? "scrape" : "home")}
-            className="flex items-center gap-2"
+            className="flex shrink-0 items-center"
           >
-            <BrandMark markClassName="h-8 w-8 sm:h-9 sm:w-9" nameClassName="sr-only" />
+            <BrandMark markClassName="h-20 w-32 p-0 sm:w-40 xl:w-36 2xl:w-48" />
           </button>
 
           {user ? (
-            <nav className="hidden xl:flex items-center gap-0 whitespace-nowrap">
-              {navItem("Maps", "maps")}
-              {navItem("Domain Scraping", "domains")}
-              {navItem("Email Scraping", "scrape")}
-              {navItem("Email Verifier", "verifier")}
-              {navItem("Email Lists", "lists")}
-              {navItem("Messages", "messages")}
-              {navItem("SMTPs", "smtp")}
+            <nav aria-label="Main navigation" className="header-desktop-nav hidden min-w-0 flex-1 items-center justify-start gap-0 whitespace-nowrap 2xl:ml-6 2xl:flex">
+              {navItem("Map Scraping", "maps", true)}
+              {navItem("Domain Scraping", "domains", true)}
+              {navItem("Email Scraping", "scrape", true)}
+              {navItem("Email Verifier", "verifier", true)}
+              {navItem("Email Lists", "lists", true)}
+              {navItem("Messages", "messages", true)}
+              {navItem("SMTPs", "smtp", true)}
+              {navItem("Credit Balance", "credits", true)}
+              {navItem("Settings", "settings", true)}
+              {themeToggle}
+              {creditAction(true)}
+              {logoutNavItem(true)}
+              {installNavItem(true)}
             </nav>
           ) : (
-            <nav className="hidden lg:flex items-center gap-1">
-              {navItem("Home", "home")}
-              {navItem("About Us", "about")}
-              {navItem("Our Mission", "mission")}
-              {navItem("Our Services", "services")}
-              {navItem("How It Works", "how-it-works")}
+            <nav aria-label="Main navigation" className="header-desktop-nav hidden min-w-0 flex-1 items-center justify-end gap-2 whitespace-nowrap xl:ml-auto xl:mr-4 xl:flex">
+              {navItem("Home", "home", false, false, true)}
+              {navItem("About Us", "about", false, false, true)}
+              {navItem("Our Mission", "mission", false, false, true)}
+              {navItem("Our Services", "services", false, false, true)}
+              {navItem("How It Works", "how-it-works", false, false, true)}
             </nav>
           )}
 
-          <div className={`${user ? "hidden xl:flex" : "hidden lg:flex"} items-center gap-2`}>
-            {themeToggle}
-            {!isInstalled && <button onClick={() => void handleInstall()} className="inline-flex items-center gap-1.5 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium text-neutral-700 hover:border-primary-300 hover:text-primary-700"><Download size={15} />Install App</button>}
-            {!user && (
-              <>
-                <button
-                  onClick={() => onNavigate("login")}
-                  className="text-sm font-medium text-neutral-600 hover:text-neutral-900 px-3 py-2 rounded-lg hover:bg-neutral-100 transition-colors"
-                >
-                  <span className="inline-flex items-center gap-1.5"><LogIn size={15} />Sign in</span>
-                </button>
-                <button
-                  onClick={() => onNavigate("signup")}
-                  className="text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 px-4 py-2 rounded-lg transition-colors"
-                >
-                  <span className="inline-flex items-center gap-1.5"><UserPlus size={15} />Get started</span>
-                </button>
-              </>
-            )}
-            {user && (
-              <div className="ml-1 flex items-center gap-1 border-l border-neutral-200 pl-2">
-              {creditAction()}
+          {!user && (
+            <div className="hidden shrink-0 items-center gap-1 xl:flex">
+              {themeToggle}
               <button
-                type="button"
-                onClick={() => onNavigate("settings")}
-                className="rounded-lg p-2 text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
-                aria-label="Settings"
-                title="Settings"
+                onClick={() => onNavigate("login")}
+                className="text-sm font-medium text-neutral-600 hover:text-neutral-900 px-3 py-2 rounded-lg hover:bg-neutral-100 transition-colors"
               >
-                <Settings size={18} />
+                <span>Sign in</span>
               </button>
               <button
-                type="button"
-                onClick={() => void signOut()}
-                className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-2 text-sm font-medium text-neutral-600 hover:bg-neutral-100 hover:text-neutral-900"
-                aria-label="Log out"
-                title="Log out"
+                onClick={() => onNavigate("signup")}
+                className="text-sm font-medium text-white bg-primary-600 hover:bg-primary-700 px-4 py-2 rounded-lg transition-colors"
               >
-                <LogOut size={17} />Log out
+                <span>Get started</span>
               </button>
-              </div>
-            )}
-          </div>
+                {installNavItem(true, false)}
+            </div>
+          )}
 
-          <div className={`${user ? "flex xl:hidden" : "flex lg:hidden"} items-center gap-0.5 sm:gap-1`}>
+          <div className={`flex shrink-0 items-center gap-0.5 sm:gap-1 ${user ? "2xl:hidden" : "xl:hidden"}`}>
             {themeToggle}
-            {user && creditAction(true)}
+            {user && <div className="hidden sm:block">{creditAction(true)}</div>}
             <button
               onClick={() => setMobileOpen((o) => !o)}
               className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 sm:p-2"
@@ -360,10 +376,10 @@ export function Header({ view, onNavigate }: HeaderProps) {
       </div>
 
       {mobileOpen && (
-        <div className={`${user ? "xl:hidden" : "lg:hidden"} border-t border-neutral-200/60 bg-white px-4 py-3 space-y-1 animate-slide-in max-h-[calc(100vh-4rem)] overflow-y-auto`}>
+        <div className={`${user ? "2xl:hidden" : "xl:hidden"} border-t border-neutral-200/60 bg-white px-4 py-3 space-y-1 animate-slide-in max-h-[calc(100vh-4rem)] overflow-y-auto`}>
           {user ? (
             <>
-              {navItem("Maps", "maps")}
+              {navItem("Map Scraping", "maps")}
               {navItem("Domain Scraping", "domains")}
               {navItem("Email Scraping", "scrape")}
               {navItem("Email Verifier", "verifier")}
@@ -372,28 +388,19 @@ export function Header({ view, onNavigate }: HeaderProps) {
               {navItem("SMTPs", "smtp")}
               {navItem("Credit Balance", "credits")}
               {navItem("Settings", "settings")}
-              <button
-                type="button"
-                onClick={() => {
-                  void signOut();
-                  setMobileOpen(false);
-                }}
-                className="nav-item nav-item-idle flex w-full items-center gap-2 rounded-lg px-3 py-2 text-left font-sans text-sm font-medium text-neutral-600 transition-colors hover:bg-neutral-100 hover:text-neutral-900"
-              >
-                <LogOut size={16} aria-hidden="true" />Log out
-              </button>
+              {logoutNavItem()}
+              {installNavItem()}
             </>
           ) : (
             <>
-              {navItem("Home", "home")}
-              {navItem("About Us", "about")}
-              {navItem("Our Mission", "mission")}
-              {navItem("Our Services", "services")}
-              {navItem("How It Works", "how-it-works")}
+              {navItem("Home", "home", false, false, true)}
+              {navItem("About Us", "about", false, false, true)}
+              {navItem("Our Mission", "mission", false, false, true)}
+              {navItem("Our Services", "services", false, false, true)}
+              {navItem("How It Works", "how-it-works", false, false, true)}
             </>
           )}
           <div className="pt-2 border-t border-neutral-100 flex flex-col gap-2">
-            {!isInstalled && <button onClick={() => void handleInstall()} className="flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium text-neutral-700"><Download size={16} />Install App</button>}
             {installHint && <p role="status" className="px-3 text-xs text-neutral-500">Use your browser’s Install app or Add to Home Screen menu.</p>}
             {!user && (
               <>
@@ -404,7 +411,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
                   }}
                   className="text-left text-sm font-medium text-neutral-600 px-3 py-2 rounded-lg hover:bg-neutral-100 transition-colors"
                 >
-                  <span className="inline-flex items-center gap-1.5"><LogIn size={15} />Sign in</span>
+                  <span>Sign in</span>
                 </button>
                 <button
                   onClick={() => {
@@ -413,8 +420,9 @@ export function Header({ view, onNavigate }: HeaderProps) {
                   }}
                   className="text-left text-sm font-medium text-white bg-primary-600 px-4 py-2 rounded-lg transition-colors"
                 >
-                  <span className="inline-flex items-center gap-1.5"><UserPlus size={15} />Get started</span>
+                  <span>Get started</span>
                 </button>
+                {installNavItem(false, false)}
               </>
             )}
           </div>

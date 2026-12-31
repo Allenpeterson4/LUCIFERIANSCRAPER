@@ -57,7 +57,7 @@ const GENERIC_LINK_LABELS = new Set([
 ]);
 const WEBSITE_LINK_LABELS = /(?:website|web site|homepage|home page|official site|company site|visit site)/i;
 const PROFILE_PATH_MARKERS = /(?:company|profile|exhibitor|participant|supplier|vendor|seller|distributor|manufacturer|member|business|dealer|partner|agency|sponsor|professional|organization|organisation)/i;
-const MAX_DIRECTORY_PAGES = 250;
+const MAX_DIRECTORY_PAGES = 1000;
 const MAX_DIRECTORY_ENTRIES = 5000;
 const SITE_CRAWL_BATCH_SIZE = 4;
 const PREVIEW_CRAWL_BATCH_TIMEOUT_MS = 9000;
@@ -1730,7 +1730,7 @@ async function updatePreviewJobFailure(
     error_retryable: retryable,
     locked_until: null,
     updated_at: new Date().toISOString(),
-  }).eq("id", job.id);
+  }).eq("id", job.id).eq("status", "running");
   if (updateError) {
     console.error("Could not save directory preview worker failure:", JSON.stringify({
       job_id: job.id,
@@ -1749,6 +1749,13 @@ async function finishDirectoryPreviewJob(
   job: DomainPreviewJobRecord,
   state: PreviewCrawlState,
 ): Promise<void> {
+  const { data: currentJob, error: currentJobError } = await supabase.from("domain_parse_preview_jobs")
+    .select("status")
+    .eq("id", job.id)
+    .maybeSingle();
+  if (currentJobError) throw currentJobError;
+  if (currentJob?.status !== "running") return;
+
   if (state.failure_count > 0 && state.entries.length > 0) {
     const failureCount = state.failure_count;
     const warning = `${failureCount} page${failureCount === 1 ? " was" : "s were"} inaccessible or malformed; reachable results are included.`;
@@ -1781,7 +1788,7 @@ async function finishDirectoryPreviewJob(
       crawl_state: state,
       locked_until: null,
       updated_at: new Date().toISOString(),
-    }).eq("id", job.id);
+    }).eq("id", job.id).eq("status", "running");
     if (error) throw error;
     return;
   }
@@ -1796,6 +1803,7 @@ async function finishDirectoryPreviewJob(
     source_type: state.source_type,
     intent: state.intent,
     domains: state.entries,
+    pages_scanned: state.page_count,
   }, { onConflict: "id" });
   if (previewError) throw previewError;
 
@@ -1813,7 +1821,7 @@ async function finishDirectoryPreviewJob(
     crawl_state: state,
     locked_until: null,
     updated_at: new Date().toISOString(),
-  }).eq("id", job.id);
+  }).eq("id", job.id).eq("status", "running");
   if (error) throw error;
 }
 
@@ -1833,7 +1841,7 @@ async function processDirectoryPreviewJob(
       return;
     }
 
-    const { error } = await supabase.from("domain_parse_preview_jobs").update({
+    const { data: savedJob, error } = await supabase.from("domain_parse_preview_jobs").update({
       status: "queued",
       crawl_state: state,
       page_count: state.page_count,
@@ -1844,8 +1852,9 @@ async function processDirectoryPreviewJob(
       error_retryable: false,
       locked_until: null,
       updated_at: new Date().toISOString(),
-    }).eq("id", job.id);
+    }).eq("id", job.id).eq("status", "running").select("id").maybeSingle();
     if (error) throw error;
+    if (!savedJob) return;
     await kickDirectoryParseWorker(supabaseUrl, dispatcherSecret);
   } catch (error) {
     console.error("Directory preview worker chunk failed:", JSON.stringify({
@@ -2001,8 +2010,10 @@ async function processDirectoryParseRun(
     runUpdate.locked_until = null;
     runUpdate.error = null;
   }
-  const { error: progressError } = await supabase.from("domain_parsing_runs").update(runUpdate).eq("id", run.id);
+  const { data: savedRun, error: progressError } = await supabase.from("domain_parsing_runs")
+    .update(runUpdate).eq("id", run.id).eq("status", "running").select("id").maybeSingle();
   if (progressError) throw progressError;
+  if (!savedRun) return;
   if (nextOffset < entries.length) return;
 
   const { error: deletePreviewError } = await supabase.from("domain_parse_previews")
@@ -2040,7 +2051,7 @@ async function processDirectoryParseRunJob(
       completed_at: new Date().toISOString(),
       updated_at: new Date().toISOString(),
       locked_until: null,
-    }).eq("id", run.id);
+    }).eq("id", run.id).eq("status", "running");
     if (updateError) console.error("Could not mark directory run failed:", updateError.message);
     await kickDirectoryParseWorker(supabaseUrl, dispatcherSecret);
     return;
@@ -2174,6 +2185,7 @@ Deno.serve(async (req: Request) => {
             source_type: preview.source_type,
             intent: preview.intent,
             total_listings: job.entry_count,
+            pages_scanned: job.page_count,
             warnings,
           },
         });
@@ -2181,9 +2193,97 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({
         status: job.status,
         pages_processed: job.page_count,
+        pages_scanned: job.page_count,
         listings_found: job.entry_count,
         pages_pending: job.pending_count,
       });
+    }
+
+    if (body.action === "active_preview") {
+      const { data: job, error: jobError } = await supabase.from("domain_parse_preview_jobs")
+        .select("id,source_url,status,page_count,entry_count,pending_count")
+        .eq("user_id", userId)
+        .in("status", ["queued", "running", "paused"])
+        .order("updated_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (jobError) throw jobError;
+      return jsonResponse({
+        job: job ? {
+          job_id: job.id,
+          source_url: job.source_url,
+          status: job.status,
+          pages_processed: job.page_count,
+          listings_found: job.entry_count,
+          pages_pending: job.pending_count,
+        } : null,
+      });
+    }
+
+    if (body.action === "pause_preview" || body.action === "resume_preview") {
+      const jobId = typeof body.job_id === "string" ? body.job_id : "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(jobId)) {
+        return jsonResponse({ error: "The directory scan job ID is invalid." }, 400);
+      }
+      const resuming = body.action === "resume_preview";
+      const { data: updated, error: controlError } = await supabase.from("domain_parse_preview_jobs")
+        .update({
+          status: resuming ? "queued" : "paused",
+          locked_until: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", jobId)
+        .eq("user_id", userId)
+        .in("status", resuming ? ["paused"] : ["queued", "running"])
+        .select("id")
+        .maybeSingle();
+      if (controlError) throw controlError;
+      if (!updated) {
+        const { data: existing, error: existingError } = await supabase.from("domain_parse_preview_jobs")
+          .select("status").eq("id", jobId).eq("user_id", userId).maybeSingle();
+        if (existingError) throw existingError;
+        const alreadyInRequestedState = existing?.status === (resuming ? "queued" : "paused") ||
+          existing?.status === "running";
+        if (!alreadyInRequestedState) return jsonResponse({ error: "This directory scan can no longer be continued." }, 409);
+      }
+      if (resuming) {
+        const dispatcherSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
+        if (dispatcherSecret) EdgeRuntime.waitUntil(kickDirectoryParseWorker(supabaseUrl, dispatcherSecret));
+      }
+      return jsonResponse({ success: true });
+    }
+
+    if (body.action === "pause_run" || body.action === "resume_run") {
+      const runId = typeof body.run_id === "string" ? body.run_id : "";
+      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(runId)) {
+        return jsonResponse({ error: "The directory extraction ID is invalid." }, 400);
+      }
+      const resuming = body.action === "resume_run";
+      const { data: updated, error: controlError } = await supabase.from("domain_parsing_runs")
+        .update({
+          status: resuming ? "queued" : "paused",
+          locked_until: null,
+          updated_at: new Date().toISOString(),
+        })
+        .eq("id", runId)
+        .eq("user_id", userId)
+        .in("status", resuming ? ["paused"] : ["queued", "running"])
+        .select("id")
+        .maybeSingle();
+      if (controlError) throw controlError;
+      if (!updated) {
+        const { data: existing, error: existingError } = await supabase.from("domain_parsing_runs")
+          .select("status").eq("id", runId).eq("user_id", userId).maybeSingle();
+        if (existingError) throw existingError;
+        const alreadyInRequestedState = existing?.status === (resuming ? "queued" : "paused") ||
+          existing?.status === "running";
+        if (!alreadyInRequestedState) return jsonResponse({ error: "This directory extraction can no longer be continued." }, 409);
+      }
+      if (resuming) {
+        const dispatcherSecret = Deno.env.get("SCRAPE_DISPATCHER_SECRET");
+        if (dispatcherSecret) EdgeRuntime.waitUntil(kickDirectoryParseWorker(supabaseUrl, dispatcherSecret));
+      }
+      return jsonResponse({ success: true });
     }
 
     const { data: systemSettings, error: settingsError } = await supabase.from("system_settings")

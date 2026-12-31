@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { ArrowDownToLine, ExternalLink, Loader2, Search } from "lucide-react";
 import { useAuth } from "@/lib/auth";
 import { supabase } from "@/lib/supabase";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 
 export interface KeywordSearchResult {
   title: string;
@@ -111,7 +112,7 @@ export function KeywordSearchPanel({ destination, onUseResult }: {
         </button>
       </form>
       {error && <p role="alert" className="mt-3 text-sm text-red-700">{error}</p>}
-      {loading && <p role="status" className="mt-4 flex items-center gap-2 text-sm text-neutral-500"><Loader2 className="animate-spin" size={15} />Searching live web results...</p>}
+      {loading && <NetvantagePreloader statusText="Searching live web results..." />}
       {!loading && searched && !error && results.length === 0 && <p className="mt-4 text-sm text-neutral-500">No results found.</p>}
       {!loading && results.length > 0 && <div className="mt-4 divide-y divide-neutral-100 border-t border-neutral-100">
         {results.map((result) => {

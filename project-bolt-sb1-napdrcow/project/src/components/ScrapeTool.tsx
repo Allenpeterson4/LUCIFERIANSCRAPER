@@ -12,11 +12,12 @@ import {
   Inbox,
 } from "lucide-react";
 import { useAuth } from "@/lib/auth";
-import { BrandMark } from "@/components/BrandMark";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { scrapeDomains, uniqueScrapedEmails } from "@/lib/scrape";
 import { supabase } from "@/lib/supabase";
 import { HistoryView } from "@/components/HistoryView";
 import { KeywordSearchPanel } from "@/components/KeywordSearchPanel";
+import { ScrapeMetricGrid, type ScrapeMetric } from "@/components/ScrapeMetricGrid";
 import type { CompanyRecord, ScrapeCampaignBatch, ScrapeDomainJob, ScrapeResult, ScrapingRun } from "@/lib/types";
 
 interface DomainResult extends CompanyRecord {
@@ -96,18 +97,7 @@ async function fetchEmailScrapeDashboards(
     if (page.length < SCRAPE_DASHBOARD_PAGE_SIZE) break;
   }
 
-  const { data: latestData, error: latestError } = await supabase
-    .from("scraping_runs")
-    .select("*")
-    .eq("user_id", userId)
-    .eq("source_type", "website")
-    .order("created_at", { ascending: false })
-    .limit(1)
-    .maybeSingle();
-  if (latestError) throw new Error(`Could not load the latest scrape batch: ${latestError.message}`);
-
   const runsById = new Map(activeRuns.map((run) => [run.id, run]));
-  if (latestData) runsById.set(latestData.id, latestData as ScrapingRun);
   if (runId && !runsById.has(runId)) {
     const { data, error } = await supabase
       .from("scraping_runs")
@@ -115,8 +105,9 @@ async function fetchEmailScrapeDashboards(
       .eq("user_id", userId)
       .eq("source_type", "website")
       .eq("id", runId)
+      .in("status", ACTIVE_SCRAPE_RUN_STATUSES)
       .maybeSingle();
-    if (error) throw new Error(`Could not load the requested scrape batch: ${error.message}`);
+    if (error) throw new Error(`Could not load the active scrape batch: ${error.message}`);
     if (data) runsById.set(data.id, data as ScrapingRun);
   }
 
@@ -163,14 +154,7 @@ function getScrapeResultStatus(job: ScrapeDomainJob, result: ScrapeResult | unde
 
 function BrandedScrapePreloader({ target }: { target: string }) {
   return (
-    <div className="flex flex-col items-center justify-center py-5 text-center" role="status" aria-live="polite" aria-busy="true">
-      <div className="relative mb-3 flex h-16 w-16 items-center justify-center">
-        <div className="domain-preloader-ring absolute inset-0 animate-spin rounded-full border-2 border-primary-200 border-t-primary-600" style={{ animationDuration: "2.2s" }} />
-        <BrandMark markClassName="relative h-10 w-10 rounded-xl bg-white p-1 shadow-sm" nameClassName="sr-only" />
-      </div>
-      <p className="font-medium text-neutral-800">Processing the domain queue</p>
-      <p className="mt-1 break-all text-sm text-neutral-600">{target}</p>
-    </div>
+    <NetvantagePreloader statusText={`Extracting and verifying emails · ${target}`} />
   );
 }
 
@@ -261,6 +245,32 @@ function EmailScrapeDashboard({
     .sort((left, right) => new Date(right.updated_at ?? 0).getTime() - new Date(left.updated_at ?? 0).getTime())
     .slice(0, 50);
   const sourceLabel = run.batch_label || run.source_query || run.domain || "Email scrape batch";
+  const extractionMetrics: ScrapeMetric[] = [
+    {
+      label: "Valid Emails Found",
+      value: uniqueEmails.length.toLocaleString(),
+      detail: "Unique addresses",
+      tone: "blue",
+    },
+    {
+      label: "Domains with Valid Emails",
+      value: domainsWithEmails.toLocaleString(),
+      detail: <>No email {noEmailDomains.toLocaleString()} · unreachable {unreachableDomains.toLocaleString()}</>,
+      tone: "violet",
+    },
+    {
+      label: "Domains Processed",
+      value: <>{processedDomains.toLocaleString()} <span className="text-sm font-medium text-neutral-500 sm:text-base">/ {totalDomains.toLocaleString()}</span></>,
+      detail: "Terminal domain attempts",
+      tone: "neutral",
+    },
+    {
+      label: "Total Credits Consumed",
+      value: creditsConsumed.toLocaleString(),
+      detail: "Charged domain attempts",
+      tone: "green",
+    },
+  ];
 
   return (
     <section aria-label="Email extraction dashboard" className="email-extraction-dashboard mb-6 overflow-hidden rounded-2xl border border-neutral-300 bg-white p-5 text-neutral-900 shadow-sm sm:p-6">
@@ -272,27 +282,8 @@ function EmailScrapeDashboard({
         <span className={`rounded-full px-3 py-1 text-xs font-bold tracking-wide ${statusStyles}`}>{status}</span>
       </div>
 
-      <div className="mt-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <div className="rounded-xl border border-blue-200 bg-white p-4">
-          <p className="text-xs font-bold uppercase tracking-wide text-blue-800">Valid emails found</p>
-          <p className="mt-1 text-2xl font-bold text-blue-900">{uniqueEmails.length.toLocaleString()}</p>
-          <p className="text-xs text-blue-800">Unique addresses</p>
-        </div>
-        <div className="rounded-xl border border-neutral-300 bg-white p-4">
-          <p className="text-xs font-bold uppercase tracking-wide text-neutral-600">Domains processed</p>
-          <p className="mt-1 text-2xl font-bold text-neutral-900">{processedDomains.toLocaleString()} <span className="text-base font-medium text-neutral-500">/ {totalDomains.toLocaleString()}</span></p>
-          <p className="text-xs text-neutral-600">Terminal domain attempts</p>
-        </div>
-        <div className="rounded-xl border border-violet-200 bg-white p-4">
-          <p className="text-xs font-bold uppercase tracking-wide text-violet-800">Domains with emails</p>
-          <p className="mt-1 text-2xl font-bold text-violet-900">{domainsWithEmails.toLocaleString()}</p>
-          <p className="text-xs text-violet-800">No email {noEmailDomains.toLocaleString()} · unreachable {unreachableDomains.toLocaleString()}</p>
-        </div>
-        <div className="rounded-xl border border-green-200 bg-white p-4">
-          <p className="text-xs font-bold uppercase tracking-wide text-green-800">Total credits consumed</p>
-          <p className="mt-1 text-2xl font-bold text-green-900">{creditsConsumed.toLocaleString()}</p>
-          <p className="text-xs text-green-800">Charged domain attempts</p>
-        </div>
+      <div className="mt-5">
+        <ScrapeMetricGrid metrics={extractionMetrics} label="Email extraction metrics" />
       </div>
 
       {isActive && <BrandedScrapePreloader target={sourceLabel} />}
@@ -386,8 +377,16 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
 
   const hydrateDashboardFromHistory = useCallback((snapshots: EmailScrapeDashboardSnapshot[]) => {
     const userSnapshots = snapshots.filter((snapshot) => snapshot.run.user_id === userId);
-    if (!userSnapshots.length || (dashboardRunId && !userSnapshots.some((snapshot) => snapshot.run.id === dashboardRunId))) return;
-    setDashboardSnapshots(userSnapshots);
+    const activeSnapshots = userSnapshots.filter((snapshot) => ACTIVE_SCRAPE_RUN_STATUSES.includes(snapshot.run.status));
+    const selectedRunIsCompleted = dashboardRunId &&
+      userSnapshots.some((snapshot) => snapshot.run.id === dashboardRunId) &&
+      !activeSnapshots.some((snapshot) => snapshot.run.id === dashboardRunId);
+    if (selectedRunIsCompleted) {
+      setDashboardSnapshots(activeSnapshots);
+      return;
+    }
+    if (!activeSnapshots.length || (dashboardRunId && !activeSnapshots.some((snapshot) => snapshot.run.id === dashboardRunId))) return;
+    setDashboardSnapshots(activeSnapshots);
   }, [dashboardRunId, userId]);
 
   useEffect(() => {
@@ -530,7 +529,9 @@ export function ScrapeTool({ pendingDomains, pendingIntent, onPendingConsumed, o
     result.status === "failed" && !isInvalidScrapeInput(result.error) && !isIncompleteScrapeError(result.error),
   ).length ?? 0;
   const visibleDashboardSnapshots = dashboardSnapshots
-    .filter((snapshot) => snapshot.run.user_id === userId)
+    .filter((snapshot) =>
+      snapshot.run.user_id === userId && ACTIVE_SCRAPE_RUN_STATUSES.includes(snapshot.run.status),
+    )
     .sort((left, right) => new Date(left.run.created_at).getTime() - new Date(right.run.created_at).getTime());
 
   return (

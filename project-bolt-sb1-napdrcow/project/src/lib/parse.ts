@@ -3,12 +3,13 @@ export interface DirectoryPreview {
   directory_url: string;
   source_type: string;
   total_listings: number;
+  pages_scanned?: number;
   intent: string;
   warnings?: string[];
 }
 
 export interface DirectoryPreviewProgress {
-  status: "queued" | "running";
+  status: "queued" | "running" | "paused";
   pages_processed: number;
   listings_found: number;
   pages_pending: number;
@@ -16,7 +17,7 @@ export interface DirectoryPreviewProgress {
 
 interface DirectoryPreviewJobResponse {
   job_id?: string;
-  status: "queued" | "running" | "completed" | "failed";
+  status: "queued" | "running" | "paused" | "completed" | "failed";
   pages_processed?: number;
   listings_found?: number;
   pages_pending?: number;
@@ -28,6 +29,15 @@ interface DirectoryPreviewJobResponse {
   request_id?: string;
 }
 
+export interface ActiveDirectoryPreviewJob {
+  job_id: string;
+  source_url: string;
+  status: "queued" | "running" | "paused";
+  pages_processed: number;
+  listings_found: number;
+  pages_pending: number;
+}
+
 export interface DomainParseQueueResponse {
   run_id: string;
   queued: true;
@@ -36,6 +46,7 @@ export interface DomainParseQueueResponse {
   intent: string;
   total_domains: number;
   total_listings: number;
+  pages_scanned?: number;
   credits_remaining: number;
 }
 
@@ -197,6 +208,7 @@ export async function previewDomainDirectory(
   accessToken: string,
   intent = "",
   onProgress?: (progress: DirectoryPreviewProgress) => boolean | void,
+  onJobId?: (jobId: string) => void,
 ): Promise<DirectoryPreview> {
   const started = Date.now();
   const clientRequestId = crypto.randomUUID();
@@ -231,8 +243,18 @@ export async function previewDomainDirectory(
       null,
     );
   }
+  onJobId?.(job.job_id);
+  return waitForDirectoryPreviewJob(job.job_id, accessToken, onProgress, started);
+}
+
+async function waitForDirectoryPreviewJob(
+  jobId: string,
+  accessToken: string,
+  onProgress?: (progress: DirectoryPreviewProgress) => boolean | void,
+  started = Date.now(),
+): Promise<DirectoryPreview> {
   const reportProgress = (progress: DirectoryPreviewJobResponse) => {
-    if (progress.status === "queued" || progress.status === "running") {
+    if (progress.status === "queued" || progress.status === "running" || progress.status === "paused") {
       return onProgress?.({
         status: progress.status,
         pages_processed: progress.pages_processed ?? 0,
@@ -242,19 +264,16 @@ export async function previewDomainDirectory(
     }
     return true;
   };
-  if (reportProgress(job) === false) {
-    throw new DomainParseRequestError("The preview request was canceled.", false, null, "PREVIEW_CANCELLED", job.job_id);
-  }
 
   while (Date.now() - started < 15 * 60_000) {
     await new Promise((resolve) => window.setTimeout(resolve, 1200));
     const progress = await callParseFunction<DirectoryPreviewJobResponse>(
-      { action: "preview_status", job_id: job.job_id },
+      { action: "preview_status", job_id: jobId },
       accessToken,
       true,
     );
     if (reportProgress(progress) === false) {
-      throw new DomainParseRequestError("The preview request was canceled.", false, null, "PREVIEW_CANCELLED", job.job_id);
+      throw new DomainParseRequestError("The preview request was canceled.", false, null, "PREVIEW_CANCELLED", jobId);
     }
     if (progress.status === "failed") {
       throw new DomainParseRequestError(
@@ -262,7 +281,7 @@ export async function previewDomainDirectory(
         progress.retryable ?? false,
         typeof progress.upstream_status === "number" ? progress.upstream_status : null,
         progress.code ?? "PREVIEW_SCAN_FAILED",
-        progress.request_id ?? job.job_id,
+        progress.request_id ?? jobId,
       );
     }
     if (progress.status === "completed") {
@@ -272,7 +291,7 @@ export async function previewDomainDirectory(
           true,
           null,
           "PREVIEW_RESULT_MISSING",
-          job.job_id,
+          jobId,
         );
       }
       return progress.preview;
@@ -284,8 +303,48 @@ export async function previewDomainDirectory(
     true,
     null,
     "PREVIEW_POLL_TIMEOUT",
-    job.job_id,
+    jobId,
   );
+}
+
+export async function controlDomainPreviewJob(
+  jobId: string,
+  action: "pause_preview" | "resume_preview",
+  accessToken: string,
+): Promise<void> {
+  const data = await callParseFunction<{ success?: boolean; error?: string }>(
+    { action, job_id: jobId },
+    accessToken,
+  );
+  if (!data.success) throw new Error(data.error ?? "Could not update the directory scan.");
+}
+
+export async function getActiveDomainPreviewJob(accessToken: string): Promise<ActiveDirectoryPreviewJob | null> {
+  const data = await callParseFunction<{ job?: ActiveDirectoryPreviewJob | null }>(
+    { action: "active_preview" },
+    accessToken,
+  );
+  return data.job ?? null;
+}
+
+export function resumeDomainPreviewJob(
+  jobId: string,
+  accessToken: string,
+  onProgress?: (progress: DirectoryPreviewProgress) => boolean | void,
+): Promise<DirectoryPreview> {
+  return waitForDirectoryPreviewJob(jobId, accessToken, onProgress);
+}
+
+export async function controlDomainExtractionRun(
+  runId: string,
+  action: "pause_run" | "resume_run",
+  accessToken: string,
+): Promise<void> {
+  const data = await callParseFunction<{ success?: boolean; error?: string }>(
+    { action, run_id: runId },
+    accessToken,
+  );
+  if (!data.success) throw new Error(data.error ?? "Could not update the directory extraction.");
 }
 
 export function extractDomainDirectory(

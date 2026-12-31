@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import { Lock } from "lucide-react";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { BrandingProvider } from "@/lib/branding";
@@ -23,8 +23,9 @@ import { AccountSettingsPage } from "@/components/AccountSettingsPage";
 import { ResetPasswordPage } from "@/components/ResetPasswordPage";
 import type { ScrapeCampaignBatch } from "@/lib/types";
 
-const MINIMUM_SPLASH_DURATION_MS = 4500;
 const IMAP_SYNC_INTERVAL_MS = 5_000;
+const PRELOADER_MIN_DISPLAY_MS = 6_000;
+const PRELOADER_FADE_DURATION_MS = 400;
 
 const routeViews: Record<string, View> = {
   "/": "home",
@@ -62,26 +63,43 @@ function initialView(): View {
 
 function AppContent() {
   const { user, loading, initializationError, justSignedUp, clearJustSignedUp, signOut } = useAuth();
-  const [splashElapsed, setSplashElapsed] = useState(false);
+  const userRef = useRef(user);
+  userRef.current = user;
   const [view, setView] = useState<View>(initialView);
-  const [adminRoute, setAdminRoute] = useState(() => window.location.pathname === "/admin" || window.location.pathname === "/admin/login");
+  const [adminRoute, setAdminRoute] = useState(() =>
+    window.location.pathname === "/admin" || window.location.pathname.startsWith("/admin/"),
+  );
   const [maintenanceMode, setMaintenanceMode] = useState(false);
   const [pendingDomains, setPendingDomains] = useState<string[]>([]);
   const [pendingIntent, setPendingIntent] = useState("");
   const [pendingVerificationBatch, setPendingVerificationBatch] = useState<ScrapeCampaignBatch | null>(null);
   const [pendingCampaign, setPendingCampaign] = useState<ScrapeCampaignBatch | null>(null);
   const [pendingReminder, setPendingReminder] = useState<ScrapeCampaignBatch | null>(null);
+  const [minimumPreloaderTimeElapsed, setMinimumPreloaderTimeElapsed] = useState(false);
+  const [startupPreloaderFading, setStartupPreloaderFading] = useState(false);
+  const [startupPreloaderVisible, setStartupPreloaderVisible] = useState(true);
 
   useEffect(() => {
-    const timeout = window.setTimeout(() => setSplashElapsed(true), MINIMUM_SPLASH_DURATION_MS);
+    const timeout = window.setTimeout(
+      () => setMinimumPreloaderTimeElapsed(true),
+      PRELOADER_MIN_DISPLAY_MS,
+    );
     return () => window.clearTimeout(timeout);
   }, []);
 
+  useEffect(() => {
+    if (loading || !minimumPreloaderTimeElapsed || !startupPreloaderVisible) return;
+    setStartupPreloaderFading(true);
+    const timeout = window.setTimeout(() => setStartupPreloaderVisible(false), PRELOADER_FADE_DURATION_MS);
+    return () => window.clearTimeout(timeout);
+  }, [loading, minimumPreloaderTimeElapsed, startupPreloaderVisible]);
+
   const redirectFromAdminRoute = useCallback(() => {
-    window.history.replaceState(null, "", "/");
+    const target = userRef.current ? "/scrape" : "/login";
+    window.history.replaceState(null, "", target);
     setAdminRoute(false);
-    setView(user ? "scrape" : "login");
-  }, [user]);
+    setView(userRef.current ? "scrape" : "login");
+  }, []);
 
   const refreshSystemSettings = useCallback(async () => {
     const { data } = await supabase.from("system_settings").select("maintenance_mode").eq("id", 1).maybeSingle();
@@ -159,9 +177,8 @@ function AppContent() {
 
     const syncAdminRoute = () => {
       const path = window.location.pathname;
-      if (path === "/admin" || path === "/admin/login") {
+      if (path === "/admin" || path.startsWith("/admin/")) {
         setAdminRoute(true);
-        if (path === "/admin" && !user) window.history.replaceState(null, "", "/admin/login");
         return;
       }
 
@@ -173,9 +190,6 @@ function AppContent() {
       const routedView = routeViews[path] ?? routeAliases[path];
       if (routedView) {
         setView(routedView);
-      } else if (path.startsWith("/admin/")) {
-        window.history.replaceState(null, "", "/");
-        setView(user ? "scrape" : "login");
       } else {
         window.history.replaceState(null, "", "/");
         setView("home");
@@ -188,42 +202,52 @@ function AppContent() {
   }, [loading, user]);
 
   useEffect(() => {
+    if (adminRoute) return;
     if (justSignedUp && user) {
       setView("scrape");
       window.history.replaceState(null, "", "/scrape");
       clearJustSignedUp();
     }
-  }, [justSignedUp, user, clearJustSignedUp]);
+  }, [adminRoute, justSignedUp, user, clearJustSignedUp]);
 
   useEffect(() => {
+    if (adminRoute) return;
     if (user && (view === "home" || view === "login" || view === "signup")) {
       setView("scrape");
       window.history.replaceState(null, "", "/scrape");
     }
-    if (!user && !["home", "about", "mission", "services", "how-it-works", "login", "signup", "reset-password"].includes(view)) {
-      setView("home");
-      window.history.replaceState(null, "", "/");
-    }
-  }, [user, view]);
+  }, [adminRoute, user, view]);
+
+  const startupMessage = adminRoute
+    ? "Loading your administration workspace..."
+    : view === "scrape" ? "Loading your workspace dashboard..." : "Preparing your workspace...";
+  const startupPreloader = startupPreloaderVisible ? (
+    <LoadingScreen message={startupMessage} fadingOut={startupPreloaderFading} />
+  ) : null;
+  const renderWithStartupPreloader = (content: ReactNode) => (
+    <>
+      {content}
+      {startupPreloader}
+    </>
+  );
+
+  if (loading) return startupPreloader ?? <LoadingScreen message={startupMessage} />;
 
   if (window.location.pathname === "/admin/login" && !user) {
-    return (
+    return renderWithStartupPreloader(
       <LoginPage
         adminLogin
         onNavigate={(target) => {
           window.history.replaceState(null, "", "/");
           setAdminRoute(false);
           setView(target);
-          setSplashElapsed(true);
         }}
-      />
+      />,
     );
   }
 
-  if (loading || (!splashElapsed && !adminRoute)) return <LoadingScreen message="Preparing your workspace" />;
-
   if (initializationError) {
-    return (
+    return renderWithStartupPreloader(
       <main className="min-h-screen flex items-center justify-center bg-neutral-50 px-4">
         <section role="alert" className="w-full max-w-lg rounded-2xl border border-neutral-200 bg-white p-8 text-center shadow-sm">
           <h1 className="text-xl font-semibold">Could not load your workspace</h1>
@@ -235,33 +259,36 @@ function AppContent() {
             Reload workspace
           </button>
         </section>
-      </main>
+      </main>,
     );
   }
 
   if (adminRoute) {
-    return (
+    return renderWithStartupPreloader(
       <div className="min-h-screen bg-neutral-50">
         <main>
           {user ? (
-            <AdminDashboard onUnauthorized={redirectFromAdminRoute} />
+            <AdminDashboard
+              onUnauthorized={redirectFromAdminRoute}
+              startupPreloaderVisible={startupPreloaderVisible}
+            />
           ) : (
             <LoginPage
               adminLogin
               onNavigate={(target) => {
                 window.history.replaceState(null, "", "/");
                 setAdminRoute(false);
-                navigate(target);
+                setView(target);
               }}
             />
           )}
         </main>
-      </div>
+      </div>,
     );
   }
 
   if (maintenanceMode) {
-    return (
+    return renderWithStartupPreloader(
       <main className="min-h-screen flex items-center justify-center bg-neutral-50 px-4">
         <section className="max-w-lg text-center">
           <h1 className="text-2xl font-semibold">Temporarily unavailable</h1>
@@ -272,7 +299,7 @@ function AppContent() {
             </button>
           )}
         </section>
-      </main>
+      </main>,
     );
   }
 
@@ -335,7 +362,7 @@ function AppContent() {
     </div>
   );
 
-  return (
+  return renderWithStartupPreloader(
     <div className="min-h-screen bg-neutral-50">
       {!isAuthPage && <Header view={view} onNavigate={navigate} />}
       <main>
@@ -386,7 +413,7 @@ function AppContent() {
         {view === "smtp" && (user ? <SmtpSettingsPage /> : lockedView)}
         {view === "maps" && (user ? <MapsScraperPage onSendCampaign={sendBatchToMessageManager} onSendDomainsToScraper={sendDomainsToScraper} /> : lockedView)}
       </main>
-    </div>
+    </div>,
   );
 }
 

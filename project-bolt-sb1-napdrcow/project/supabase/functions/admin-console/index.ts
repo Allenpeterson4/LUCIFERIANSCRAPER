@@ -14,6 +14,31 @@ function response(body: unknown, status = 200) {
 }
 
 const SEARCH_SECRET_NAMES = ["google_maps_api_key", "google_cse_api_key", "google_cse_id"] as const;
+const USER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i;
+const PAYMENT_GATEWAYS = ["paystack", "flutterwave", "monnify", "korapay", "manual"] as const;
+const CREDIT_INTERVALS = ["day", "week", "month", "year"] as const;
+const PAYMENT_GATEWAY_API_HOSTS: Record<string, string[]> = {
+  paystack: ["api.paystack.co"],
+  flutterwave: ["api.flutterwave.com"],
+  monnify: ["api.monnify.com", "sandbox.monnify.com"],
+  korapay: ["api.korapay.com"],
+};
+
+function maskSecret(value: string): string {
+  return value ? `****${value.slice(-4)}` : "";
+}
+
+function readGatewayEnvironment(gateway: string) {
+  if (gateway === "paystack") return Deno.env.get("PAYSTACK_SECRET_KEY") ?? "";
+  if (gateway === "flutterwave") return Deno.env.get("FLUTTERWAVE_SECRET_KEY") ?? "";
+  if (gateway === "monnify") {
+    return Deno.env.get("MONNIFY_API_KEY") && Deno.env.get("MONNIFY_SECRET_KEY") && Deno.env.get("MONNIFY_CONTRACT_CODE")
+      ? "configured"
+      : "";
+  }
+  if (gateway === "korapay") return Deno.env.get("KORAPAY_SECRET_KEY") ?? "";
+  return "";
+}
 
 async function getSearchServiceStatus() {
   const serviceClient = createClient(Deno.env.get("SUPABASE_URL")!, Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!);
@@ -193,17 +218,447 @@ Deno.serve(async (req: Request) => {
       return response({ balance });
     }
 
+    if (body.action === "credit_management") {
+      const now = new Date().toISOString();
+      const [catalog, tiers, plans, subscriptions, transactions, settings] = await Promise.all([
+        supabase.from("credit_catalog_settings").select("currency,min_payg_credits,max_payg_credits").eq("id", 1).maybeSingle(),
+        supabase.from("credit_payg_tiers").select("credits,amount_minor").order("credits", { ascending: true }),
+        supabase.from("credit_subscription_plans").select("id,slug,name,credits_limit,price_minor,currency,billing_interval,interval_count,enabled,sort_order,created_at,updated_at").order("sort_order").order("created_at", { ascending: true }),
+        supabase.from("credit_subscriptions").select("id,user_id,plan_id,credits_limit,credits_remaining,starts_at,expires_at")
+          .lte("starts_at", now).gt("expires_at", now).order("expires_at", { ascending: true }).limit(100),
+        supabase.from("user_credit_transactions").select("id,user_id,transaction_type,amount,reason,reference_id,created_at")
+          .order("created_at", { ascending: false }).limit(100),
+        supabase.from("system_settings").select("daily_free_credits").eq("id", 1).single(),
+      ]);
+      const failedResult = [catalog, tiers, plans, subscriptions, transactions, settings].find((result) => result.error);
+      if (failedResult?.error) {
+        console.error("Could not load credit management data:", failedResult.error);
+        return response({ error: "Could not load Credit Management." }, 500);
+      }
+      const { count: activeSubscriptionCount, error: countError } = await supabase.from("credit_subscriptions")
+        .select("id", { count: "exact", head: true }).lte("starts_at", now).gt("expires_at", now);
+      if (countError) {
+        console.error("Could not count active credit subscriptions:", countError);
+        return response({ error: "Could not count active subscriptions." }, 500);
+      }
+      return response({
+        catalog: catalog.data ?? { currency: "NGN", min_payg_credits: 1000, max_payg_credits: 2000000 },
+        tiers: tiers.data ?? [],
+        plans: plans.data ?? [],
+        daily_free_credits: settings.data.daily_free_credits,
+        active_subscription_count: activeSubscriptionCount ?? 0,
+        active_subscriptions: subscriptions.data ?? [],
+        recent_transactions: transactions.data ?? [],
+      });
+    }
+
+    if (body.action === "save_credit_catalog") {
+      const currency = typeof body.currency === "string" ? body.currency.toUpperCase() : "";
+      const minCredits = body.min_payg_credits;
+      const maxCredits = body.max_payg_credits;
+      const dailyFreeCredits = body.daily_free_credits;
+      const tiers = Array.isArray(body.tiers) ? body.tiers : [];
+      if (!/^[A-Z]{3}$/.test(currency) ||
+          !Number.isInteger(minCredits) || minCredits < 1 ||
+          !Number.isInteger(maxCredits) || maxCredits < minCredits || maxCredits > 2000000000 ||
+          !Number.isInteger(dailyFreeCredits) || dailyFreeCredits < 0 || dailyFreeCredits > 100000 ||
+          tiers.length < 2 || tiers.length > 100 ||
+          !tiers.every((tier: unknown) => isRecord(tier) &&
+            Number.isInteger(tier.credits) && Number(tier.credits) > 0 &&
+            Number.isSafeInteger(tier.amount_minor) && Number(tier.amount_minor) >= 5000)) {
+        return response({ error: "Enter valid currency, daily credits, PAYG limits, and at least two valid pricing tiers." }, 400);
+      }
+      const normalizedTiers = tiers.map((tier: { credits: number; amount_minor: number }) => ({
+        credits: tier.credits,
+        amount_minor: tier.amount_minor,
+        updated_by: actorId,
+        updated_at: new Date().toISOString(),
+      })).sort((left: { credits: number }, right: { credits: number }) => left.credits - right.credits);
+      if (normalizedTiers.some((tier: { credits: number }, index: number) =>
+        index > 0 && tier.credits <= normalizedTiers[index - 1].credits) ||
+          normalizedTiers[0].credits > minCredits ||
+          normalizedTiers[normalizedTiers.length - 1].credits < maxCredits) {
+        return response({ error: "Pricing tiers must be unique, sorted, and cover the configured PAYG credit range." }, 400);
+      }
+      const [catalogUpdate, settingsUpdate, tierUpsert, oldTiers] = await Promise.all([
+        supabase.from("credit_catalog_settings").upsert({
+          id: 1, currency, min_payg_credits: minCredits, max_payg_credits: maxCredits,
+          updated_by: actorId, updated_at: new Date().toISOString(),
+        }),
+        supabase.from("system_settings").update({
+          daily_free_credits: dailyFreeCredits, updated_by: actorId, updated_at: new Date().toISOString(),
+        }).eq("id", 1),
+        supabase.from("credit_payg_tiers").upsert(normalizedTiers, { onConflict: "credits" }),
+        supabase.from("credit_payg_tiers").select("credits"),
+      ]);
+      if (catalogUpdate.error || settingsUpdate.error || tierUpsert.error || oldTiers.error) {
+        console.error("Could not save credit catalog:", catalogUpdate.error ?? settingsUpdate.error ?? tierUpsert.error ?? oldTiers.error);
+        return response({ error: "Could not save Credit Management settings." }, 500);
+      }
+      const activeTierIds = new Set(normalizedTiers.map((tier: { credits: number }) => tier.credits));
+      const removedTiers = (oldTiers.data ?? []).map((tier) => tier.credits).filter((credits) => !activeTierIds.has(credits));
+      if (removedTiers.length) {
+        const { error } = await supabase.from("credit_payg_tiers").delete().in("credits", removedTiers);
+        if (error) {
+          console.error("Could not remove retired PAYG tiers:", error);
+          return response({ error: "Settings were partly saved, but old pricing tiers could not be removed." }, 500);
+        }
+      }
+      await supabase.from("admin_audit_log").insert({
+        actor_id: actorId,
+        action: "update_credit_catalog",
+        details: { currency, min_payg_credits: minCredits, max_payg_credits: maxCredits, tier_count: normalizedTiers.length, daily_free_credits: dailyFreeCredits },
+      });
+      return response({ success: true });
+    }
+
+    if (body.action === "save_credit_plan") {
+      const plan = isRecord(body.plan) ? body.plan : {};
+      const planId = typeof plan.id === "string" && USER_ID_PATTERN.test(plan.id) ? plan.id : undefined;
+      const slug = typeof plan.slug === "string" ? plan.slug.trim().toLowerCase() : "";
+      const name = typeof plan.name === "string" ? plan.name.trim() : "";
+      const credits = plan.credits_limit;
+      const priceMinor = plan.price_minor;
+      const currency = typeof plan.currency === "string" ? plan.currency.toUpperCase() : "";
+      const interval = typeof plan.billing_interval === "string" ? plan.billing_interval : "";
+      const intervalCount = plan.interval_count;
+      const enabled = plan.enabled;
+      const sortOrder = plan.sort_order;
+      if (slug.length < 2 || slug.length > 80 || !/^[a-z0-9][a-z0-9-]+$/.test(slug) ||
+          name.length < 2 || name.length > 120 ||
+          !Number.isSafeInteger(credits) || Number(credits) < 1 || Number(credits) > 2000000000 ||
+          !Number.isSafeInteger(priceMinor) || Number(priceMinor) < 5000 || Number(priceMinor) > 1000000000 ||
+          !/^[A-Z]{3}$/.test(currency) || !CREDIT_INTERVALS.includes(interval as typeof CREDIT_INTERVALS[number]) ||
+          !Number.isInteger(intervalCount) || Number(intervalCount) < 1 || Number(intervalCount) > 36 ||
+          typeof enabled !== "boolean" || !Number.isInteger(sortOrder) || Number(sortOrder) < 0 || Number(sortOrder) > 100000) {
+        return response({ error: "Enter a valid plan name, slug, credit allowance, price, currency, interval, and status." }, 400);
+      }
+      const values = {
+        ...(planId ? { id: planId } : {}),
+        slug, name, credits_limit: credits, price_minor: priceMinor, currency,
+        billing_interval: interval, interval_count: intervalCount, enabled, sort_order: sortOrder,
+        updated_by: actorId, updated_at: new Date().toISOString(),
+      };
+      const { data: savedPlan, error } = await supabase.from("credit_subscription_plans")
+        .upsert(values, { onConflict: planId ? "id" : "slug" })
+        .select("id,slug,name,credits_limit,price_minor,currency,billing_interval,interval_count,enabled,sort_order,created_at,updated_at")
+        .single();
+      if (error || !savedPlan) {
+        console.error("Could not save subscription plan:", error);
+        return response({ error: "Could not save this subscription plan. Check whether its slug is already in use." }, 500);
+      }
+      await supabase.from("admin_audit_log").insert({
+        actor_id: actorId,
+        action: "save_credit_subscription_plan",
+        details: { plan_id: savedPlan.id, slug, enabled, credits_limit: credits },
+      });
+      return response({ plan: savedPlan });
+    }
+
+    if (body.action === "payment_gateway_settings") {
+      const [{ data: settings, error }, { data: bank, error: bankError }] = await Promise.all([
+        supabase.from("payment_gateway_settings").select("*"),
+        supabase.from("wallet_funding_settings").select("bank_name,account_number,account_name").eq("id", 1).maybeSingle(),
+      ]);
+      if (error || bankError) {
+        console.error("Could not load payment gateway settings:", error ?? bankError);
+        return response({ error: "Could not load Payment Gateways." }, 500);
+      }
+      const configured = new Map((settings ?? []).map((item) => [item.gateway, item]));
+      return response({
+        gateways: PAYMENT_GATEWAYS.map((gateway) => {
+          const item = configured.get(gateway);
+          const envSecret = readGatewayEnvironment(gateway);
+          const testMode = item?.test_mode ?? true;
+          const testSecret = item?.test_secret_key ?? "";
+          const liveSecret = item?.live_secret_key ?? "";
+          const selectedSecret = testMode ? testSecret : liveSecret;
+          const selectedPublic = testMode ? item?.test_public_key ?? "" : item?.live_public_key ?? "";
+          const isConfigured = gateway === "manual"
+            ? Boolean(bank?.bank_name && bank.account_number && bank.account_name)
+            : gateway === "monnify"
+              ? Boolean((selectedSecret && (selectedPublic || Deno.env.get("MONNIFY_API_KEY")) &&
+                (item?.contract_code || Deno.env.get("MONNIFY_CONTRACT_CODE"))) || envSecret)
+              : Boolean(selectedSecret || envSecret);
+          return {
+            gateway,
+            enabled: item?.enabled ?? (gateway === "manual" ? isConfigured : Boolean(envSecret)),
+            test_mode: testMode,
+            currency: item?.currency ?? "NGN",
+            test_public_key_masked: maskSecret(item?.test_public_key ?? ""),
+            live_public_key_masked: maskSecret(item?.live_public_key ?? ""),
+            test_secret_key_masked: maskSecret(testSecret),
+            live_secret_key_masked: maskSecret(liveSecret),
+            merchant_id_masked: maskSecret(item?.merchant_id ?? ""),
+            contract_code_masked: maskSecret(item?.contract_code ?? ""),
+            test_api_url: item?.test_api_url ?? "",
+            live_api_url: item?.live_api_url ?? "",
+            callback_url: item?.callback_url ?? "",
+            webhook_url: item?.webhook_url ?? "",
+            configured: isConfigured,
+          };
+        }),
+      });
+    }
+
+    if (body.action === "save_payment_gateway") {
+      const gateway = typeof body.gateway === "string" ? body.gateway : "";
+      const enabled = body.enabled;
+      const testMode = body.test_mode;
+      const currency = typeof body.currency === "string" ? body.currency.toUpperCase() : "";
+      if (!PAYMENT_GATEWAYS.includes(gateway as typeof PAYMENT_GATEWAYS[number]) ||
+          typeof enabled !== "boolean" || typeof testMode !== "boolean" || !/^[A-Z]{3}$/.test(currency)) {
+        return response({ error: "Enter valid payment gateway configuration." }, 400);
+      }
+      const urlFields = ["test_api_url", "live_api_url", "callback_url", "webhook_url"] as const;
+      const values: Record<string, unknown> = {
+        gateway, enabled, test_mode: testMode, currency, updated_by: actorId, updated_at: new Date().toISOString(),
+      };
+      const credentialFields = [
+        "test_public_key", "live_public_key", "test_secret_key", "live_secret_key", "merchant_id", "contract_code",
+      ] as const;
+      for (const field of credentialFields) {
+        const clear = body[`clear_${field}`] === true;
+        const value = typeof body[field] === "string" ? body[field].trim() : "";
+        if (clear) values[field] = "";
+        else if (value) {
+          if (value.length > 500) return response({ error: "A payment credential is too long." }, 400);
+          values[field] = value;
+        }
+      }
+      for (const field of urlFields) {
+        const value = typeof body[field] === "string" ? body[field].trim() : "";
+        if (value.length > 1000) return response({ error: "A gateway URL is too long." }, 400);
+        if (value) {
+          try {
+            const parsed = new URL(value);
+            if (parsed.protocol !== "https:") throw new Error("https required");
+            if (field === "test_api_url" || field === "live_api_url") {
+              const allowedHosts = PAYMENT_GATEWAY_API_HOSTS[gateway] ?? [];
+              if (!allowedHosts.includes(parsed.hostname) || parsed.pathname !== "/" ||
+                  parsed.username || parsed.password || parsed.search || parsed.hash) {
+                throw new Error("untrusted gateway API base URL");
+              }
+            }
+          } catch {
+            return response({
+              error: field === "test_api_url" || field === "live_api_url"
+                ? `Use the official ${gateway} API host for ${field.replace(/_/g, " ")}.`
+                : `Enter a valid HTTPS URL for ${field.replace(/_/g, " ")}.`,
+            }, 400);
+          }
+        }
+        values[field] = value;
+      }
+      const { error } = await supabase.from("payment_gateway_settings").upsert(values, { onConflict: "gateway" });
+      if (error) {
+        console.error("Could not save payment gateway settings:", error);
+        return response({ error: "Could not save payment gateway settings." }, 500);
+      }
+      await supabase.from("admin_audit_log").insert({
+        actor_id: actorId,
+        action: "update_payment_gateway",
+        details: { gateway, enabled, test_mode: testMode, currency },
+      });
+      return response({ success: true });
+    }
+
+    if (body.action === "general_data_counts") {
+      const [
+        scrapedDomains,
+        parsedDomains,
+        contacts,
+        emailJobs,
+        domainJobs,
+        campaigns,
+        templates,
+      ] = await Promise.all([
+        supabase.from("scrape_results").select("id", { count: "exact", head: true }),
+        supabase.from("domain_parse_results").select("id", { count: "exact", head: true }),
+        supabase.from("email_contacts").select("id", { count: "exact", head: true }),
+        supabase.from("scraping_runs").select("id", { count: "exact", head: true }),
+        supabase.from("domain_parsing_runs").select("id", { count: "exact", head: true }),
+        supabase.from("campaign_queue").select("id", { count: "exact", head: true }),
+        supabase.from("email_messages").select("id", { count: "exact", head: true }),
+      ]);
+      const failedCount = [scrapedDomains, parsedDomains, contacts, emailJobs, domainJobs, campaigns, templates]
+        .find((result) => result.error);
+      if (failedCount?.error) {
+        console.error("Could not load general-data counts:", failedCount.error);
+        return response({ error: "Could not load General Data counts." }, 500);
+      }
+      return response({
+        counts: {
+          scraped_domains: scrapedDomains.count ?? 0,
+          parsed_domains: parsedDomains.count ?? 0,
+          contacts: contacts.count ?? 0,
+          email_jobs: emailJobs.count ?? 0,
+          domain_jobs: domainJobs.count ?? 0,
+          campaigns: campaigns.count ?? 0,
+          templates: templates.count ?? 0,
+        },
+      });
+    }
+
+    if (body.action === "general_records") {
+      const kind = typeof body.kind === "string" ? body.kind : "";
+      if (!["email_jobs", "domain_jobs", "campaigns", "templates"].includes(kind)) {
+        return response({ error: "Choose a valid General Data group." }, 400);
+      }
+      const search = typeof body.query === "string" ? body.query.trim().slice(0, 100).replace(/[%_,()]/g, "") : "";
+      const page = Math.max(0, Math.min(10000, Number.isInteger(body.page) ? body.page : 0));
+      let records: unknown[] | null = null;
+      let count: number | null = null;
+      let queryError: { message: string } | null = null;
+      if (kind === "email_jobs") {
+        let query = supabase.from("scraping_runs")
+          .select("id,user_id,domain,status,total_emails,created_at,updated_at", { count: "exact" });
+        if (search) query = query.ilike("domain", `%${search}%`);
+        const result = await query.order("created_at", { ascending: false }).range(page * 50, page * 50 + 49);
+        records = result.data;
+        count = result.count;
+        queryError = result.error;
+      } else if (kind === "domain_jobs") {
+        let query = supabase.from("domain_parsing_runs")
+          .select("id,user_id,source_url,source_type,status,total_domains,created_at", { count: "exact" });
+        if (search) query = query.ilike("source_url", `%${search}%`);
+        const result = await query.order("created_at", { ascending: false }).range(page * 50, page * 50 + 49);
+        records = result.data;
+        count = result.count;
+        queryError = result.error;
+      } else if (kind === "campaigns") {
+        let query = supabase.from("campaign_queue")
+          .select("id,user_id,message_id,smtp_config_id,status,total_sent,total_failed,created_at", { count: "exact" });
+        if (search) query = query.ilike("status", `%${search}%`);
+        const result = await query.order("created_at", { ascending: false }).range(page * 50, page * 50 + 49);
+        records = result.data;
+        count = result.count;
+        queryError = result.error;
+      } else {
+        let query = supabase.from("email_messages")
+          .select("id,user_id,subject,recipient_type,created_at,updated_at", { count: "exact" });
+        if (search) query = query.ilike("subject", `%${search}%`);
+        const result = await query.order("updated_at", { ascending: false }).range(page * 50, page * 50 + 49);
+        records = result.data;
+        count = result.count;
+        queryError = result.error;
+      }
+      if (queryError) {
+        console.error(`Could not load General Data ${kind}:`, queryError);
+        return response({ error: `Could not load ${kind.replace(/_/g, " ")}.` }, 500);
+      }
+      if (kind === "campaigns" && records?.length) {
+        const campaignIds = (records as Array<{ id: string }>).map((record) => record.id);
+        const deliveredCounts = await Promise.all(campaignIds.map(async (campaignId) => {
+          const result = await supabase.from("email_message_threads")
+            .select("id", { count: "exact", head: true })
+            .eq("campaign_queue_id", campaignId).eq("status", "delivered");
+          if (result.error) {
+            console.error("Could not count delivered campaign messages:", result.error);
+            throw new Error("Could not load campaign delivery counts.");
+          }
+          return [campaignId, result.count ?? 0] as const;
+        }));
+        const deliveredByCampaign = new Map(deliveredCounts);
+        records = (records as Array<Record<string, unknown>>).map((record) => ({
+          ...record,
+          delivered_count: deliveredByCampaign.get(String(record.id)) ?? 0,
+        }));
+      }
+      return response({ records: records ?? [], total: count ?? 0 });
+    }
+
     if (body.action === "contacts") {
       const search = typeof body.query === "string" ? body.query.trim().slice(0, 100) : "";
       const page = Math.max(0, Math.min(10000, Number.isInteger(body.page) ? body.page : 0));
       let query = supabase.from("email_contacts")
-        .select("id,user_id,email,domain,source_run_id,last_seen_at,last_sent_at,suppressed_at", { count: "exact" });
+        .select("id,user_id,email,domain,source_run_id,verification_status,last_seen_at,last_sent_at,suppressed_at", { count: "exact" });
       if (search) query = query.ilike("email", `%${search.replace(/[%_,()]/g, "")}%`);
       const { data: contacts, count, error } = await query
         .order("last_seen_at", { ascending: false })
         .range(page * 50, page * 50 + 49);
       if (error) return response({ error: "Could not load contacts." }, 500);
       return response({ contacts, total: count ?? 0 });
+    }
+
+    if (body.action === "user_contacts") {
+      const targetUserId = typeof body.user_id === "string" ? body.user_id : "";
+      if (!USER_ID_PATTERN.test(targetUserId)) return response({ error: "A valid user id is required." }, 400);
+      const search = typeof body.query === "string" ? body.query.trim().slice(0, 100) : "";
+      const page = Math.max(0, Math.min(10000, Number.isInteger(body.page) ? body.page : 0));
+      let query = supabase.from("email_contacts")
+        .select("id,user_id,email,domain,source_run_id,verification_status,last_seen_at,last_sent_at,suppressed_at", { count: "exact" })
+        .eq("user_id", targetUserId);
+      if (search) query = query.ilike("email", `%${search.replace(/[%_,()]/g, "")}%`);
+      const { data: contacts, count, error } = await query
+        .order("last_seen_at", { ascending: false })
+        .range(page * 50, page * 50 + 49);
+      if (error) {
+        console.error("Could not load user-scoped contacts:", error);
+        return response({ error: "Could not load this user's contacts." }, 500);
+      }
+      return response({ contacts, total: count ?? 0 });
+    }
+
+    if (body.action === "user_profile_summary") {
+      const targetUserId = typeof body.user_id === "string" ? body.user_id : "";
+      if (!USER_ID_PATTERN.test(targetUserId)) return response({ error: "A valid user id is required." }, 400);
+      const now = new Date().toISOString();
+      const [
+        scrapeJobs,
+        domainScrapes,
+        domainResults,
+        domainSearches,
+        contacts,
+        sentMessages,
+        deliveredMessages,
+        failedMessages,
+        subscriptions,
+        creditAccount,
+      ] = await Promise.all([
+        supabase.from("scraping_runs").select("id", { count: "exact", head: true }).eq("user_id", targetUserId),
+        supabase.from("domain_parsing_runs").select("id", { count: "exact", head: true }).eq("user_id", targetUserId),
+        supabase.from("domain_parse_results").select("id", { count: "exact", head: true }).eq("user_id", targetUserId),
+        supabase.from("discovery_searches").select("id", { count: "exact", head: true })
+          .eq("user_id", targetUserId).eq("provider", "places"),
+        supabase.from("email_contacts").select("id", { count: "exact", head: true }).eq("user_id", targetUserId),
+        supabase.from("email_message_threads").select("id", { count: "exact", head: true })
+          .eq("user_id", targetUserId).in("status", ["sent", "delivered", "replied"]),
+        supabase.from("email_message_threads").select("id", { count: "exact", head: true })
+          .eq("user_id", targetUserId).eq("status", "delivered"),
+        supabase.from("email_message_threads").select("id", { count: "exact", head: true })
+          .eq("user_id", targetUserId).in("status", ["failed", "bounced", "complained"]),
+        supabase.from("credit_subscriptions").select("credits_remaining")
+          .eq("user_id", targetUserId).lte("starts_at", now).gt("expires_at", now).gt("credits_remaining", 0),
+        supabase.from("user_credit_accounts").select("daily_remaining,purchased_credits,daily_reset_date")
+          .eq("user_id", targetUserId).maybeSingle(),
+      ]);
+      const summaryResults = [
+        scrapeJobs, domainScrapes, domainResults, domainSearches, contacts, sentMessages,
+        deliveredMessages, failedMessages, subscriptions, creditAccount,
+      ];
+      const failedSummary = summaryResults.find((result) => result.error);
+      if (failedSummary?.error) {
+        console.error("Could not load admin user profile summary:", failedSummary.error);
+        return response({ error: "Could not load this user's profile summary." }, 500);
+      }
+      return response({
+        summary: {
+          scrape_jobs: scrapeJobs.count ?? 0,
+          domain_scrapes: domainScrapes.count ?? 0,
+          domain_results: domainResults.count ?? 0,
+          domain_searches: domainSearches.count ?? 0,
+          contacts: contacts.count ?? 0,
+          messages_sent: sentMessages.count ?? 0,
+          delivered_messages: deliveredMessages.count ?? 0,
+          failed_messages: failedMessages.count ?? 0,
+          active_subscriptions: subscriptions.data?.length ?? 0,
+          plan_credits: (subscriptions.data ?? []).reduce((total, item) => total + Number(item.credits_remaining), 0),
+          daily_credits: Number(creditAccount.data?.daily_remaining ?? 0),
+          wallet_credits: Number(creditAccount.data?.purchased_credits ?? 0),
+          daily_reset_date: creditAccount.data?.daily_reset_date ?? null,
+        },
+      });
     }
 
     if (body.action === "domain_records") {
@@ -237,7 +692,7 @@ Deno.serve(async (req: Request) => {
 
     if (body.action === "user_history") {
       const targetUserId = typeof body.user_id === "string" ? body.user_id : "";
-      if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i.test(targetUserId)) {
+      if (!USER_ID_PATTERN.test(targetUserId)) {
         return response({ error: "A valid user id is required." }, 400);
       }
       const [
@@ -274,9 +729,9 @@ Deno.serve(async (req: Request) => {
         supabase.from("email_verification_results").select("id,run_id,email,status,reason")
           .eq("user_id", targetUserId).order("position").limit(100),
         supabase.from("email_messages").select("id,subject,recipient_type,created_at,updated_at")
-          .eq("user_id", targetUserId).order("updated_at", { ascending: false }).limit(50),
+          .eq("user_id", targetUserId).order("updated_at", { ascending: false }).limit(1000),
         supabase.from("campaign_queue").select("id,message_id,smtp_config_id,status,total_sent,total_failed,created_at")
-          .eq("user_id", targetUserId).order("created_at", { ascending: false }).limit(50),
+          .eq("user_id", targetUserId).order("created_at", { ascending: false }).limit(1000),
         supabase.from("email_message_threads").select("id,campaign_queue_id,recipient_email,subject,status,last_activity_at")
           .eq("user_id", targetUserId).order("last_activity_at", { ascending: false }).limit(100),
         supabase.from("email_message_replies").select("id,thread_id,direction,status,sender_email,recipient_email,subject,created_at")

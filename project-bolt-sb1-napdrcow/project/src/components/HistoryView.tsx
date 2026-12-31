@@ -20,6 +20,7 @@ import {
 } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
+import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { resumeScrapeRun, uniqueScrapedEmails } from "@/lib/scrape";
 import type { ScrapeCampaignBatch, ScrapeDomainJob, ScrapingRun, ScrapeResult } from "@/lib/types";
 
@@ -1167,7 +1168,7 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
                       {(result?.error ?? job.error) && <span className={`w-full ${isIncompleteScrapeError(result?.error ?? job.error) ? "text-amber-700" : "text-red-600"}`}>{result?.error ?? job.error}</span>}
                     </div>;
                   })}
-                  {jobs.length === 0 && <p className="py-3 text-xs text-neutral-500">Loading domain progress...</p>}
+                  {jobs.length === 0 && <NetvantagePreloader statusText="Loading domain scrape progress..." />}
                 </div>}
               </div>;
             })()}
@@ -1216,7 +1217,7 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
                   </div>}
                 </div>
               </section>}
-              {!results && run.status !== "completed" ? <div className="flex items-center gap-2 py-3 text-sm text-neutral-400"><Loader2 size={16} className="animate-spin" />Loading targets...</div>
+              {!results && run.status !== "completed" ? <NetvantagePreloader statusText="Loading scrape targets..." />
                 : !results ? <p role="alert" className="py-3 text-sm text-red-600">This completed batch could not be loaded. Refresh history to retry.</p>
                   : results.length === 0 ? <p className="py-3 text-sm text-neutral-500">No target domains were recorded.</p>
                     : visibleResults.length === 0 ? <p className="py-3 text-sm text-neutral-500">No domains match this status filter.</p>
@@ -1419,10 +1420,7 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
                 {isOpen && (
                   <div className="border-t border-neutral-100 px-5 py-4 animate-slide-in">
                     {!results ? (
-                      <div className="flex items-center gap-2 text-sm text-neutral-400 py-3">
-                        <Loader2 size={16} className="animate-spin" />
-                        Loading results...
-                      </div>
+                      <NetvantagePreloader statusText="Loading scrape results..." />
                     ) : (
                       <div className="space-y-4">
                         {(jobsByRun[run.id] ?? []).length > 0 && <section aria-label="Scrape activity logs" className="rounded-lg border border-neutral-200 bg-neutral-50 p-4">
