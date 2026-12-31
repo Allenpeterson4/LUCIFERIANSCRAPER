@@ -19,6 +19,13 @@ export interface EmailMessage {
   subject: string;
   body: string;
   format: "text" | "html";
+  html_style_id?: string | null;
+  html_source_text?: string | null;
+  html_logo_url?: string | null;
+  html_social_links?: Record<string, string> | null;
+  html_signature_text?: string | null;
+  html_footer_link_label?: string | null;
+  html_footer_link_url?: string | null;
   recipient_type: string;
   created_at: string;
   updated_at: string;
@@ -52,6 +59,14 @@ export interface EmailMessageThread {
   subject: string;
   body: string;
   format: "text" | "html";
+  original_html_template?: string | null;
+  html_style_id?: string | null;
+  html_source_text?: string | null;
+  html_logo_url?: string | null;
+  html_social_links?: Record<string, string> | null;
+  html_signature_text?: string | null;
+  html_footer_link_label?: string | null;
+  html_footer_link_url?: string | null;
   status: string;
   reply_to_address: string;
   provider_message_id: string | null;
@@ -77,6 +92,7 @@ export interface EmailMessageReply {
   subject: string | null;
   body_text: string;
   body_html: string | null;
+  html_style_id?: string | null;
   provider_message_id: string | null;
   notification_sent_at: string | null;
   notification_error: string | null;

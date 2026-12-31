@@ -475,7 +475,7 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
       <section ref={scrapeHistorySectionRef} aria-labelledby="maps-scrape-history-title" className="scroll-mt-20 border-t border-neutral-200 bg-neutral-50 px-4 py-4 sm:px-6 lg:px-8">
         <div className="flex flex-wrap items-center justify-between gap-3">
           <div>
-            <h2 id="maps-scrape-history-title" className="text-base font-semibold text-neutral-900">Maps Scrape History</h2>
+            <h2 id="maps-scrape-history-title" className="text-base font-semibold text-neutral-900">Map Scraping History</h2>
             <p className="mt-1 text-sm text-neutral-500">Queued runs, progress, results, and activity logs.</p>
           </div>
           <button
@@ -486,7 +486,7 @@ export function MapsScraperPage({ onSendCampaign, onSendDomainsToScraper }: Maps
             className="inline-flex min-h-11 items-center gap-2 rounded-xl border border-neutral-300 bg-white px-4 py-2.5 text-sm font-semibold text-neutral-800 shadow-sm transition hover:border-primary-300 hover:bg-primary-50"
           >
             <History size={17} />
-            <span>{scrapeHistoryOpen ? "Hide Maps Scrape History" : "Maps Scrape History"}</span>
+            <span>{scrapeHistoryOpen ? "Hide Map Scraping History" : "Map Scraping History"}</span>
             {scrapeHistoryOpen ? <ChevronUp size={16} /> : <ChevronDown size={16} />}
           </button>
         </div>

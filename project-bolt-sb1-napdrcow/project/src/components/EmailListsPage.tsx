@@ -4,6 +4,7 @@ import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import type { ScrapeCampaignBatch, ScrapingRun } from "@/lib/types";
+import { formatDateTime } from "@/lib/format-date-time";
 
 interface Contact {
   id: string;
@@ -1109,8 +1110,8 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
     <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
         <div>
-          <h1 className="text-3xl font-bold mb-2">Email lists</h1>
-          <p className="text-neutral-600">Browse scrape batches, manage every contact, and build focused lists.</p>
+          <h1 className="text-3xl font-bold mb-2">Valid Email Lists</h1>
+          <p className="text-neutral-600">Browse valid email lists, manage contacts, and organize saved lists.</p>
         </div>
         {section === "all" && <div className="flex flex-wrap gap-2">
           <button onClick={exportCsv} disabled={busy || total === 0} className="inline-flex items-center gap-2 px-4 py-2.5 border border-neutral-200 bg-white rounded-lg text-sm font-medium disabled:opacity-50">
@@ -1181,8 +1182,8 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
           const repliedCount = rows.filter((contact) => contact.replied_at).length;
           const suppressedCount = rows.filter((contact) => contact.suppressed_at).length;
           const sourceLabel = run.source_type === "maps"
-            ? "Maps email scrape"
-            : run.is_bulk ? "Bulk email scrape" : "Single email scrape";
+            ? "Valid email list · Maps scrape"
+            : "Valid email list";
           const linkedList = lists.find((list) => list.id === batchListAssignments[run.id]);
           const statusClass = run.status === "completed"
             ? "bg-green-50 text-green-700"
@@ -1195,17 +1196,18 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
                 <span className="mt-0.5 rounded-lg bg-primary-50 p-2 text-primary-700"><Layers3 size={18} /></span>
                 <span className="min-w-0 flex-1">
                   <span className="flex flex-wrap items-center gap-2">
-                    <span className="break-words text-base font-semibold text-neutral-900">{run.batch_label || run.domain || "Email scrape"}</span>
+                    <span className="break-words text-base font-semibold text-neutral-900">Scraped Emails</span>
+                    <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600">Batch: {run.batch_label || run.domain || "Email scrape"}</span>
                     <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold capitalize ${statusClass}`}>{run.status.replace(/_/g, " ")}</span>
                   </span>
-                  <span className="mt-1 block text-sm text-neutral-500">{sourceLabel}{run.source_query ? ` · ${run.source_query}` : run.domain ? ` · ${run.domain}` : ""}</span>
+                  <span className="mt-1 block break-all text-sm font-medium text-neutral-600">{sourceLabel}{run.domain ? ` · Source URL: ${run.domain}` : run.source_query ? ` · Source: ${run.source_query}` : ""}</span>
                   {linkedList && <span className="mt-1 inline-flex rounded-full bg-green-50 px-2 py-0.5 text-xs font-medium text-green-700">Saved in {linkedList.name}</span>}
                 </span>
                 {isExpanded ? <ChevronUp size={18} className="mt-1 shrink-0 text-neutral-500" /> : <ChevronDown size={18} className="mt-1 shrink-0 text-neutral-500" />}
               </button>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:min-w-[370px]">
                 <div className="rounded-lg bg-neutral-50 px-3 py-2"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Emails found</p><p className="mt-1 font-semibold text-neutral-900">{run.total_emails.toLocaleString()}</p></div>
-                <div className="rounded-lg bg-neutral-50 px-3 py-2"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Scraped</p><p className="mt-1 flex items-center gap-1.5 text-sm font-medium text-neutral-800"><CalendarDays size={14} />{new Date(run.created_at).toLocaleDateString()}</p></div>
+                <div className="rounded-lg bg-neutral-50 px-3 py-2"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Date &amp; time</p><time dateTime={run.created_at} className="mt-1 flex items-center gap-1.5 text-sm font-medium text-neutral-800"><CalendarDays size={14} />{formatDateTime(run.created_at)}</time></div>
                 <div className="col-span-2 rounded-lg bg-neutral-50 px-3 py-2 sm:col-span-1"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Delivery status</p><p className="mt-1 text-xs font-medium text-neutral-700">{isExpanded ? `${sentCount} sent · ${repliedCount} replied · ${suppressedCount} suppressed` : "Expand to view contact activity"}</p></div>
               </div>
               <div className="flex flex-wrap gap-2 lg:justify-end">

@@ -57,7 +57,7 @@ const GENERIC_LINK_LABELS = new Set([
 ]);
 const WEBSITE_LINK_LABELS = /(?:website|web site|homepage|home page|official site|company site|visit site)/i;
 const PROFILE_PATH_MARKERS = /(?:company|profile|exhibitor|participant|supplier|vendor|seller|distributor|manufacturer|member|business|dealer|partner|agency|sponsor|professional|organization|organisation)/i;
-const MAX_DIRECTORY_PAGES = 1000;
+const MAX_DIRECTORY_PAGES = 10_000;
 const MAX_DIRECTORY_ENTRIES = 5000;
 const SITE_CRAWL_BATCH_SIZE = 4;
 const PREVIEW_CRAWL_BATCH_TIMEOUT_MS = 9000;
@@ -434,6 +434,22 @@ function extractHtmlBlocks(html: string): HtmlBlock[] {
   return blocks;
 }
 
+function* walkStructuredData(value: unknown): Generator<Record<string, unknown>> {
+  const pending = [value];
+  while (pending.length > 0) {
+    const current = pending.pop();
+    if (Array.isArray(current)) {
+      for (let index = current.length - 1; index >= 0; index--) pending.push(current[index]);
+      continue;
+    }
+    if (!current || typeof current !== "object") continue;
+    const record = current as Record<string, unknown>;
+    yield record;
+    const children = Object.values(record);
+    for (let index = children.length - 1; index >= 0; index--) pending.push(children[index]);
+  }
+}
+
 function extractJsonLdDirectoryEntries(html: string, sourceUrl: URL, pageNumber: number): DirectoryEntry[] {
   const entries: DirectoryEntry[] = [];
   const scripts = html.matchAll(/<script\b([^>]*)>([\s\S]*?)<\/script\s*>/gi);
@@ -451,13 +467,7 @@ function extractJsonLdDirectoryEntries(html: string, sourceUrl: URL, pageNumber:
       continue;
     }
 
-    const visit = (value: unknown) => {
-      if (Array.isArray(value)) {
-        value.forEach(visit);
-        return;
-      }
-      if (!value || typeof value !== "object") return;
-      const record = value as Record<string, unknown>;
+    for (const record of walkStructuredData(data)) {
       const item = record.item && typeof record.item === "object" ? record.item as Record<string, unknown> : record;
       const name = typeof item.name === "string" ? cleanHtmlText(item.name) : "";
       if (name) {
@@ -497,13 +507,11 @@ function extractJsonLdDirectoryEntries(html: string, sourceUrl: URL, pageNumber:
             source_page_url: sourceUrl.toString(),
             source_page_number: pageNumber,
             profile_url: profileUrl,
-            href_links,
+            href_links: hrefLinks,
           });
         }
       }
-      Object.values(record).forEach(visit);
-    };
-    visit(data);
+    }
   }
   return entries;
 }
@@ -519,13 +527,7 @@ function extractRawJsonDirectoryEntries(content: string, sourceUrl: URL, pageNum
   }
 
   const entries: DirectoryEntry[] = [];
-  const visit = (value: unknown) => {
-    if (Array.isArray(value)) {
-      value.forEach(visit);
-      return;
-    }
-    if (!value || typeof value !== "object") return;
-    const record = value as Record<string, unknown>;
+  for (const record of walkStructuredData(data)) {
     const firstString = (keys: string[]) => keys
       .map((key) => record[key])
       .find((candidate): candidate is string => typeof candidate === "string" && candidate.trim().length > 0)
@@ -576,12 +578,10 @@ function extractRawJsonDirectoryEntries(content: string, sourceUrl: URL, pageNum
         source_page_url: sourceUrl.toString(),
         source_page_number: pageNumber,
         profile_url: profileUrl,
-        href_links,
+        href_links: hrefLinks,
       });
     }
-    Object.values(record).forEach(visit);
-  };
-  visit(data);
+  }
   return entries;
 }
 
@@ -1216,7 +1216,13 @@ class DomainParseError extends Error {
 }
 
 function retryableFetchStatus(status: number): boolean {
-  return status === 408 || status === 429 || status >= 500;
+  return status === 408 || status >= 500;
+}
+
+function isCloudflareChallengePage(html: string): boolean {
+  const documentStart = html.slice(0, 100_000);
+  return /<title\b[^>]*>\s*(?:just a moment|attention required)\b[\s\S]*?<\/title>/i.test(documentStart) ||
+    /(?:cf-chl-|\/cdn-cgi\/challenge-platform)/i.test(documentStart);
 }
 
 async function fetchWithTimeout(url: string, timeoutMs = UPSTREAM_REQUEST_TIMEOUT_MS, requestId = "unknown"): Promise<PageFetchResult> {
@@ -1257,6 +1263,7 @@ async function fetchWithTimeout(url: string, timeoutMs = UPSTREAM_REQUEST_TIMEOU
       if (!res.ok) {
         const snippet = await responseDiagnosticSnippet(res);
         const reason = `HTTP ${res.status}${res.statusText ? ` ${res.statusText}` : ""}`;
+        const code = res.status === 429 ? "UPSTREAM_RATE_LIMITED" : `HTTP_${res.status}`;
         const headers = {
           "content-type": res.headers.get("content-type") ?? "",
           server: res.headers.get("server") ?? "",
@@ -1264,7 +1271,7 @@ async function fetchWithTimeout(url: string, timeoutMs = UPSTREAM_REQUEST_TIMEOU
         };
         logUpstreamFailure(requestId, currentUrl, {
           status: res.status,
-          code: `HTTP_${res.status}`,
+          code,
           reason,
           headers,
           snippet,
@@ -1272,14 +1279,28 @@ async function fetchWithTimeout(url: string, timeoutMs = UPSTREAM_REQUEST_TIMEOU
         return {
           html: null,
           status: res.status,
-          code: `HTTP_${res.status}`,
+          code,
           reason,
-          retryable: retryableFetchStatus(res.status),
+          retryable: res.status !== 429 && retryableFetchStatus(res.status),
         };
       }
 
       try {
-        return { html: await readHtmlResponse(res), status: res.status, code: null, reason: null, retryable: false };
+        const html = await readHtmlResponse(res);
+        if (isCloudflareChallengePage(html)) {
+          const reason = "The site returned a Cloudflare browser-verification challenge.";
+          logUpstreamFailure(requestId, currentUrl, {
+            status: res.status,
+            code: "UPSTREAM_ACCESS_DENIED",
+            reason,
+            headers: {
+              "content-type": res.headers.get("content-type") ?? "",
+              server: res.headers.get("server") ?? "",
+            },
+          });
+          return { html: null, status: res.status, code: "UPSTREAM_ACCESS_DENIED", reason, retryable: false };
+        }
+        return { html, status: res.status, code: null, reason: null, retryable: false };
       } catch (error) {
         const timedOut = controller.signal.aborted;
         const oversized = error instanceof Error && error.message.startsWith("The HTML response exceeded");
@@ -1318,6 +1339,7 @@ interface PreviewCrawlState {
   intent: string;
   pending_urls: string[];
   scheduled_urls: string[];
+  scanned_urls: string[];
   entries: StoredDirectoryEntry[];
   entry_keys: string[];
   fetch_failures: PreviewCrawlFailure[];
@@ -1444,6 +1466,7 @@ function createPreviewCrawlState(inputUrl: URL, requestedIntent: string): Previe
     intent: requestedIntent.trim().slice(0, 200),
     pending_urls: [],
     scheduled_urls: [],
+    scanned_urls: [],
     entries: [],
     entry_keys: [],
     fetch_failures: [],
@@ -1503,6 +1526,7 @@ function restorePreviewCrawlState(value: unknown): PreviewCrawlState {
     typeof state.intent !== "string" ||
     !isStringArray(state.pending_urls) ||
     !isStringArray(state.scheduled_urls) ||
+    (state.scanned_urls !== undefined && !isStringArray(state.scanned_urls)) ||
     !entries ||
     !isStringArray(state.entry_keys) ||
     !isPreviewCrawlFailureArray(state.fetch_failures) ||
@@ -1520,6 +1544,7 @@ function restorePreviewCrawlState(value: unknown): PreviewCrawlState {
     intent: state.intent,
     pending_urls: state.pending_urls,
     scheduled_urls: state.scheduled_urls,
+    scanned_urls: isStringArray(state.scanned_urls) ? state.scanned_urls : [],
     entries,
     entry_keys: state.entry_keys,
     fetch_failures: state.fetch_failures,
@@ -1569,6 +1594,32 @@ async function crawlPreviewBatch(state: PreviewCrawlState, requestId: string): P
     try {
       const html = result.html;
       state.page_count += 1;
+      const scannedUrl = safeDiagnosticUrl(url);
+      if (!state.scanned_urls.includes(scannedUrl)) state.scanned_urls.push(scannedUrl);
+
+      try {
+        for (const link of extractHrefLinks(html, url)) {
+          if (
+            link.tag_name !== "a" && link.tag_name !== "area" && link.tag_name !== "button" &&
+            link.tag_name !== "form" && !(link.tag_name === "link" && /\.xml(?:$|\?)/i.test(link.href))
+          ) continue;
+          enqueueCrawlUrl(state, link.url);
+        }
+        enqueueCrawlUrl(state, findNextPageUrl(html, url));
+        if (/<(?:urlset|sitemapindex)\b/i.test(html)) {
+          for (const sitemapUrl of extractSitemapUrls(html, url)) enqueueCrawlUrl(state, sitemapUrl);
+        }
+        for (const embeddedUrl of extractEmbeddedNavigationUrls(html, url)) {
+          enqueueCrawlUrl(state, embeddedUrl);
+        }
+      } catch (error) {
+        console.warn("Directory page navigation discovery failed:", JSON.stringify({
+          request_id: requestId,
+          target: safeDiagnosticUrl(url),
+          reason: sanitizeDiagnosticText(error instanceof Error ? error.message : "Unknown navigation error."),
+        }));
+      }
+
       const pageType = detectSourceType(stripNonContentHtml(html), url);
       if (pageType !== "generic" && (state.source_type === "generic" || state.source_type === "general_list")) {
         state.source_type = pageType;
@@ -1577,7 +1628,7 @@ async function crawlPreviewBatch(state: PreviewCrawlState, requestId: string): P
 
       const isKnownProfilePage = state.entries.some((entry) => {
         if (!entry.profile_url) return false;
-        const profileUrl = resolveHref(entry.profile_url, sourceUrl);
+        const profileUrl = resolveHref(entry.profile_url, url);
         return !!profileUrl && normalizeCrawlUrl(profileUrl).toString() === url.toString();
       });
       if (!isKnownProfilePage) {
@@ -1598,21 +1649,6 @@ async function crawlPreviewBatch(state: PreviewCrawlState, requestId: string): P
         }
       }
       if (state.entry_limit_reached) break;
-
-      enqueueCrawlUrl(state, findNextPageUrl(html, url));
-      if (/<(?:urlset|sitemapindex)\b/i.test(html)) {
-        for (const sitemapUrl of extractSitemapUrls(html, url)) enqueueCrawlUrl(state, sitemapUrl);
-      }
-      for (const link of extractHrefLinks(html, url)) {
-        if (
-          link.tag_name !== "a" && link.tag_name !== "area" && link.tag_name !== "button" &&
-          link.tag_name !== "form" && !(link.tag_name === "link" && /\.xml(?:$|\?)/i.test(link.href))
-        ) continue;
-        enqueueCrawlUrl(state, link.url);
-      }
-      for (const embeddedUrl of extractEmbeddedNavigationUrls(html, url)) {
-        enqueueCrawlUrl(state, embeddedUrl);
-      }
     } catch (error) {
       const reason = error instanceof Error ? error.message : "The page could not be parsed.";
       console.error("Directory parser page parsing failure:", JSON.stringify({
@@ -1667,21 +1703,26 @@ function previewJobFailure(state: PreviewCrawlState): {
     const status = failure.status && failure.status >= 400
       ? failure.status
       : failure.code.includes("TIMEOUT") ? 504 : failure.status ?? 502;
-    const blocked = [401, 403, 405].includes(status);
-    const error = blocked
-      ? `The submitted site denied automated access (HTTP ${status}). Try a publicly accessible listing URL or retry later.`
+    const deniedStatus = [401, 403, 405].includes(status);
+    const blocked = failure.code === "UPSTREAM_ACCESS_DENIED" || deniedStatus;
+    const rateLimited = failure.code === "UPSTREAM_RATE_LIMITED" || status === 429;
+    const parseReason = failure.code === "HTML_PARSE_ERROR" ? sanitizeDiagnosticText(failure.reason) : "";
+    const error = rateLimited
+      ? "The site is rate-limiting scan requests (HTTP 429). Wait before retrying or use the site's official listing API or feed."
+      : blocked
+      ? `The submitted site denied automated access${deniedStatus ? ` (HTTP ${status})` : " with a browser-verification challenge"}. Use a publicly accessible listing page, an official API/feed, or ask the site owner to allow this scraper.`
       : status === 504
         ? "The site did not respond before the page timeout. Retry the scan or submit a narrower page."
         : failure.code === "HTML_PARSE_ERROR"
-          ? "The site responded, but its page structure could not be parsed. Try another listing page or retry later."
+          ? `The site responded, but its page structure could not be parsed${parseReason ? ` (${parseReason})` : ""}. Try another listing page or retry later.`
         : `The site could not be retrieved${status ? ` (HTTP ${status})` : ""}. Retry the scan or try a different public page.`;
     return {
       error,
-      code: blocked ? "UPSTREAM_ACCESS_DENIED" : status === 504 ? "UPSTREAM_TIMEOUT"
+      code: rateLimited ? "UPSTREAM_RATE_LIMITED" : blocked ? "UPSTREAM_ACCESS_DENIED" : status === 504 ? "UPSTREAM_TIMEOUT"
         : failure.code === "HTML_PARSE_ERROR" ? failure.code : "UPSTREAM_FETCH_FAILED",
       upstream_status: failure.status,
       target: failure.url,
-      retryable: blocked ? false : failure.retryable,
+      retryable: rateLimited || blocked ? false : failure.retryable,
     };
   }
   return {
@@ -1804,6 +1845,7 @@ async function finishDirectoryPreviewJob(
     intent: state.intent,
     domains: state.entries,
     pages_scanned: state.page_count,
+    scanned_urls: state.scanned_urls,
   }, { onConflict: "id" });
   if (previewError) throw previewError;
 
@@ -1880,7 +1922,7 @@ async function processDirectoryParseRun(
   },
 ) {
   const { data: preview, error: previewError } = await supabase.from("domain_parse_previews")
-    .select("domains")
+    .select("domains,pages_scanned,scanned_urls")
     .eq("id", run.preview_id)
     .eq("user_id", run.user_id)
     .maybeSingle();
@@ -1993,6 +2035,10 @@ async function processDirectoryParseRun(
   const lastEntry = extractedChunk[extractedChunk.length - 1]?.entry;
   const runUpdate: Record<string, unknown> = {
     processed_listings: nextOffset,
+    pages_scanned: Number(preview.pages_scanned ?? 0),
+    scanned_urls: Array.isArray(preview.scanned_urls)
+      ? preview.scanned_urls.filter((url): url is string => typeof url === "string")
+      : [],
     total_domains: run.total_domains + entriesToPersist.filter(({ entry, needsDomainExtraction }) =>
       needsDomainExtraction && entry.domain !== null
     ).length,
@@ -2271,7 +2317,28 @@ Deno.serve(async (req: Request) => {
         .select("id")
         .maybeSingle();
       if (controlError) throw controlError;
-      if (!updated) {
+      let resumedRun = updated;
+      if (!resumedRun && resuming) {
+        const staleBefore = new Date(Date.now() - 2 * 60 * 1000).toISOString();
+        const { data: recoveredRun, error: recoveryError } = await supabase.from("domain_parsing_runs")
+          .update({
+            status: "queued",
+            locked_until: null,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", runId)
+          .eq("user_id", userId)
+          .eq("status", "running")
+          .lt("updated_at", staleBefore)
+          .select("id")
+          .maybeSingle();
+        if (recoveryError) throw recoveryError;
+        resumedRun = recoveredRun;
+        if (resumedRun) {
+          console.warn("Requeued stale directory extraction:", JSON.stringify({ run_id: runId }));
+        }
+      }
+      if (!resumedRun) {
         const { data: existing, error: existingError } = await supabase.from("domain_parsing_runs")
           .select("status").eq("id", runId).eq("user_id", userId).maybeSingle();
         if (existingError) throw existingError;

@@ -243,6 +243,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
     <button
       onClick={() => {
         onNavigate(target);
+        if (target === "messages") window.dispatchEvent(new Event("open-reply-inbox"));
         setMobileOpen(false);
       }}
       aria-label={target === "messages" && unreadMessageCount > 0
@@ -321,7 +322,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
               {navItem("Domain Scraping", "domains", true)}
               {navItem("Email Scraping", "scrape", true)}
               {navItem("Email Verifier", "verifier", true)}
-              {navItem("Email Lists", "lists", true)}
+              {navItem("Valid Email Lists", "lists", true)}
               {navItem("Messages", "messages", true)}
               {navItem("SMTPs", "smtp", true)}
               {navItem("Credit Balance", "credits", true)}
@@ -362,7 +363,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
 
           <div className={`flex shrink-0 items-center gap-0.5 sm:gap-1 ${user ? "2xl:hidden" : "xl:hidden"}`}>
             {themeToggle}
-            {user && <div className="hidden sm:block">{creditAction(true)}</div>}
+            {user && creditAction(true)}
             <button
               onClick={() => setMobileOpen((o) => !o)}
               className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 sm:p-2"
@@ -383,7 +384,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
               {navItem("Domain Scraping", "domains")}
               {navItem("Email Scraping", "scrape")}
               {navItem("Email Verifier", "verifier")}
-              {navItem("Email Lists", "lists")}
+              {navItem("Valid Email Lists", "lists")}
               {navItem("Messages", "messages")}
               {navItem("SMTPs", "smtp")}
               {navItem("Credit Balance", "credits")}

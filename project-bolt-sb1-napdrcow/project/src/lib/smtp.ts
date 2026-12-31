@@ -74,6 +74,7 @@ export async function sendConversationReply(
   body: string,
   options?: {
     html?: string;
+    html_style_id?: string | null;
     attachments?: Array<{
       id: string;
       name: string;

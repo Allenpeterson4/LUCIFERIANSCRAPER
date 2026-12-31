@@ -7,6 +7,11 @@ const corsHeaders = {
   "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
 };
 
+const HTML_EMAIL_STYLE_IDS = new Set([
+  "executive-clean", "dark-obsidian", "gradient-hero", "minimalist-editorial", "social-footer",
+  "compact-notice", "warm-newsletter", "split-feature", "invoice-receipt", "announcement-banner",
+]);
+
 interface SmtpConfig {
   id: string;
   host: string;
@@ -49,6 +54,13 @@ interface DispatchMessage {
   subject: string;
   body: string;
   format: "text" | "html";
+  html_style_id?: string | null;
+  html_source_text?: string | null;
+  html_logo_url?: string | null;
+  html_social_links?: Record<string, string> | null;
+  html_signature_text?: string | null;
+  html_footer_link_label?: string | null;
+  html_footer_link_url?: string | null;
 }
 
 interface StoredReply {
@@ -62,6 +74,7 @@ interface StoredReply {
   subject: string | null;
   body_text: string;
   body_html: string | null;
+  html_style_id?: string | null;
   provider_message_id: string | null;
   attachments: Array<{
     name: string;
@@ -148,45 +161,113 @@ function htmlToPlainText(html: string): string {
     .trim();
 }
 
+function escapeHtmlAttribute(value: string): string {
+  return value.replace(/[&<>"']/g, (character) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    "\"": "&quot;",
+    "'": "&#39;",
+  })[character] ?? character);
+}
+
+function textEmailHtml(text: string): string {
+  return `<div><pre style="font-family:Arial,sans-serif;white-space:pre-wrap">${escapeHtmlAttribute(text)}</pre></div>`;
+}
+
+function cleanHeaderValue(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
+
+function formatFromHeader(config: SmtpConfig): string {
+  const email = cleanHeaderValue(config.from_email).replace(/[<>]/g, "");
+  const name = config.from_name ? cleanHeaderValue(config.from_name).replace(/\\/g, "\\\\").replace(/"/g, "\\\"") : "";
+  return name ? `"${name}" <${email}>` : email;
+}
+
+function createMessageId(id: string, fromEmail: string): string {
+  const candidateDomain = cleanHeaderValue(fromEmail).toLowerCase().split("@").at(-1) ?? "";
+  const domain = candidateDomain.includes(".") && /^[a-z0-9.-]+$/.test(candidateDomain)
+    ? candidateDomain
+    : "netvantage.local";
+  return `<${id}@${domain}>`;
+}
+
 function sanitizeReplyHtml(html: string): string {
-  const parsed = new DOMParser().parseFromString(html, "text/html");
   const allowedTags = new Set([
-    "A", "B", "BLOCKQUOTE", "BR", "DIV", "EM", "H1", "H2", "H3", "HR",
-    "I", "IMG", "LI", "OL", "P", "SPAN", "STRONG", "U", "UL",
+    "a", "b", "blockquote", "body", "br", "caption", "div", "em", "h1", "h2", "h3", "head", "hr",
+    "html", "i", "img", "li", "ol", "p", "span", "strong", "style", "table", "tbody", "tfoot", "th", "thead", "tr", "td", "u", "ul",
   ]);
-  const allowedAttributes = new Set(["alt", "href", "src", "title"]);
-  const cleanNode = (node: Node): void => {
-    for (const child of [...node.childNodes]) {
-      if (child instanceof HTMLElement && !allowedTags.has(child.tagName)) {
-        cleanNode(child);
-        child.replaceWith(...child.childNodes);
-        continue;
-      }
-      if (child instanceof HTMLElement) {
-        for (const attribute of [...child.attributes]) {
-          const attributeName = attribute.name.toLowerCase();
-          if (attributeName === "style" && child.tagName === "IMG") {
-            child.setAttribute("style", "max-width:100%;height:auto");
-          } else if (attributeName === "style" && /^(P|DIV|H1|H2|H3)$/.test(child.tagName)) {
-            const alignment = attribute.value.match(/text-align\s*:\s*(left|center|right|justify)/i)?.[1];
-            child.removeAttribute("style");
-            if (alignment) child.setAttribute("style", `text-align:${alignment.toLowerCase()}`);
-          } else if (!allowedAttributes.has(attributeName)) child.removeAttribute(attribute.name);
-        }
-        if (child.tagName === "A") {
-          const href = child.getAttribute("href") ?? "";
-          if (!/^(https?:|mailto:)/i.test(href)) child.removeAttribute("href");
-        }
-        if (child.tagName === "IMG") {
-          const src = child.getAttribute("src") ?? "";
-          if (!/^cid:[a-f0-9]{32}$/i.test(src)) child.remove();
-        }
-      }
-      cleanNode(child);
+  const voidTags = new Set(["br", "hr", "img"]);
+  const allowedAttributes = new Set(["align", "alt", "aria-label", "bgcolor", "border", "cellpadding", "cellspacing", "class", "colspan", "dir", "height", "href", "id", "lang", "rel", "role", "rowspan", "src", "target", "title", "valign", "width"]);
+  const allowedStyleProperties = new Set([
+    "background", "background-color", "background-image", "background-position", "background-repeat", "background-size",
+    "border", "border-bottom", "border-collapse", "border-color", "border-left", "border-radius", "border-right",
+    "border-style", "border-top", "border-width", "box-shadow", "box-sizing", "color", "display", "font-family",
+    "font-size", "font-style", "font-variant", "font-weight", "height", "letter-spacing", "line-height", "margin",
+    "margin-bottom", "margin-left", "margin-right", "margin-top", "max-height", "max-width", "min-height", "min-width",
+    "opacity", "overflow", "overflow-wrap", "padding", "padding-bottom", "padding-left", "padding-right", "padding-top",
+    "text-align", "text-decoration", "text-indent", "text-transform", "text-underline-offset", "vertical-align",
+    "transform", "transition", "white-space", "width", "word-break", "word-wrap",
+  ]);
+  const sanitizeInlineStyle = (style: string) => style.split(";").flatMap((declaration) => {
+    const separator = declaration.indexOf(":");
+    if (separator < 1) return [];
+    const property = declaration.slice(0, separator).trim().toLowerCase();
+    const value = declaration.slice(separator + 1).trim();
+    if (!allowedStyleProperties.has(property) || /(?:expression|javascript|@import|[<>])/i.test(value)) return [];
+    if (property === "background-image") {
+      return /^linear-gradient\([#a-z0-9\s,.%-]+\)$/i.test(value) ||
+        /^url\(\s*(['"]?)https:\/\/[^'")\s]+\1\s*\)$/i.test(value)
+        ? [`${property}:${value}`]
+        : [];
     }
+    if (/url\s*\(/i.test(value) && !/^url\(\s*(['"]?)https:\/\/[^'")\s]+\1\s*\)$/i.test(value)) return [];
+    return /^[#(),.%!+\w\s/'":*=-]+$/i.test(value) ? [`${property}:${value}`] : [];
+  }).join(";");
+  const doctype = html.match(/<!doctype\b[^>]*>/i)?.[0] ?? "";
+  const safeStylesheet = (style: string) => style
+    .replace(/\/\*[\s\S]*?\*\//g, "")
+    .replace(/@import\b[^;]*(?:;|$)/gi, "")
+    .replace(/expression\s*\([^)]*\)/gi, "")
+    .replace(/url\s*\(\s*(['"]?)\s*javascript:[^)]*\)/gi, "none")
+    .replace(/(?:behavior|-moz-binding)\s*:[^;}]+;?/gi, "")
+    .replace(/<\/style/gi, "");
+  const attributesFor = (tagName: string, source: string): string[] | null => {
+    const attributes: string[] = [];
+    const attributePattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
+    for (const match of source.matchAll(attributePattern)) {
+      const name = match[1].toLowerCase();
+      const value = match[2] ?? match[3] ?? match[4] ?? "";
+      if (name === "style") {
+        const safeStyle = sanitizeInlineStyle(value);
+        if (safeStyle) attributes.push(`style="${escapeHtmlAttribute(safeStyle)}"`);
+      } else if (allowedAttributes.has(name)) {
+        if (name === "href" && (tagName !== "a" || !/^(https?:|mailto:)/i.test(value))) continue;
+        if (name === "src" && (tagName !== "img" || (!/^cid:[a-f0-9]{32}$/i.test(value) && !/^https:\/\/[^<>\s]+$/i.test(value)))) continue;
+        attributes.push(`${name}="${escapeHtmlAttribute(value)}"`);
+      }
+    }
+    if (tagName === "img" && !attributes.some((attribute) => attribute.startsWith("src="))) return null;
+    return attributes;
   };
-  cleanNode(parsed.body);
-  return parsed.body.innerHTML;
+  const sanitizedBody = html
+    .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (_tag, style: string) => {
+      const safeStyle = safeStylesheet(style);
+      return safeStyle ? `<style>${safeStyle}</style>` : "";
+    })
+    .replace(/<!doctype\b[^>]*>/gi, "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<\/?([a-z][\w:-]*)\b([^>]*)>/gi, (tag, rawName: string, rawAttributes: string) => {
+      const name = rawName.toLowerCase();
+      if (!allowedTags.has(name)) return "";
+      if (tag.startsWith("</")) return voidTags.has(name) ? "" : `</${name}>`;
+      const attributes = attributesFor(name, rawAttributes);
+      if (!attributes) return "";
+      return `<${name}${attributes.length ? ` ${attributes.join(" ")}` : ""}>`;
+    });
+  return `${doctype}${sanitizedBody}`;
 }
 
 async function createSmtpClient(config: SmtpConfig): Promise<SMTPClient> {
@@ -250,11 +331,12 @@ Deno.serve(async (req: Request) => {
       error?: string
     ) => {
       const normalizedEmail = email.trim().toLowerCase();
-      const { data: contact } = await supabase.from("email_contacts")
+      const { data: contact, error: contactError } = await supabase.from("email_contacts")
         .select("id")
         .eq("user_id", ownerId)
         .eq("email", normalizedEmail)
         .maybeSingle();
+      if (contactError) throw new Error(`Could not load contact delivery history: ${contactError.message}`);
       if (!contact) return;
 
       const now = new Date().toISOString();
@@ -266,7 +348,7 @@ Deno.serve(async (req: Request) => {
         error: error ?? null,
         sent_at: now,
       }, { onConflict: "user_id,contact_id,message_id" });
-      if (logError) console.error("Could not record email delivery:", logError.message);
+      if (logError) throw new Error(`Could not record email delivery: ${logError.message}`);
 
       if (status === "sent") {
         const { error: updateError } = await supabase.from("email_contacts")
@@ -496,26 +578,28 @@ Deno.serve(async (req: Request) => {
         return { status: "failed", message: detail };
       }
 
-      const senderDomain = config.from_email.trim().toLowerCase().split("@").at(-1);
-      const messageId = reply.provider_message_id ??
-        `<${reply.id}@${senderDomain && senderDomain.includes(".") ? senderDomain : "netvantage.local"}>`;
+      const messageId = reply.provider_message_id ?? createMessageId(reply.id, config.from_email);
       if (!reply.provider_message_id) await persist({ provider_message_id: messageId, smtp_config_id: config.id });
-
       let client: SMTPClient | null = null;
       const startedAt = Date.now();
       try {
         client = await createSmtpClient(config);
         await client.send({
-          from: config.from_name ? `${config.from_name} <${config.from_email}>` : config.from_email,
+          from: formatFromHeader(config),
           to: reply.recipient_email,
-          replyTo: String(thread.reply_to_address ?? config.from_email),
+          replyTo: cleanHeaderValue(String(thread.reply_to_address ?? config.from_email)),
           subject: reply.subject ?? `Re: ${String(thread.subject ?? "")}`,
           content: reply.body_text,
-          ...(reply.body_html ? { html: reply.body_html } : {}),
+          html: reply.body_html ? sanitizeReplyHtml(reply.body_html) : textEmailHtml(reply.body_text),
           ...(outboundAttachments.length ? { attachments: outboundAttachments } : {}),
           inReplyTo: (latestReplyId ?? String(thread.provider_message_id ?? "")) || undefined,
           references: [String(thread.provider_message_id ?? ""), latestReplyId ?? ""].filter(Boolean).join(" ") || undefined,
-          headers: { "Message-ID": messageId, "X-NetVantage-Thread-ID": reply.thread_id },
+          headers: {
+            "Message-ID": messageId,
+            "Date": new Date().toUTCString(),
+            "MIME-Version": "1.0",
+            "X-NetVantage-Thread-ID": reply.thread_id,
+          },
         });
       } catch (error) {
         const detail = errorMessage(error);
@@ -616,27 +700,32 @@ Deno.serve(async (req: Request) => {
     ): Promise<{ address: string; threadId: string; messageId: string }> => {
       const normalizedRecipient = recipient.trim().toLowerCase();
       const { data: existingThread, error: existingThreadError } = await supabase.from("email_message_threads")
-        .select("id,reply_to_address,provider_message_id")
+        .select("id,reply_to_address,provider_message_id,original_html_template,body,format")
         .eq("campaign_queue_id", item.id)
         .eq("recipient_email", normalizedRecipient)
         .maybeSingle();
-      if (existingThreadError) throw new Error("Could not load the recipient message thread.");
+      if (existingThreadError) throw new Error(`Could not load the recipient message thread: ${existingThreadError.message}`);
       if (existingThread) {
+        const providerMessageId = existingThread.provider_message_id || createMessageId(existingThread.id, config.from_email);
         const { error: updateError } = await supabase.from("email_message_threads")
-          .update({ status: "sending", updated_at: new Date().toISOString() })
+          .update({
+            status: "sending",
+            provider_message_id: providerMessageId,
+            original_html_template: existingThread.original_html_template ??
+              (existingThread.format === "html" ? existingThread.body : null),
+            updated_at: new Date().toISOString(),
+          })
           .eq("id", existingThread.id);
-        if (updateError) throw new Error("Could not update the recipient message thread.");
-        return { address: existingThread.reply_to_address, threadId: existingThread.id, messageId: existingThread.provider_message_id };
+        if (updateError) throw new Error(`Could not update the recipient message thread: ${updateError.message}`);
+        return { address: existingThread.reply_to_address, threadId: existingThread.id, messageId: providerMessageId };
       }
 
       const address = config.from_email.trim().toLowerCase();
       const { data: contact, error: contactError } = await supabase.from("email_contacts")
         .select("id").eq("user_id", ownerId).eq("email", normalizedRecipient).maybeSingle();
-      if (contactError) throw new Error("Could not prepare reply tracking for this recipient.");
+      if (contactError) throw new Error(`Could not prepare reply tracking for this recipient: ${contactError.message}`);
       const threadId = crypto.randomUUID();
-      const senderDomain = config.from_email.trim().toLowerCase().split("@").slice(-1)[0];
-      const messageIdDomain = senderDomain && senderDomain.includes(".") ? senderDomain : "netvantage.local";
-      const providerMessageId = `<${threadId}@${messageIdDomain}>`;
+      const providerMessageId = createMessageId(threadId, config.from_email);
       const { error: threadError } = await supabase.from("email_message_threads").insert({
         id: threadId,
         user_id: ownerId,
@@ -649,11 +738,19 @@ Deno.serve(async (req: Request) => {
         subject: message.subject,
         body: message.body,
         format: message.format,
+        original_html_template: message.format === "html" ? message.body : null,
+        html_style_id: message.format === "html" ? message.html_style_id ?? null : null,
+        html_source_text: message.format === "html" ? message.html_source_text ?? null : null,
+        html_logo_url: message.format === "html" ? message.html_logo_url ?? null : null,
+        html_social_links: message.format === "html" ? message.html_social_links ?? {} : {},
+        html_signature_text: message.format === "html" ? message.html_signature_text ?? null : null,
+        html_footer_link_label: message.format === "html" ? message.html_footer_link_label ?? null : null,
+        html_footer_link_url: message.format === "html" ? message.html_footer_link_url ?? null : null,
         status: "sending",
         reply_to_address: address,
         provider_message_id: providerMessageId,
       });
-      if (threadError) throw new Error("Could not create the recipient message thread.");
+      if (threadError) throw new Error(`Could not create the recipient message thread: ${threadError.message}`);
       return { address, threadId, messageId: providerMessageId };
     };
 
@@ -753,6 +850,9 @@ Deno.serve(async (req: Request) => {
       }
       const replyId = crypto.randomUUID();
       const replySubject = /^re\s*:/i.test(thread.subject) ? thread.subject : `Re: ${thread.subject}`;
+      const requestedHtmlStyleId = typeof body.html_style_id === "string" && HTML_EMAIL_STYLE_IDS.has(body.html_style_id)
+        ? body.html_style_id
+        : null;
       const attachmentMetadata: Array<{
         name: string;
         contentType: string;
@@ -803,6 +903,7 @@ Deno.serve(async (req: Request) => {
         subject: replySubject,
         body_text: replyBody,
         body_html: replyHtml || null,
+        html_style_id: requestedHtmlStyleId ?? (typeof thread.html_style_id === "string" ? thread.html_style_id : null),
         attachments: attachmentMetadata,
         credit_consumed: false,
       }).select("*").single();
@@ -1001,6 +1102,7 @@ Deno.serve(async (req: Request) => {
       let attempts = 0;
       let nextBatchAt: string | null = null;
       let dispatchError: string | null = null;
+      const bookkeepingWarnings: string[] = [];
       let client: SMTPClient | null = null;
       const startIndex = item.total_sent + item.total_failed;
       const remaining = recipients.slice(startIndex);
@@ -1008,17 +1110,31 @@ Deno.serve(async (req: Request) => {
         await supabase.from("campaign_queue").update({ status: "completed", dispatch_lock_until: null, next_batch_at: null }).eq("id", item.id);
         return { success: true, message: "Campaign completed.", is_complete: true };
       }
-
       try {
         for (const recipient of remaining.slice(0, 100)) {
-          const { data: priorRetry, error: priorRetryError } = await supabase.from("smtp_dispatch_attempts")
-            .select("id")
+          const { data: priorAttempt, error: priorAttemptError } = await supabase.from("smtp_dispatch_attempts")
+            .select("id,outcome")
             .eq("campaign_queue_id", item.id)
             .eq("recipient", recipient)
-            .in("outcome", ["retrying", "throttled"])
+            .order("id", { ascending: false })
             .limit(1)
             .maybeSingle();
-          if (priorRetryError) throw new Error(`Could not check prior SMTP attempts: ${priorRetryError.message}`);
+          if (priorAttemptError) throw new Error(`Could not check prior SMTP attempts: ${priorAttemptError.message}`);
+          const { data: priorThread, error: priorThreadError } = await supabase.from("email_message_threads")
+            .select("status,sent_at")
+            .eq("campaign_queue_id", item.id)
+            .eq("recipient_email", recipient.trim().toLowerCase())
+            .maybeSingle();
+          if (priorThreadError) throw new Error(`Could not check recipient delivery history: ${priorThreadError.message}`);
+          if (priorAttempt?.outcome === "sent" || priorThread?.sent_at || ["sent", "delivered", "replied"].includes(priorThread?.status ?? "")) {
+            sent++;
+            continue;
+          }
+          if (priorAttempt?.outcome === "failed") {
+            failed++;
+            continue;
+          }
+          const priorRetry = priorAttempt?.outcome === "retrying" || priorAttempt?.outcome === "throttled";
 
           const slot = await reserveSendSlot(config.id);
           if (!slot?.allowed) {
@@ -1064,15 +1180,18 @@ Deno.serve(async (req: Request) => {
             if (!client) client = await createSmtpClient(config);
             replyTracking = await createReplyTracking(item, ownerId, config, message, recipient);
             sendStartedAt = Date.now();
+            const messageDate = new Date();
             await client.send({
-              from: config.from_name ? `${config.from_name} <${config.from_email}>` : config.from_email,
-              replyTo: replyTracking.address,
+              from: formatFromHeader(config),
+              replyTo: cleanHeaderValue(replyTracking.address),
               to: recipient,
               subject: message.subject,
               content: message.format === "html" ? htmlToPlainText(message.body) : message.body,
-              ...(message.format === "html" ? { html: message.body } : {}),
+              html: message.format === "html" ? message.body : textEmailHtml(message.body),
               headers: {
                 "Message-ID": replyTracking.messageId,
+                "Date": messageDate.toUTCString(),
+                "MIME-Version": "1.0",
                 "X-NetVantage-Thread-ID": replyTracking.threadId,
               },
             });
@@ -1081,7 +1200,10 @@ Deno.serve(async (req: Request) => {
             const { error: threadUpdateError } = await supabase.from("email_message_threads")
               .update({ status: "sent", sent_at: sentAt, last_activity_at: sentAt, updated_at: sentAt })
               .eq("id", replyTracking.threadId);
-            if (threadUpdateError) console.error("Could not mark message thread as sent:", threadUpdateError.message);
+            if (threadUpdateError) {
+              console.error("Could not mark message thread as sent:", threadUpdateError.message);
+              bookkeepingWarnings.push(`${recipient}: SMTP accepted the message, but its thread status could not be updated.`);
+            }
             sent++;
           } catch (error) {
             if (sendStartedAt !== null) latencyMs = Math.max(0, Date.now() - sendStartedAt);
@@ -1145,9 +1267,15 @@ Deno.serve(async (req: Request) => {
 
           try {
             await recordDispatchAttempt(config.id, ownerId, item.id, recipient, "sent", "SMTP relay accepted the message.", null, message.id, latencyMs);
+          } catch (error) {
+            console.error("SMTP delivery succeeded but its attempt record failed:", errorMessage(error));
+            bookkeepingWarnings.push(`${recipient}: SMTP accepted the message, but its per-recipient delivery attempt could not be recorded.`);
+          }
+          try {
             await recordContactDelivery(recipient, ownerId, message.id, "sent");
           } catch (error) {
-            console.error("SMTP delivery succeeded but bookkeeping failed:", errorMessage(error));
+            console.error("SMTP delivery succeeded but contact history failed:", errorMessage(error));
+            bookkeepingWarnings.push(`${recipient}: SMTP accepted the message, but contact delivery history could not be updated.`);
           }
         }
       } catch (error) {
@@ -1161,6 +1289,9 @@ Deno.serve(async (req: Request) => {
 
       const totalSent = item.total_sent + sent;
       const totalFailed = item.total_failed + failed;
+      if (bookkeepingWarnings.length > 0) {
+        dispatchError ??= `SMTP relay accepted delivery, but some per-recipient history updates failed: ${bookkeepingWarnings.slice(0, 3).join(" ")}`;
+      }
       const isComplete = totalSent + totalFailed >= recipients.length;
       const retryAt = isComplete ? null : nextBatchAt ?? new Date(Date.now() + 60_000).toISOString();
       const { error: progressUpdateError } = await supabase.from("campaign_queue").update({

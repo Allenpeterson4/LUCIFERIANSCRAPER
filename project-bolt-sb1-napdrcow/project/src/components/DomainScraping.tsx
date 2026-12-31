@@ -11,6 +11,7 @@ import {
   ChevronRight,
   Mail,
   Tag,
+  CheckCircle2,
   CheckSquare,
   Square,
   ArrowRight,
@@ -40,6 +41,7 @@ import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { HistoryView } from "@/components/HistoryView";
 import { KeywordSearchPanel } from "@/components/KeywordSearchPanel";
 import { ScrapeMetricGrid, type ScrapeMetric } from "@/components/ScrapeMetricGrid";
+import { formatDateTime } from "@/lib/format-date-time";
 
 interface ParsedDomain {
   domain: string | null;
@@ -61,7 +63,9 @@ interface DomainScrapingProps {
 }
 
 const DOMAIN_RESULT_PAGE_SIZE = 1000;
-const DOMAIN_HISTORY_CACHE_VERSION = 1;
+const DOMAIN_HISTORY_CACHE_VERSION = 2;
+const DOMAIN_RUN_STALE_AFTER_MS = 2 * 60 * 1000;
+const DOMAIN_RUN_RECOVERY_COOLDOWN_MS = 30 * 1000;
 
 interface DomainHistorySnapshot {
   version: number;
@@ -73,6 +77,26 @@ interface DomainHistorySnapshot {
 
 function statusLabel(status: string) {
   return status.charAt(0).toUpperCase() + status.slice(1);
+}
+
+function domainScanErrorHeading(action: "preview" | "extract", code: string | null): string {
+  if (action === "extract") {
+    return code === "PREVIEW_WORKER_FAILED" || code === "INTERNAL_ERROR"
+      ? "Extraction service error"
+      : "Extraction failed";
+  }
+  switch (code) {
+    case "HTML_PARSE_ERROR": return "Page parsing failed";
+    case "UPSTREAM_ACCESS_DENIED": return "Website blocked the scan";
+    case "UPSTREAM_RATE_LIMITED": return "Website rate-limited the scan";
+    case "UPSTREAM_TIMEOUT": return "Website timed out";
+    case "UPSTREAM_FETCH_FAILED": return "Could not fetch website";
+    case "NO_DOMAINS_FOUND": return "No domains found";
+    case "PREVIEW_WORKER_FAILED":
+    case "INTERNAL_ERROR": return "Scan service or database error";
+    case "PREVIEW_WORKER_NOT_CONFIGURED": return "Scan service is not configured";
+    default: return "Scan failed";
+  }
 }
 
 const SOCIAL_AND_TRACKING_DOMAINS = [
@@ -204,6 +228,40 @@ async function fetchAllDomainParseResults(runId: string): Promise<DomainParseRes
   }
 }
 
+async function fetchDomainParseResultsAfterOrdinal(runId: string, ordinal: number): Promise<DomainParseResult[]> {
+  const results: DomainParseResult[] = [];
+  let offset = 0;
+
+  while (true) {
+    const { data, error } = await supabase
+      .from("domain_parse_results")
+      .select("*")
+      .eq("run_id", runId)
+      .gt("ordinal", ordinal)
+      .order("ordinal", { ascending: true, nullsFirst: false })
+      .order("id", { ascending: true })
+      .range(offset, offset + DOMAIN_RESULT_PAGE_SIZE - 1);
+    if (error) throw error;
+
+    const page = (data as DomainParseResult[] | null) ?? [];
+    if (page.length === 0) return results;
+    results.push(...page);
+    offset += page.length;
+  }
+}
+
+function mergeDomainParseResults(
+  existing: DomainParseResult[],
+  incoming: DomainParseResult[],
+): DomainParseResult[] {
+  const resultsById = new Map(existing.map((result) => [result.id, result]));
+  for (const result of incoming) resultsById.set(result.id, result);
+  return Array.from(resultsById.values()).sort((left, right) =>
+    (left.ordinal ?? Number.MAX_SAFE_INTEGER) - (right.ordinal ?? Number.MAX_SAFE_INTEGER) ||
+    left.id.localeCompare(right.id)
+  );
+}
+
 async function fetchDomainParseResultsForRuns(runIds: string[]): Promise<Record<string, DomainParseResult[]>> {
   const resultsByRun = Object.fromEntries(runIds.map((runId) => [runId, [] as DomainParseResult[]]));
   const runIdBatchSize = 100;
@@ -257,6 +315,7 @@ function isCachedRun(value: unknown, userId: string): value is DomainParsingRun 
     typeof value.total_domains === "number" &&
     typeof value.total_listings === "number" &&
     typeof value.processed_listings === "number" &&
+    (value.scanned_urls === undefined || (Array.isArray(value.scanned_urls) && value.scanned_urls.every((url) => typeof url === "string"))) &&
     (typeof value.current_page === "number" || value.current_page === null) &&
     (typeof value.current_item === "string" || value.current_item === null) &&
     (typeof value.started_at === "string" || value.started_at === null) &&
@@ -411,11 +470,18 @@ function BrandedDirectoryPreloader({
   return (
     <div className="mb-6">
       {action === "preview" && progress && (
-        <div className="mb-4 grid grid-cols-2 gap-3 text-center sm:grid-cols-4">
-          <div><p className="text-xs text-neutral-500">Pages scanned</p><p className="font-semibold">{progress.pages_processed.toLocaleString()}</p></div>
-          <div><p className="text-xs text-neutral-500">Listings found</p><p className="font-semibold">{listingsFound.toLocaleString()}</p></div>
-          <div><p className="text-xs text-neutral-500">Pages queued</p><p className="font-semibold">{progress.pages_pending.toLocaleString()}</p></div>
-          <div><p className="text-xs text-neutral-500">Est. credits if extracted</p><p className="font-semibold">{listingsFound.toLocaleString()}</p></div>
+        <div aria-label="Live scan metrics" className="mb-4 grid grid-cols-2 gap-2 text-center sm:grid-cols-4 sm:gap-3">
+          {[
+            { label: "Pages scanned", value: progress.pages_processed },
+            { label: "Pages queued", value: progress.pages_pending },
+            { label: "Listings found", value: listingsFound },
+            { label: "Est. credits if extracted", value: listingsFound },
+          ].map(({ label, value }) => (
+            <div key={label} className="rounded-lg border border-neutral-200 bg-neutral-50 px-2 py-3">
+              <p className="text-xs text-neutral-500">{label}</p>
+              <p className="mt-1 text-lg font-semibold leading-none">{value.toLocaleString()}</p>
+            </div>
+          ))}
         </div>
       )}
       <NetvantagePreloader
@@ -445,6 +511,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
   const [loadingAction, setLoadingAction] = useState<"preview" | "extract">("preview");
   const [error, setError] = useState<string | null>(null);
   const [errorAction, setErrorAction] = useState<"preview" | "extract">("preview");
+  const [errorCode, setErrorCode] = useState<string | null>(null);
   const [crawlWarnings, setCrawlWarnings] = useState<string[]>([]);
   const [historyError, setHistoryError] = useState<string | null>(null);
   const [directoryPreview, setDirectoryPreview] = useState<DirectoryPreview | null>(null);
@@ -468,11 +535,14 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
   const [historyDataReady, setHistoryDataReady] = useState(initialHistoryReady);
   const [historyCacheError, setHistoryCacheError] = useState<string | null>(initialHistoryCacheRead.error);
   const [expandedRun, setExpandedRun] = useState<string | null>(null);
+  const [expandedScannedUrlsRun, setExpandedScannedUrlsRun] = useState<string | null>(null);
+  const [expandedListingKey, setExpandedListingKey] = useState<string | null>(null);
   const [deleting, setDeleting] = useState<string | null>(null);
   const [websiteHistoryOpen, setWebsiteHistoryOpen] = useState(false);
   const [summaryFilter, setSummaryFilter] = useState<{ runId: string; kind: "all" | "valid" | "no-domain" } | null>(null);
   const loadingResultsRunsRef = useRef(new Set<string>());
   const loadingActivityRunsRef = useRef(new Set<string>());
+  const workerRecoveryAttemptAtRef = useRef<Record<string, number>>({});
   const historyLoadingRef = useRef(false);
   const pendingHistoryRevalidationRef = useRef(false);
   const historyRequestGenerationRef = useRef(0);
@@ -487,9 +557,10 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
     error: string | null;
   } | null>(null);
   const storeRunResults = useCallback((runId: string, results: DomainParseResult[], revision: string) => {
-    resultsCacheRef.current = { ...resultsCacheRef.current, [runId]: results };
+    const mergedResults = mergeDomainParseResults(resultsCacheRef.current[runId] ?? [], results);
+    resultsCacheRef.current = { ...resultsCacheRef.current, [runId]: mergedResults };
     resultsRevisionsRef.current = { ...resultsRevisionsRef.current, [runId]: revision };
-    setResultsByRun((previous) => ({ ...previous, [runId]: results }));
+    setResultsByRun((previous) => ({ ...previous, [runId]: mergedResults }));
     setResultsRevisionByRun((previous) => ({ ...previous, [runId]: revision }));
   }, []);
   const parsedListings = Array.isArray(parseResult?.domains)
@@ -571,6 +642,8 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       pendingHistoryRevalidationRef.current = false;
       setHistoryError(null);
       setExpandedRun(null);
+      setExpandedScannedUrlsRun(null);
+      setExpandedListingKey(null);
       setSummaryFilter(null);
       setActiveRun(null);
       setActivitiesByRun({});
@@ -657,6 +730,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       } catch (restoreError) {
         if (!cancelled && previewRequestIdRef.current === restoreRequestId) {
           setError(restoreError instanceof Error ? restoreError.message : "Could not restore the directory scan.");
+          setErrorCode(restoreError instanceof DomainParseRequestError ? restoreError.code : null);
         }
       } finally {
         if (!cancelled && previewRequestIdRef.current === restoreRequestId) setLoading(false);
@@ -747,6 +821,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
 
   const activeRunId = activeRun?.id;
   const activeRunStatus = activeRun?.status;
+  const accessToken = session?.access_token;
 
   useEffect(() => {
     if (!activeRunId || (activeRunStatus !== "queued" && activeRunStatus !== "running")) return;
@@ -771,15 +846,12 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
         if (refreshedRun.status === "completed") {
           refreshedResults = await fetchAllDomainParseResults(runId);
         } else {
-          const { data, error: resultsError } = await supabase
-            .from("domain_parse_results")
-            .select("*")
-            .eq("run_id", runId)
-            .order("ordinal", { ascending: true, nullsFirst: false })
-            .order("id", { ascending: true })
-            .range(0, DOMAIN_RESULT_PAGE_SIZE - 1);
-          if (resultsError) throw resultsError;
-          refreshedResults = (data as DomainParseResult[] | null) ?? [];
+          const cachedResults = resultsCacheRef.current[runId] ?? [];
+          const lastOrdinal = cachedResults.reduce(
+            (highestOrdinal, result) => Math.max(highestOrdinal, result.ordinal ?? 0),
+            0,
+          );
+          refreshedResults = await fetchDomainParseResultsAfterOrdinal(runId, lastOrdinal);
         }
         if (cancelled) return;
         setActiveRun(refreshedRun);
@@ -791,6 +863,25 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
         }));
         setActivitiesRevisionByRun((previous) => ({ ...previous, [runId]: revision }));
         setRuns((previous) => previous.map((run) => run.id === runId ? refreshedRun : run));
+        const updatedAt = Date.parse(refreshedRun.updated_at);
+        const now = Date.now();
+        const lastRecoveryAttempt = workerRecoveryAttemptAtRef.current[runId] ?? 0;
+        if (
+          accessToken &&
+          (refreshedRun.status === "queued" || refreshedRun.status === "running") &&
+          Number.isFinite(updatedAt) &&
+          now - updatedAt >= DOMAIN_RUN_STALE_AFTER_MS &&
+          now - lastRecoveryAttempt >= DOMAIN_RUN_RECOVERY_COOLDOWN_MS
+        ) {
+          workerRecoveryAttemptAtRef.current[runId] = now;
+          void controlDomainExtractionRun(runId, "resume_run", accessToken).catch((recoveryError) => {
+            if (!cancelled) {
+              setHistoryError(recoveryError instanceof Error
+                ? recoveryError.message
+                : "Could not restart the stalled directory worker.");
+            }
+          });
+        }
         if (refreshedRun.status === "completed") {
           setParseResult({
             run_id: refreshedRun.id,
@@ -831,10 +922,15 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       cancelled = true;
       window.clearInterval(intervalId);
     };
-  }, [activeRunId, activeRunStatus, storeRunResults]);
+  }, [accessToken, activeRunId, activeRunStatus, storeRunResults]);
 
   const toggleRun = (runId: string) => {
-    if (expandedRun !== runId) setSummaryFilter({ runId, kind: "all" });
+    if (expandedRun !== runId) {
+      const run = runs.find((item) => item.id === runId);
+      setSummaryFilter(run?.status === "completed" || run?.status === "complete"
+        ? null
+        : { runId, kind: "all" });
+    }
     setExpandedRun((prev) => {
       if (prev === runId) return null;
       return runId;
@@ -849,8 +945,18 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       previewRequestIdRef.current += 1;
       setLoading(false);
       setPreviewProgress((progress) => progress ? { ...progress, status: "paused" } : progress);
+      setError(null);
+      setErrorCode(null);
     } catch (controlError) {
       setError(controlError instanceof Error ? controlError.message : "Could not stop the directory scan.");
+      setErrorCode(controlError instanceof DomainParseRequestError ? controlError.code : null);
+      if (controlError instanceof Error && /this directory scan can no longer be continued/i.test(controlError.message)) {
+        previewRequestIdRef.current += 1;
+        setLoading(false);
+        setPreviewProgress(null);
+        setPreviewJobId(null);
+        setPreviewJobUrl("");
+      }
     } finally {
       setPreviewControlBusy(false);
     }
@@ -863,6 +969,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
     setLoading(true);
     setLoadingAction("preview");
     setError(null);
+    setErrorCode(null);
     try {
       await controlDomainPreviewJob(previewJobId, "resume_preview", session.access_token);
       const preview = await resumeDomainPreviewJob(previewJobId, session.access_token, (progress) => {
@@ -880,6 +987,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
     } catch (resumeError) {
       if (requestId === previewRequestIdRef.current) {
         setError(resumeError instanceof Error ? resumeError.message : "Could not continue the directory scan.");
+        setErrorCode(resumeError instanceof DomainParseRequestError ? resumeError.code : null);
       }
     } finally {
       if (requestId === previewRequestIdRef.current) setLoading(false);
@@ -950,10 +1058,12 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       setParseResult(null);
       setSelected(new Set());
       setError("Please enter a website domain.");
+      setErrorCode("INVALID_URL");
       return;
     }
     setUrl(sourceUrl);
     setError(null);
+    setErrorCode(null);
     setCrawlWarnings([]);
     setPreviewJobId(null);
     setPreviewJobUrl(sourceUrl);
@@ -974,6 +1084,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       }, setPreviewJobId);
       if (requestId !== previewRequestIdRef.current) return;
       setError(null);
+      setErrorCode(null);
       setCrawlWarnings(data.warnings ?? []);
       setDirectoryPreview(data);
       setPreviewProgress(null);
@@ -985,6 +1096,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
         ? `${err.message} (${err.code === "PARSER_GATEWAY_NO_FUNCTION_RESPONSE" ? "Client correlation ID" : "Request ID"}: ${err.requestId})`
         : err instanceof Error ? err.message : "Could not scan this website.";
       setError(message);
+      setErrorCode(err instanceof DomainParseRequestError ? err.code : null);
       setPreviewProgress(null);
     } finally {
       if (requestId === previewRequestIdRef.current) setLoading(false);
@@ -996,11 +1108,13 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
     if (loadingAction === "preview") setLoading(false);
     if (previewProgress?.status !== "paused") setPreviewProgress(null);
     setError(null);
+    setErrorCode(null);
   };
 
   const handleExtractDirectory = async () => {
     if (!directoryPreview) return;
     setError(null);
+    setErrorCode(null);
     setLoading(true);
     setLoadingAction("extract");
     setErrorAction("extract");
@@ -1040,6 +1154,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       void loadHistory(false);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Failed to extract directory listings.");
+      setErrorCode(err instanceof DomainParseRequestError ? err.code : null);
     } finally {
       setLoading(false);
     }
@@ -1071,18 +1186,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
   };
 
   const formatDate = (iso: string) => {
-    const d = new Date(iso);
-    const date = d.toLocaleDateString(undefined, {
-      month: "short",
-      day: "2-digit",
-      year: "numeric",
-    });
-    const time = d.toLocaleTimeString(undefined, {
-      hour: "2-digit",
-      minute: "2-digit",
-      hour12: true,
-    });
-    return `${date}, ${time}`;
+    return formatDateTime(iso);
   };
 
   const sourceTypeMeta = (type: string) => {
@@ -1110,9 +1214,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       ? 100
       : Math.min(100, Math.round(((activeRun.processed_listings ?? 0) / Math.max(activeRun.total_listings, 1)) * 100))
     : 0;
-  const activeRunResults = activeRun && resultsRevisionByRun[activeRun.id] === domainRunRevision(activeRun)
-    ? resultsByRun[activeRun.id] ?? []
-    : [];
+  const activeRunResults = activeRun ? resultsByRun[activeRun.id] ?? [] : [];
   const activeValidListings = activeRun
     ? normalizeRunListings(activeRun.source_url, activeRunResults).validDomains.length
     : 0;
@@ -1147,7 +1249,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
       <div className="mb-8">
         <h1 className="text-3xl font-bold mb-2">Domain Scraping</h1>
         <p className="text-neutral-600">
-          Enter any public website domain or deep URL. The scraper follows up to 1,000 accessible internal pages per scan and extracts external business and organization domains with available names and categories.
+          Enter any public website domain or deep URL. The scraper follows up to 10,000 accessible internal pages per scan and extracts external business and organization domains with available names and categories.
         </p>
       </div>
 
@@ -1223,9 +1325,9 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
         <section className="mb-6 rounded-xl border border-amber-200 bg-amber-50 p-4">
           <div className="flex flex-wrap items-center justify-between gap-3">
             <div>
-              <p className="font-semibold text-amber-900">Directory scan paused</p>
+              <p className="font-semibold text-amber-900">Directory scan stopped</p>
               <p className="mt-1 text-sm text-amber-800">
-                {previewProgress.pages_processed.toLocaleString()} pages scanned · {previewProgress.listings_found.toLocaleString()} listings found · {previewProgress.pages_pending.toLocaleString()} pages queued
+                No more pages are being scanned. {previewProgress.pages_processed.toLocaleString()} pages scanned · {previewProgress.listings_found.toLocaleString()} listings found · {previewProgress.pages_pending.toLocaleString()} pages remain queued.
               </p>
               <p className="mt-1 break-all text-xs text-amber-800">{previewJobUrl || url}</p>
             </div>
@@ -1238,21 +1340,36 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
 
       {websiteHistoryOpen && <div id="website-scrape-history" className="mb-6"><HistoryView sourceType="website" title="Domain scraper history" onSendCampaign={onSendCampaign} /></div>}
 
-      {error && (errorAction === "extract" || !directoryPreview) && (
-        <div className="flex items-start justify-between gap-3 bg-red-50 border border-red-200 rounded-xl px-4 py-3 mb-6 animate-slide-in">
-          <AlertCircle size={20} className="text-red-600 shrink-0 mt-0.5" />
-          <div className="min-w-0 flex-1">
-            <p className="font-medium text-red-800 text-sm">Parsing error</p>
-            <p className="text-red-700 text-sm mt-0.5">{error}</p>
+      {error && (errorAction === "extract" || !directoryPreview) && (() => {
+        const scanStopped = errorAction === "preview" && /this directory scan can no longer be continued/i.test(error);
+        return (
+          <div className={`flex items-start justify-between gap-3 rounded-xl px-4 py-3 mb-6 animate-slide-in ${
+            scanStopped ? "border border-green-200 bg-green-50" : "border border-red-200 bg-red-50"
+          }`}>
+            {scanStopped
+              ? <CheckCircle2 size={20} className="mt-0.5 shrink-0 text-green-700" />
+              : <AlertCircle size={20} className="mt-0.5 shrink-0 text-red-600" />}
+            <div className="min-w-0 flex-1">
+              <p className={`text-sm font-medium ${scanStopped ? "text-green-800" : "text-red-800"}`}>
+                {scanStopped ? "Directory scan stopped" : domainScanErrorHeading(errorAction, errorCode)}
+              </p>
+              <p className={`mt-0.5 text-sm ${scanStopped ? "text-green-700" : "text-red-700"}`}>
+                {scanStopped
+                  ? "This scan is no longer running and cannot be resumed. Start a new scan to try again."
+                  : error}
+              </p>
+            </div>
+            {errorAction === "preview" && url.trim() && <button
+              type="button"
+              onClick={() => void handleFindDirectory()}
+              disabled={loading}
+              className={`shrink-0 rounded-lg border bg-white px-3 py-2 text-sm font-medium disabled:opacity-50 ${
+                scanStopped ? "border-green-300 text-green-800 hover:bg-green-100" : "border-red-300 text-red-800 hover:bg-red-100"
+              }`}
+            >{scanStopped ? "Start new scan" : "Retry scan"}</button>}
           </div>
-          {errorAction === "preview" && url.trim() && <button
-            type="button"
-            onClick={() => void handleFindDirectory()}
-            disabled={loading}
-            className="shrink-0 rounded-lg border border-red-300 bg-white px-3 py-2 text-sm font-medium text-red-800 hover:bg-red-100 disabled:opacity-50"
-          >Retry scan</button>}
-        </div>
-      )}
+        );
+      })()}
 
       {directoryPreview && !loading && (
         <section className="mb-6 border border-primary-200 bg-white rounded-xl p-5 animate-fade-in">
@@ -1279,7 +1396,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
         </section>
       )}
 
-      {activeRun && (
+      {activeRun && activeRun.status !== "completed" && activeRun.status !== "complete" && (
         <section aria-label="Active directory extraction" className="domain-extraction-dashboard mb-6 overflow-hidden rounded-2xl border border-primary-200 bg-white shadow-sm">
           <div className="border-b border-neutral-100 bg-white px-5 py-4">
             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -1481,7 +1598,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
 
         {runs.length > 0 && historyDataReady && (
           <div className="space-y-3">
-            {runs.map((run) => {
+            {runs.map((run, runIndex) => {
               const revision = domainRunRevision(run);
               const results = resultsRevisionByRun[run.id] === revision ? resultsByRun[run.id] : undefined;
               const runActivities = activitiesRevisionByRun[run.id] === revision ? activitiesByRun[run.id] : undefined;
@@ -1492,17 +1609,27 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
               const validDomainValues = validDomains.flatMap((listing) =>
                 listing.officialDomain ? [listing.officialDomain] : [],
               );
-              const processedListings = run.status === "completed" || run.status === "complete"
+              const isCompleted = run.status === "completed" || run.status === "complete";
+              const processedListings = isCompleted
                 ? allListings.length
                 : Number(run.processed_listings ?? results?.length ?? 0);
               const uniqueDomainCount = new Set(validDomainValues).size;
-              const pagesScanned = Number(run.pages_scanned ?? 0);
-              const activeSummaryKind = summaryFilter?.runId === run.id ? summaryFilter.kind : "all";
+              const pagesScanned = Math.max(
+                Number(run.pages_scanned ?? 0),
+                ...allListings.map(({ result }) => Number(result.source_page_number ?? 0)),
+              );
+              const scannedUrls = Array.from(new Set([
+                ...(run.scanned_urls ?? []),
+                ...allListings.flatMap(({ result }) => result.source_page_url ? [result.source_page_url] : []),
+              ]));
+              const activeSummaryKind = summaryFilter?.runId === run.id
+                ? summaryFilter.kind
+                : isCompleted ? "none" : "all";
               const visibleResults = activeSummaryKind === "valid"
                 ? validDomains
                 : activeSummaryKind === "no-domain"
                   ? noOfficialDomainListings
-                  : allListings;
+                  : activeSummaryKind === "none" ? [] : allListings;
               const groupedVisibleResults = groupListingsBySourceAndCategory(
                 visibleResults.map((listing) => listing.result),
                 run.source_url,
@@ -1528,41 +1655,44 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                       </div>
                       <div className="min-w-0 flex-1">
                         <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
-                          <span className="font-medium text-neutral-800 truncate text-sm">
-                            {run.source_url}
+                          <span className="font-semibold text-neutral-900">Scraped Domain</span>
+                          <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600">
+                            Batch {String(runIndex + 1).padStart(2, "0")}
                           </span>
                           <span className="rounded-full border border-neutral-200 bg-white px-2 py-0.5 text-xs font-medium text-neutral-600">
-                            {run.total_listings > 1 ? "Bulk domain scrape" : "Single domain scrape"}
+                            {run.total_listings > 1 ? "Multi-domain run" : "Single-domain run"}
                           </span>
                           <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${meta.color}`}>
                             {meta.label}
                           </span>
-                          <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${
+                          {!isCompleted && <span className={`text-xs font-medium px-2 py-0.5 rounded-full ${
                             run.status === "completed" ? "bg-accent-50 text-accent-700"
                               : run.status === "failed" ? "bg-red-50 text-red-700"
                                 : "bg-primary-50 text-primary-700"
-                          }`}>{statusLabel(run.status)}</span>
+                          }`}>{statusLabel(run.status)}</span>}
                         </div>
-                        <div className="mt-2 flex flex-wrap items-center gap-x-1.5 gap-y-1 text-xs text-neutral-400 sm:mt-1">
+                        <div className="mt-2 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500 sm:mt-1">
                           <Calendar size={12} />
                           <time dateTime={run.created_at}>{formatDate(run.created_at)}</time>
-                          {(run.status === "completed" || run.status === "complete") && <span>· {processedListings.toLocaleString()} listings processed</span>}
-                          {run.status !== "completed" && run.status !== "complete" && processedListings > 0 && <span>· {processedListings.toLocaleString()}/{creditsConsumed.toLocaleString()} processed</span>}
+                          <span className="min-w-0 break-all font-medium">Source URL: {run.source_url}</span>
+                          {!isCompleted && processedListings > 0 && <span>· {processedListings.toLocaleString()}/{creditsConsumed.toLocaleString()} processed</span>}
                         </div>
                       </div>
                     </button>
                     <div className="flex min-w-0 flex-col gap-3 sm:w-auto sm:shrink-0 sm:flex-row sm:items-center sm:gap-4">
                       <div className="grid grid-cols-2 gap-x-3 gap-y-1 sm:block sm:text-right">
-                        <div className="text-sm font-semibold text-neutral-800">{validDomains.length.toLocaleString()} validated domains</div>
-                        <div className="text-xs text-neutral-400">{run.status === "completed" || run.status === "complete" ? `${processedListings.toLocaleString()} processed` : `${creditsConsumed.toLocaleString()} listings`}</div>
-                        {(run.status === "completed" || run.status === "complete") && (
-                          <div className="col-span-2 text-xs font-semibold text-accent-700 sm:col-span-1 sm:mt-1">
-                            {creditsConsumed.toLocaleString()} credits consumed
-                          </div>
-                        )}
+                        <div className="text-sm font-semibold text-neutral-800">{uniqueDomainCount.toLocaleString()} validated domains</div>
+                        <div className="text-xs text-neutral-400">{isCompleted ? `${processedListings.toLocaleString()} processed` : `${creditsConsumed.toLocaleString()} listings`}</div>
                       </div>
+                      {isCompleted && <div
+                        aria-label={`${creditsConsumed.toLocaleString()} credits consumed`}
+                        className="min-w-[136px]"
+                      >
+                        <p className="text-[11px] font-semibold uppercase tracking-wide text-accent-700">Credits Consumed</p>
+                        <p className="mt-1 text-xl font-bold leading-none text-green-700">{creditsConsumed.toLocaleString()}</p>
+                      </div>}
                       <div className="flex items-center gap-2">
-                        {(run.status === "completed" || run.status === "complete") && <button
+                        {isCompleted && <button
                           onClick={() => openEmailScraperHandoff(run, validDomainValues)}
                           className="inline-flex min-h-10 min-w-0 flex-1 items-center justify-center gap-2 whitespace-nowrap rounded-lg bg-primary-600 px-3 py-2 text-xs font-semibold text-white transition-colors hover:bg-primary-700 sm:flex-none"
                         >
@@ -1587,42 +1717,114 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
 
                   {isOpen && (
                     <div className="border-t border-neutral-100 px-5 py-4 animate-slide-in">
-                        <section aria-label="Extraction summary" className="mb-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-6">
-                          <div className="rounded-xl border border-neutral-200 bg-white p-4">
-                            <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Pages Scanned</p>
-                            <p className="mt-1 text-2xl font-bold text-neutral-800">{pagesScanned.toLocaleString()}</p>
-                          </div>
-                          <button
-                            type="button"
-                            onClick={() => setSummaryFilter({ runId: run.id, kind: "all" })}
-                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "all" ? "border-neutral-400 bg-white" : "border-neutral-200 bg-white"}`}
-                          >
-                            <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Listings Processed</p>
-                            <p className="mt-1 text-2xl font-bold text-neutral-800">{processedListings.toLocaleString()}</p>
-                            <p className="mt-1 text-xs text-neutral-500">of {Number(run.total_listings ?? 0).toLocaleString()} listings</p>
-                          </button>
-                          <button
-                            type="button"
-                            onClick={() => setSummaryFilter({ runId: run.id, kind: "valid" })}
-                            className={`rounded-xl border p-4 text-left transition-colors ${summaryFilter?.runId === run.id && summaryFilter.kind === "valid" ? "border-primary-400 bg-white" : "border-primary-200 bg-white"}`}
-                          >
-                            <p className="text-xs font-semibold uppercase tracking-wide text-primary-700">Valid Listings</p>
-                            <p className="mt-1 text-2xl font-bold text-primary-700">{validDomains.length.toLocaleString()}</p>
-                            <p className="mt-1 text-xs text-neutral-500">View valid listing results</p>
-                          </button>
-                          <div className="rounded-xl border border-neutral-200 bg-white p-4">
-                            <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Unique Domains Found</p>
-                            <p className="mt-1 text-2xl font-bold text-neutral-800">{uniqueDomainCount.toLocaleString()}</p>
-                          </div>
-                          <div className="rounded-xl border border-accent-200 bg-white p-4">
-                            <p className="text-xs font-semibold uppercase tracking-wide text-accent-700">Credits Used</p>
-                            <p className="mt-1 text-2xl font-bold text-accent-700">{creditsConsumed.toLocaleString()}</p>
-                          </div>
-                          <div className="rounded-xl border border-neutral-200 bg-white p-4">
-                            <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Status</p>
-                            <p className="mt-1 text-2xl font-bold text-neutral-800">{statusLabel(run.status)}</p>
-                          </div>
+                        <section aria-label="Extraction summary" className={`mb-5 grid gap-3 ${isCompleted ? "grid-cols-1" : "sm:grid-cols-2 xl:grid-cols-4"}`}>
+                          {isCompleted ? (
+                            <div className="overflow-hidden rounded-xl border border-neutral-200 bg-white">
+                              <div className="border-b border-neutral-100 px-4 py-3 text-xs font-semibold uppercase tracking-wide text-neutral-600">
+                                Listings Processed &amp; Valid Domains
+                              </div>
+                              <div className="grid grid-cols-2">
+                                <button
+                                  type="button"
+                                  onClick={() => setSummaryFilter({ runId: run.id, kind: "all" })}
+                                  aria-label={`View all ${processedListings} processed listings`}
+                                  aria-pressed={activeSummaryKind === "all"}
+                                  className={`p-4 text-left transition-colors hover:bg-primary-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 ${activeSummaryKind === "all" ? "bg-primary-50" : ""}`}
+                                >
+                                  <span className="flex items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wide text-neutral-600">
+                                    Listings Processed <ChevronRight size={14} />
+                                  </span>
+                                  <span className="mt-1 block text-2xl font-bold text-neutral-800">{processedListings.toLocaleString()}</span>
+                                  <span className="mt-1 block text-xs text-neutral-500">
+                                    {activeSummaryKind === "all" ? "Listing details shown below" : "Tap to view all listings"}
+                                  </span>
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => setSummaryFilter({ runId: run.id, kind: "valid" })}
+                                  aria-label={`View ${uniqueDomainCount} valid domains`}
+                                  aria-pressed={activeSummaryKind === "valid"}
+                                  className={`border-l border-neutral-200 p-4 text-left transition-colors hover:bg-primary-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 ${activeSummaryKind === "valid" ? "bg-primary-50" : ""}`}
+                                >
+                                  <span className="flex items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wide text-primary-700">
+                                    Valid Domains <ChevronRight size={14} />
+                                  </span>
+                                  <span className="mt-1 block text-2xl font-bold text-primary-700">{uniqueDomainCount.toLocaleString()}</span>
+                                  <span className="mt-1 block text-xs text-neutral-500">
+                                    {activeSummaryKind === "valid" ? "Valid listing details shown below" : "Tap to view valid listings"}
+                                  </span>
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <>
+                              <div className="grid grid-cols-2 overflow-hidden rounded-xl border border-neutral-200 bg-white">
+                                <div className="p-4">
+                                  <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Pages Scanned</p>
+                                  <p className="mt-1 text-2xl font-bold text-neutral-800">{pagesScanned.toLocaleString()}</p>
+                                  <p className="mt-1 text-xs text-neutral-500">Static metric</p>
+                                </div>
+                                <button
+                                  type="button"
+                                  onClick={() => setSummaryFilter({ runId: run.id, kind: "all" })}
+                                  className={`border-l border-neutral-200 p-4 text-left transition-colors hover:bg-neutral-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 ${summaryFilter?.runId === run.id && summaryFilter.kind === "all" ? "bg-neutral-50" : ""}`}
+                                >
+                                  <span className="flex items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wide text-neutral-600">
+                                    Listings Processed <ChevronRight size={14} />
+                                  </span>
+                                  <span className="mt-1 block text-2xl font-bold text-neutral-800">{processedListings.toLocaleString()}</span>
+                                  <span className="mt-1 block text-xs text-neutral-500">of {Number(run.total_listings ?? 0).toLocaleString()} · View listings</span>
+                                </button>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => setSummaryFilter({ runId: run.id, kind: "valid" })}
+                                className={`rounded-xl border p-4 text-left transition-colors hover:bg-primary-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500 ${summaryFilter?.runId === run.id && summaryFilter.kind === "valid" ? "border-primary-400 bg-primary-50" : "border-primary-200 bg-white"}`}
+                              >
+                                <span className="flex items-center justify-between gap-2 text-xs font-semibold uppercase tracking-wide text-primary-700">
+                                  Valid Domains <ChevronRight size={14} />
+                                </span>
+                                <span className="mt-1 block text-2xl font-bold text-primary-700">{uniqueDomainCount.toLocaleString()}</span>
+                                <span className="mt-1 block text-xs text-neutral-500">View matching listings</span>
+                              </button>
+                              <div className="rounded-xl border border-neutral-200 bg-white p-4">
+                                <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Credits Used</p>
+                                <p className="mt-1 text-2xl font-bold text-neutral-800">{creditsConsumed.toLocaleString()}</p>
+                              </div>
+                              <div className="rounded-xl border border-neutral-200 bg-white p-4">
+                                <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Status</p>
+                                <p className="mt-1 text-2xl font-bold text-neutral-800">{statusLabel(run.status)}</p>
+                              </div>
+                            </>
+                          )}
                         </section>
+                        {!isCompleted && <section className="mb-5 rounded-xl border border-neutral-200 bg-white">
+                          <button
+                            type="button"
+                            onClick={() => setExpandedScannedUrlsRun((current) => current === run.id ? null : run.id)}
+                            aria-expanded={expandedScannedUrlsRun === run.id}
+                            className="flex w-full items-center justify-between gap-3 px-4 py-3 text-left"
+                          >
+                            <span className="min-w-0">
+                              <span className="block text-sm font-semibold text-neutral-800">Scanned page URLs</span>
+                              <span className="block text-xs text-neutral-500">{scannedUrls.length.toLocaleString()} recorded</span>
+                            </span>
+                            {expandedScannedUrlsRun === run.id ? <ChevronDown size={16} /> : <ChevronRight size={16} />}
+                          </button>
+                          {expandedScannedUrlsRun === run.id && (
+                            <div className="max-h-52 overflow-y-auto border-t border-neutral-100 px-4 py-3">
+                              {scannedUrls.length ? (
+                                <ol className="space-y-2">
+                                  {scannedUrls.map((url) => (
+                                    <li key={url} className="break-all text-xs">
+                                      <a href={url} target="_blank" rel="noreferrer" className="text-primary-700 underline decoration-primary-200 underline-offset-2 hover:text-primary-800">{url}</a>
+                                    </li>
+                                  ))}
+                                </ol>
+                              ) : <p className="text-xs text-neutral-500">No scanned page URLs were recorded for this run.</p>}
+                            </div>
+                          )}
+                        </section>}
                         {(run.status === "queued" || run.status === "running" || run.status === "paused") && (
                           <div className="mb-5 flex justify-end">
                             <button
@@ -1638,7 +1840,7 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                             </button>
                           </div>
                         )}
-                      {!results && run.status !== "completed" ? (
+                      {activeSummaryKind === "none" ? null : !results && !isCompleted ? (
                         <NetvantagePreloader statusText="Loading extracted domains..." />
                       ) : results && visibleResults.length === 0 ? (
                         <p className="text-sm text-neutral-500 py-3">No domains found in this run.</p>
@@ -1657,42 +1859,60 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                             <span className="text-xs text-neutral-400">({group.listings.length})</span>
                             {group.sourceUrl && <a href={group.sourceUrl} target="_blank" rel="noreferrer" className="ml-auto min-w-0 truncate text-xs text-neutral-500 hover:text-primary-700">{group.sourceUrl}</a>}
                           </header>
-                          <div className="overflow-x-auto">
-                            <table className="w-full min-w-[760px] text-left text-sm">
-                              <thead className="bg-white text-xs uppercase tracking-wide text-neutral-500">
-                                <tr>
-                                  <th scope="col" className="px-4 py-3">Company / Listing</th>
-                                  <th scope="col" className="px-4 py-3">Business Domain</th>
-                                  <th scope="col" className="px-4 py-3">Page Scanned</th>
-                                  <th scope="col" className="px-4 py-3">Status</th>
-                                  <th scope="col" className="px-4 py-3">Credits Used</th>
-                                </tr>
-                              </thead>
-                              <tbody className="divide-y divide-neutral-100">
-                                {group.listings.map((result) => {
-                                  const officialDomain = normalizePrimaryDomain(result.domain, run.source_url);
-                                  return <tr key={result.id} className="align-top">
-                                    <td className="px-4 py-3">
-                                      <p className="font-medium text-neutral-800">{cleanCompanyText(result.business_name || result.name, "Unnamed business")}</p>
-                                      <p className="mt-1 text-xs text-primary-700">{listingCategory(result.category)}</p>
-                                      {cleanCompanyText(result.service_summary) && <p className="mt-1 text-xs text-neutral-500">{cleanCompanyText(result.service_summary)}</p>}
-                                      {result.source_page_url && <a href={result.source_page_url} target="_blank" rel="noreferrer" className="mt-1 block max-w-sm truncate text-xs text-neutral-500">{result.source_page_url}</a>}
-                                    </td>
-                                    <td className="break-all px-4 py-3 font-mono text-xs">
-                                      <span className={officialDomain ? "text-neutral-800" : "text-amber-700"}>{officialDomain ?? "No official domain found"}</span>
-                                      {!officialDomain && result.domain && <span className="mt-1 block text-amber-700">Excluded: {result.domain}</span>}
-                                    </td>
-                                    <td className="px-4 py-3 text-neutral-700">{Number(result.source_page_number ?? 0).toLocaleString()}</td>
-                                    <td className="px-4 py-3">
-                                      <span className={`rounded-full px-2 py-1 text-xs font-semibold ${officialDomain ? "bg-accent-50 text-accent-700" : "bg-amber-50 text-amber-800"}`}>
-                                        {officialDomain ? "VALID" : "NO DOMAIN"}
-                                      </span>
-                                    </td>
-                                    <td className="px-4 py-3 text-neutral-700">1</td>
-                                  </tr>;
-                                })}
-                              </tbody>
-                            </table>
+                          <div className="space-y-3 p-3">
+                            {Array.from({ length: Math.ceil(group.listings.length / 2) }, (_, pairIndex) => {
+                              const pair = group.listings.slice(pairIndex * 2, pairIndex * 2 + 2);
+                              return (
+                                <div key={`${group.sourceUrl}-${group.category}-pair-${pairIndex}`} className="grid gap-3 rounded-xl border border-neutral-200 bg-neutral-50 p-2 sm:grid-cols-2">
+                                  {pair.map((result) => {
+                                    const officialDomain = normalizePrimaryDomain(result.domain, run.source_url);
+                                    const listingKey = `${run.id}:${result.id}`;
+                                    const isListingExpanded = expandedListingKey === listingKey;
+                                    return (
+                                      <div key={result.id} className="overflow-hidden rounded-lg border border-neutral-200 bg-white">
+                                        <button
+                                          type="button"
+                                          aria-expanded={isListingExpanded}
+                                          onClick={() => setExpandedListingKey((current) => current === listingKey ? null : listingKey)}
+                                          className="w-full p-3 text-left transition-colors hover:bg-neutral-50 focus-visible:outline focus-visible:outline-2 focus-visible:outline-primary-500"
+                                        >
+                                          <span className="flex items-start justify-between gap-2">
+                                            <span className="min-w-0">
+                                              <span className="block truncate text-sm font-semibold text-neutral-800">{cleanCompanyText(result.business_name || result.name, "Unnamed business")}</span>
+                                              <span className={`mt-1 block break-all font-mono text-xs ${officialDomain ? "text-neutral-700" : "text-amber-700"}`}>{officialDomain ?? "No official domain found"}</span>
+                                            </span>
+                                            <span className="flex shrink-0 items-center gap-1 text-[10px] font-semibold uppercase text-primary-700">
+                                              {isListingExpanded ? "Hide" : "Details"}
+                                              {isListingExpanded ? <ChevronDown size={14} /> : <ChevronRight size={14} />}
+                                            </span>
+                                          </span>
+                                          <span className="mt-2 flex flex-wrap items-center gap-2 text-xs text-neutral-500">
+                                            <span>{listingCategory(result.category)}</span>
+                                            <span>Page {Number(result.source_page_number ?? 0).toLocaleString()}</span>
+                                            <span className={`rounded-full px-2 py-0.5 text-[10px] font-semibold ${officialDomain ? "bg-accent-50 text-accent-700" : "bg-amber-50 text-amber-800"}`}>
+                                              {officialDomain ? "VALID" : "NO DOMAIN"}
+                                            </span>
+                                          </span>
+                                        </button>
+                                        {isListingExpanded && (
+                                          <div className="space-y-2 border-t border-neutral-100 px-3 py-3 text-xs">
+                                            {cleanCompanyText(result.service_summary) && <p className="text-neutral-600">{cleanCompanyText(result.service_summary)}</p>}
+                                            {result.domain && !officialDomain && <p className="break-all text-amber-700">Excluded value: {result.domain}</p>}
+                                            {result.source_page_url && <p><a href={result.source_page_url} target="_blank" rel="noreferrer" className="break-all text-primary-700 underline underline-offset-2">Scanned page: {result.source_page_url}</a></p>}
+                                            {(result.directory_hrefs ?? []).map((href) => (
+                                              <p key={href}><a href={href} target="_blank" rel="noreferrer" className="break-all text-primary-700 underline underline-offset-2">Directory link: {href}</a></p>
+                                            ))}
+                                            {(result.intermediate_hrefs ?? []).map((href) => (
+                                              <p key={href}><a href={href} target="_blank" rel="noreferrer" className="break-all text-primary-700 underline underline-offset-2">Reference link: {href}</a></p>
+                                            ))}
+                                          </div>
+                                        )}
+                                      </div>
+                                    );
+                                  })}
+                                </div>
+                              );
+                            })}
                           </div>
                         </div>)}
                       </section> : null}

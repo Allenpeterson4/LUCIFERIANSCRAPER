@@ -23,6 +23,7 @@ import { useAuth } from "@/lib/auth";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { resumeScrapeRun, uniqueScrapedEmails } from "@/lib/scrape";
 import type { ScrapeCampaignBatch, ScrapeDomainJob, ScrapingRun, ScrapeResult } from "@/lib/types";
+import { formatDateTime } from "@/lib/format-date-time";
 
 interface HistoryViewProps {
   sourceType: "website" | "maps";
@@ -847,14 +848,7 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
   };
 
   const formatDate = (iso: string) => {
-    const d = new Date(iso);
-    return d.toLocaleDateString(undefined, {
-      month: "short",
-      day: "numeric",
-      year: "numeric",
-      hour: "2-digit",
-      minute: "2-digit",
-    });
+    return formatDateTime(iso);
   };
 
   const formatStatus = (status: string) => status === "paused_insufficient_credits"
@@ -1089,19 +1083,28 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
                 <div className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg ${run.is_bulk ? "bg-primary-50 text-primary-600" : "bg-neutral-100 text-neutral-500"}`}>{run.is_bulk ? <Layers size={18} /> : <Globe size={18} />}</div>
                 <div className="min-w-0 flex-1">
                   <div className="flex flex-wrap items-center gap-2">
-                    <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600">Batch {String(runIndex + 1).padStart(2, "0")}</span>
-                    <span className="truncate text-sm font-medium text-neutral-800">{run.batch_label || run.domain}</span>
-                    <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-xs font-medium text-neutral-600">{run.is_bulk ? "Bulk domains" : "Single domain"}</span>
+                    <span className="text-sm font-semibold text-neutral-900">Scraped Emails</span>
+                    <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600">Run #{String(runIndex + 1).padStart(2, "0")}</span>
+                    <span className="min-w-0 break-words text-xs font-medium text-neutral-700">Batch: {run.batch_label || run.domain || "Email scrape"}</span>
+                    <span className="rounded-full bg-neutral-100 px-2 py-0.5 text-xs font-medium text-neutral-600">{run.is_bulk ? "Multi-domain run" : "Single-domain run"}</span>
                     <span className={`rounded-full px-2 py-0.5 text-xs font-medium ${run.status === "completed" ? "bg-accent-50 text-accent-700" : run.status === "failed" ? "bg-red-50 text-red-600" : run.status === "queued" || run.status === "running" ? "bg-primary-50 text-primary-700" : run.status === "paused_insufficient_credits" ? "bg-amber-50 text-amber-700" : "bg-neutral-100 text-neutral-500"}`}>
                       {run.status === "running" && sourceType === "website" && (jobsByRun[run.id]?.length ?? 0) > 0
                         ? `${Math.floor((jobsByRun[run.id].filter((job) => ["completed", "no_emails", "not_relevant", "failed"].includes(job.status)).length / jobsByRun[run.id].length) * 100)}% complete`
                         : formatStatus(run.status)}
                     </span>
                   </div>
-                  <div className="mt-1 flex flex-wrap items-center gap-x-2 text-xs text-neutral-400"><Calendar size={12} />{formatDate(run.created_at)}<span className="truncate">Target: {run.domain}</span></div>
+                  <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500">
+                    <Calendar size={12} />
+                    <time dateTime={run.created_at}>{formatDateTime(run.created_at)}</time>
+                    <span className="min-w-0 break-all font-medium">Source URL: {run.domain}</span>
+                  </div>
                 </div>
               </button>
               <div className="flex w-full shrink-0 flex-wrap items-center justify-between gap-2 sm:w-auto sm:justify-end sm:gap-3">
+                {run.status === "completed" && hasFreshPayload && <div aria-label={`${creditsConsumed.toLocaleString()} credits consumed`} className="min-w-[136px]">
+                  <p className="text-[11px] font-semibold uppercase tracking-wide text-accent-700">Credits Consumed</p>
+                  <p className="mt-1 text-xl font-bold leading-none text-green-700">{creditsConsumed.toLocaleString()}</p>
+                </div>}
                 <div className="sm:text-right"><p className="text-sm font-semibold text-neutral-800">{(results ? totalEmailsFound : run.total_emails).toLocaleString()}</p><p className="text-xs text-neutral-400">emails</p></div>
                 {run.status === "paused_insufficient_credits" && <button
                   onClick={() => void continueRun(run)}
@@ -1173,32 +1176,66 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
               </div>;
             })()}
             {isOpen && <div className="border-t border-neutral-100 px-5 py-4">
-              {sourceType === "website" && run.status === "completed" && results && <section aria-label="Completed email scrape summary" className="mb-5 grid gap-3 sm:grid-cols-2 xl:grid-cols-5">
-                <button type="button" aria-pressed={historyFilter === "emails-found"} onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "emails-found" }))} className={`rounded-xl border p-4 text-left transition-colors ${historyFilter === "emails-found" ? "border-green-400 bg-white" : "border-green-200 bg-white"}`}>
-                  <p className="text-xs font-semibold uppercase tracking-wide text-green-700">Domains with Emails</p>
-                  <p className="mt-1 text-2xl font-bold text-green-700">{domainsWithEmails.toLocaleString()}</p>
-                  <p className="text-xs text-green-700">{totalEmailsFound.toLocaleString()} total emails found · View</p>
-                </button>
-                <button type="button" aria-pressed={historyFilter === "active-no-email"} onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "active-no-email" }))} className={`rounded-xl border p-4 text-left transition-colors ${historyFilter === "active-no-email" ? "border-neutral-400 bg-white" : "border-neutral-200 bg-white"}`}>
-                  <p className="text-xs font-semibold uppercase tracking-wide text-neutral-600">Domains with No Email</p>
-                  <p className="mt-1 text-2xl font-bold text-neutral-700">{activeWithoutEmail.toLocaleString()}</p>
-                  <p className="text-xs text-neutral-500">View domains</p>
-                </button>
-                <button type="button" aria-pressed={historyFilter === "incomplete"} onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "incomplete" }))} className={`rounded-xl border p-4 text-left transition-colors ${historyFilter === "incomplete" ? "border-amber-400 bg-white" : "border-amber-200 bg-white"}`}>
-                  <p className="text-xs font-semibold uppercase tracking-wide text-amber-700">Scan Incomplete</p>
-                  <p className="mt-1 text-2xl font-bold text-amber-700">{incompleteResults.length.toLocaleString()}</p>
-                  <p className="text-xs text-amber-700">May contain more emails · View</p>
-                </button>
-                <button type="button" aria-pressed={historyFilter === "unreachable"} onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "unreachable" }))} className={`rounded-xl border p-4 text-left transition-colors ${historyFilter === "unreachable" ? "border-red-400 bg-white" : "border-red-200 bg-white"}`}>
-                  <p className="text-xs font-semibold uppercase tracking-wide text-red-700">Inactive / Unreachable</p>
-                  <p className="mt-1 text-2xl font-bold text-red-700">{unreachableDomains.toLocaleString()}</p>
-                  <p className="text-xs text-red-700">View domains</p>
-                </button>
-                <div className="rounded-xl border border-accent-200 bg-white p-4">
-                  <p className="text-xs font-semibold uppercase tracking-wide text-accent-700">Credits Consumed</p>
-                  <p className="mt-1 text-2xl font-bold text-accent-700">{creditsConsumed.toLocaleString()}</p>
+              {sourceType === "website" && run.status === "completed" && results && <section aria-label="Completed email scrape summary" className="mb-5 grid grid-cols-1 gap-3">
+                <div className="rounded-2xl border border-neutral-200 bg-white p-3 sm:p-4">
+                  <h3 className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">Email results</h3>
+                  <div className="grid grid-cols-2 gap-2 sm:gap-3">
+                    <button
+                      type="button"
+                      aria-pressed={historyFilter === "emails-found"}
+                      onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "emails-found" }))}
+                      className={`group flex min-h-28 w-full cursor-pointer flex-col items-start justify-between gap-3 rounded-xl border p-3 text-left transition-all hover:-translate-y-0.5 hover:shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-green-600 active:translate-y-0 sm:p-4 ${historyFilter === "emails-found" ? "border-green-500 bg-green-50" : "border-green-200 bg-white hover:border-green-400 hover:bg-green-50/60"}`}
+                    >
+                      <span className="text-xs font-semibold uppercase leading-snug tracking-wide text-green-700">Domains with valid emails</span>
+                      <span className="text-2xl font-bold text-green-700">{domainsWithEmails.toLocaleString()}</span>
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-green-700">
+                        {totalEmailsFound.toLocaleString()} emails found · View domains <ChevronRight size={14} aria-hidden="true" />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={historyFilter === "active-no-email"}
+                      onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "active-no-email" }))}
+                      className={`group flex min-h-28 w-full cursor-pointer flex-col items-start justify-between gap-3 rounded-xl border p-3 text-left transition-all hover:-translate-y-0.5 hover:shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-neutral-600 active:translate-y-0 sm:p-4 ${historyFilter === "active-no-email" ? "border-neutral-400 bg-neutral-50" : "border-neutral-200 bg-white hover:border-neutral-400 hover:bg-neutral-50"}`}
+                    >
+                      <span className="text-xs font-semibold uppercase leading-snug tracking-wide text-neutral-600">Domains with no valid emails</span>
+                      <span className="text-2xl font-bold text-neutral-700">{activeWithoutEmail.toLocaleString()}</span>
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-neutral-600">
+                        View domains <ChevronRight size={14} aria-hidden="true" />
+                      </span>
+                    </button>
+                  </div>
                 </div>
-                <div className="sm:col-span-2 xl:col-span-4 flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 bg-white p-3">
+                <div className="rounded-2xl border border-neutral-200 bg-white p-3 sm:p-4">
+                  <h3 className="mb-3 text-xs font-semibold uppercase tracking-wide text-neutral-500">Scan outcomes</h3>
+                  <div className="grid grid-cols-2 gap-2 sm:gap-3">
+                    <button
+                      type="button"
+                      aria-pressed={historyFilter === "incomplete"}
+                      onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "incomplete" }))}
+                      className={`group flex min-h-28 w-full cursor-pointer flex-col items-start justify-between gap-3 rounded-xl border p-3 text-left transition-all hover:-translate-y-0.5 hover:shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-amber-600 active:translate-y-0 sm:p-4 ${historyFilter === "incomplete" ? "border-amber-400 bg-amber-50" : "border-amber-200 bg-white hover:border-amber-400 hover:bg-amber-50/60"}`}
+                    >
+                      <span className="text-xs font-semibold uppercase leading-snug tracking-wide text-amber-700">Scan Incomplete</span>
+                      <span className="text-2xl font-bold text-amber-700">{incompleteResults.length.toLocaleString()}</span>
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-amber-700">
+                        May contain more emails · View domains <ChevronRight size={14} aria-hidden="true" />
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      aria-pressed={historyFilter === "unreachable"}
+                      onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "unreachable" }))}
+                      className={`group flex min-h-28 w-full cursor-pointer flex-col items-start justify-between gap-3 rounded-xl border p-3 text-left transition-all hover:-translate-y-0.5 hover:shadow-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-red-600 active:translate-y-0 sm:p-4 ${historyFilter === "unreachable" ? "border-red-400 bg-red-50" : "border-red-200 bg-white hover:border-red-400 hover:bg-red-50/60"}`}
+                    >
+                      <span className="text-xs font-semibold uppercase leading-snug tracking-wide text-red-700">Inactive / Unreachable</span>
+                      <span className="text-2xl font-bold text-red-700">{unreachableDomains.toLocaleString()}</span>
+                      <span className="inline-flex items-center gap-1 text-xs font-semibold text-red-700">
+                        View domains <ChevronRight size={14} aria-hidden="true" />
+                      </span>
+                    </button>
+                  </div>
+                </div>
+                <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-neutral-200 bg-white p-3">
                   <div className="flex flex-wrap items-center gap-2">
                     <button type="button" onClick={() => setWebsiteHistoryFilters((current) => ({ ...current, [run.id]: "all" }))} className={`rounded-lg px-3 py-2 text-xs font-semibold ${historyFilter === "all" ? "bg-neutral-800 text-white" : "border border-neutral-200 bg-white text-neutral-600"}`}>All domains</button>
                     <span className="text-xs text-neutral-500">{visibleCount.toLocaleString()} shown</span>
@@ -1302,13 +1339,17 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
             <section key={groupName}>
               <h2 className="mb-3 text-sm font-semibold uppercase tracking-wide text-neutral-500">{groupName}</h2>
               <div className="space-y-3">
-          {groupRuns.map((run) => {
+          {groupRuns.map((run, runIndex) => {
             const results = resultsByRun[run.id];
                 const mapSummary = sourceType === "maps"
                   ? getMapsRunSummary(run, jobsByRun[run.id] ?? [], results ?? [])
                   : null;
             const isOpen = expanded.has(run.id);
                 const showSuccessfulDomains = successfulDomainsExpanded.has(run.id);
+            const mapsBulkMetadata = sourceType === "maps" ? readMapsBulkMetadata(run.batch_label) : null;
+            const displayBatchLabel = mapsBulkMetadata
+              ? `Maps batch · ${mapsBulkMetadata.totalBusinesses.toLocaleString()} businesses`
+              : run.batch_label || run.domain;
             return (
               <div
                 key={run.id}
@@ -1333,11 +1374,9 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
                     </div>
                     <div className="min-w-0 flex-1">
                       <div className="flex items-center gap-2 flex-wrap">
-                        <span className="font-medium text-neutral-800 truncate">
-                          {readMapsBulkMetadata(run.batch_label)
-                            ? `Maps bulk: ${readMapsBulkMetadata(run.batch_label)?.totalBusinesses} businesses`
-                            : run.batch_label || (run.is_bulk ? "Bulk run" : run.domain)}
-                        </span>
+                        <span className="font-semibold text-neutral-900">Scraped Maps</span>
+                        <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600">Batch {String(runIndex + 1).padStart(2, "0")}</span>
+                        <span className="min-w-0 break-words text-sm font-medium text-neutral-700">{displayBatchLabel}</span>
                         <span
                           className={`text-xs font-medium px-2 py-0.5 rounded-full ${
                             run.status === "completed"
@@ -1354,14 +1393,14 @@ export function HistoryView({ sourceType, title, compact = false, onSendCampaign
                           {formatStatus(run.status)}
                         </span>
                         <span className="text-xs font-medium px-2 py-0.5 rounded-full bg-neutral-100 text-neutral-600">
-                          {run.is_bulk ? "Bulk domains" : "Single domain"}
+                          {run.is_bulk ? "Multi-domain run" : "Single-domain run"}
                         </span>
                       </div>
-                      <div className="flex items-center gap-1 text-xs text-neutral-400 mt-0.5">
+                      <div className="mt-1 flex min-w-0 flex-wrap items-center gap-x-2 gap-y-1 text-xs text-neutral-500">
                         <Calendar size={12} />
-                        {formatDate(run.created_at)}
-                        <span className="ml-2 truncate">Target: {run.domain}</span>
-                        {run.source_query && <span className="ml-2 truncate">Search: {run.source_query}</span>}
+                        <time dateTime={run.created_at}>{formatDateTime(run.created_at)}</time>
+                        <span className="min-w-0 break-all font-medium">Source URL: {run.domain}</span>
+                        {run.source_query && <span className="min-w-0 break-words">Search: {run.source_query}</span>}
                       </div>
                       {mapSummary && mapSummary.totalDomains > 0 && <div className="mt-1 text-xs text-neutral-500">
                         {mapSummary.processedBusinesses} / {mapSummary.totalBusinesses} businesses processed

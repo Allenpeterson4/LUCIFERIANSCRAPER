@@ -79,6 +79,7 @@ export interface DomainParsingRun {
   total_domains: number;
   total_listings: number;
   pages_scanned?: number;
+  scanned_urls?: string[];
   processed_listings: number;
   current_page: number | null;
   current_item: string | null;

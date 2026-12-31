@@ -492,3 +492,123 @@
 
 .theme-black ::-webkit-scrollbar-thumb { background: #374151; }
 .theme-black ::-webkit-scrollbar-thumb:hover { background: #4b5563; }
+
+.message-manager {
+  color: #000;
+}
+
+.message-manager h1,
+.message-manager h2 {
+  font-weight: 700;
+}
+
+.message-manager h3,
+.message-manager h4 {
+  font-weight: 600;
+}
+
+.message-manager [class*="text-neutral-"]:not(.email-template-preview-canvas) {
+  color: #000;
+}
+
+.message-manager [class*="text-neutral-"]:not(.email-template-preview-canvas):not(.font-semibold):not(.font-bold) {
+  font-weight: 500;
+}
+
+.message-manager [class~="text-[9px]"] {
+  font-size: 0.6875rem;
+  line-height: 1.35;
+}
+
+.message-manager [class~="text-[10px]"] {
+  font-size: 0.75rem;
+  line-height: 1.35;
+}
+
+.message-manager [class~="text-[11px]"] {
+  font-size: 0.8125rem;
+  line-height: 1.4;
+}
+
+.message-manager .message-section-tab.is-active {
+  font-weight: 700;
+}
+
+.message-manager .message-health-blue,
+.message-manager .message-health-red,
+.message-manager .message-health-green,
+.message-manager .message-health-neutral {
+  font-weight: 600;
+}
+
+.message-manager .message-thread-copy {
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  font-size: 0.9375rem;
+  font-weight: 500;
+  line-height: 1.65;
+}
+
+.theme-black .message-manager {
+  color: #f5f5f5;
+}
+
+.theme-black .message-manager [class*="text-neutral-"]:not(.email-template-preview-canvas) {
+  color: #f5f5f5 !important;
+}
+
+.theme-black .message-manager [class*="text-neutral-"]:not(.email-template-preview-canvas):not(.font-semibold):not(.font-bold) {
+  font-weight: 500;
+}
+
+.theme-black .message-manager [class~="hover:bg-neutral-50"]:hover,
+.theme-black .message-manager [class~="hover:bg-neutral-100"]:hover {
+  background-color: #111827 !important;
+}
+
+.theme-black .message-manager [class~="hover:text-primary-700"]:hover {
+  color: #bce0ff !important;
+}
+
+.theme-black .message-manager [class~="hover:text-red-600"]:hover,
+.theme-black .message-manager [class~="hover:text-red-700"]:hover {
+  color: #fca5a5 !important;
+}
+
+.theme-black .message-manager .message-section-tab.is-active {
+  background-color: #071626 !important;
+  color: #bce0ff !important;
+}
+
+:root:not(.theme-black) body {
+  color: #000;
+}
+
+:root:not(.theme-black) :is(
+  [class*="text-neutral-"],
+  [class*="text-gray-"],
+  [class*="text-slate-"],
+  [class*="text-zinc-"],
+  [class*="text-stone-"]
+) {
+  color: #000 !important;
+}
+
+:root:not(.theme-black) input::placeholder,
+:root:not(.theme-black) textarea::placeholder {
+  color: #000 !important;
+  opacity: 1;
+}
+
+:root:not(.theme-black) .text-primary-600 {
+  color: #155ae0 !important;
+}
+
+:root:not(.theme-black) .text-accent-600 {
+  color: #07693d !important;
+}
+
+:root:not(.theme-black) .text-red-500,
+:root:not(.theme-black) .text-red-600 {
+  color: #b91c1c !important;
+}

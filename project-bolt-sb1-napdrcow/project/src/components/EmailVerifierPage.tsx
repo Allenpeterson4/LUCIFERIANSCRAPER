@@ -5,6 +5,7 @@ import type { ScrapeCampaignBatch } from "@/lib/types";
 import { useAuth } from "@/lib/auth";
 import { extractEmailAddresses, parseEmailFiles } from "@/lib/emailFileParser";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
+import { formatDateTime } from "@/lib/format-date-time";
 
 interface SavedList {
   id: string;
@@ -1159,10 +1160,10 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
                         className="flex min-w-0 flex-1 items-center justify-between gap-4 text-left hover:opacity-80 disabled:opacity-60"
                       >
                         <span className="min-w-0">
-                        <span className="block text-sm font-semibold text-neutral-900">{new Date(run.created_at).toLocaleString()}</span>
-                        <span className="mt-1 block text-xs text-neutral-500">
-                          {run.source === "manual" ? "Pasted addresses" : run.source === "csv" ? "File import" : "Saved list"} · {run.total_processed.toLocaleString()} checked
-                        </span>
+                          <span className="block text-sm font-semibold text-neutral-900">Verified Emails</span>
+                          <span className="mt-1 block text-xs text-neutral-500">
+                            {formatDateTime(run.created_at)} · {run.source === "manual" ? "Pasted" : run.source === "csv" ? "File import" : "Saved list"} / Processed · {run.total_processed.toLocaleString()} checked
+                          </span>
                         </span>
                         {isExpanded ? <ChevronUp size={18} className="shrink-0 text-neutral-500" /> : <ChevronDown size={18} className="shrink-0 text-neutral-500" />}
                       </button>
