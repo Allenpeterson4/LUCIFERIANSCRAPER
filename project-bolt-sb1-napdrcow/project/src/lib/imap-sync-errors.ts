@@ -7,11 +7,18 @@ export function formatImapSyncInvocationError(error: unknown): {
     : typeof error === "string"
       ? error
       : "Could not sync this inbox.";
-  const serviceUnreachable = /failed to send a request to the edge function/i.test(message);
+  const responseStatus = error instanceof Error && "context" in error && error.context instanceof Response
+    ? error.context.status
+    : null;
+  const serviceUnreachable = error instanceof Error &&
+    (error.name === "FunctionsFetchError" ||
+      error.name === "FunctionsRelayError" ||
+      [502, 503, 504].includes(responseStatus ?? 0)) ||
+    /failed to send a request to the edge function/i.test(message);
 
   return {
     message: serviceUnreachable
-      ? "Could not reach the inbox sync service. Check your internet connection; background sync will retry."
+      ? "The inbox sync service is temporarily unavailable. Background sync will retry."
       : message,
     serviceUnreachable,
   };

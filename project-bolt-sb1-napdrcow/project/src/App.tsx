@@ -3,6 +3,7 @@ import { Lock } from "lucide-react";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { BrandingProvider } from "@/lib/branding";
 import { supabase } from "@/lib/supabase";
+import { syncImapAccount } from "@/lib/imap-sync";
 import { formatImapSyncInvocationError } from "@/lib/imap-sync-errors";
 import { LoadingScreen } from "@/components/LoadingScreen";
 import { Header, type View } from "@/components/Header";
@@ -150,13 +151,7 @@ function AppContent() {
         }
         for (const account of accounts) {
           if (!account.imap_host?.trim()) continue;
-          const { data, error } = await supabase.functions.invoke<{
-            success?: boolean;
-            messages_checked?: number;
-            folders?: Array<{ path: string; specialUse: string | null }>;
-            errors?: string[];
-            error?: string;
-          }>("email-imap-sync", { body: { action: "sync_account", account_id: account.id } });
+          const { data, error } = await syncImapAccount(account.id);
           if (error || !data?.success) {
             const accountError = data?.errors?.join("; ") ?? data?.error;
             if (accountError) {

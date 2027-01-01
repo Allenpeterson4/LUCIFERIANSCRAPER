@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, CheckCircle2, ChevronDown, Clock, Copy, Edit2, Eye, FileText, Filter, FolderOpen, Inbox, Italic, Link2, List, ListOrdered, Loader2, Mail, Menu as MenuIcon, MessageSquare, Monitor, Paperclip, Plus, RefreshCw, RemoveFormatting, Search, Send, Smartphone, Sparkles, Tag, Trash2, Underline, Upload, X, Zap } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { syncImapAccount } from "@/lib/imap-sync";
 import { formatImapSyncInvocationError } from "@/lib/imap-sync-errors";
 import { useAuth } from "@/lib/auth";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
@@ -4501,13 +4502,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     const discoveredFolders = new Map<string, ImapFolder>();
     try {
       for (const account of accounts) {
-        const { data, error } = await supabase.functions.invoke<{
-          success?: boolean;
-          messages_checked?: number;
-          folders?: ImapFolder[];
-          errors?: string[];
-          error?: string;
-        }>("email-imap-sync", { body: { action: "sync_account", account_id: account.id } });
+        const { data, error } = await syncImapAccount(account.id);
         if (error || !data?.success) {
           const accountError = data?.errors?.join("; ") ?? data?.error;
           if (accountError) {
