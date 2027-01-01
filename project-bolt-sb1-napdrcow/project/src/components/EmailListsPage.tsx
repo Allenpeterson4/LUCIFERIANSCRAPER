@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
-import { CalendarDays, ChevronDown, ChevronUp, Download, Filter, FolderPlus, Layers3, Loader2, Mail, MessageSquare, Plus, Printer, Search, Send, Trash2, Users } from "lucide-react";
+import { CalendarDays, Check, ChevronDown, ChevronUp, Download, Edit2, Filter, FolderPlus, Layers3, Loader2, Mail, MessageSquare, Plus, Printer, Search, Send, Trash2, Users, X } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { loadEmailListContactCounts } from "@/lib/email-list-counts";
 import { useAuth } from "@/lib/auth";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import type { ScrapeCampaignBatch, ScrapingRun } from "@/lib/types";
@@ -260,6 +261,17 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
   const [targetList, setTargetList] = useState("");
   const [notice, setNotice] = useState("");
   const [manualEmails, setManualEmails] = useState("");
+  const [manualListEmails, setManualListEmails] = useState("");
+  const [addingEmailsToListId, setAddingEmailsToListId] = useState<string | null>(null);
+  const [listAddSource, setListAddSource] = useState("");
+  const [listAddSourceContacts, setListAddSourceContacts] = useState<Contact[]>([]);
+  const [listAddSelected, setListAddSelected] = useState<Set<string>>(new Set());
+  const [listAddSearch, setListAddSearch] = useState("");
+  const [listAddSelectionCount, setListAddSelectionCount] = useState("");
+  const [listAddSourceLoading, setListAddSourceLoading] = useState(false);
+  const [editingListId, setEditingListId] = useState<string | null>(null);
+  const [editingListName, setEditingListName] = useState("");
+  const [editingListCategory, setEditingListCategory] = useState("");
   const [openingAction, setOpeningAction] = useState<string | null>(null);
   const [batchListAssignments, setBatchListAssignments] = useState<Record<string, string>>(initialSnapshot?.batchListAssignments ?? {});
   const [snapshotReadError, setSnapshotReadError] = useState(initialSnapshotRead.error);
@@ -301,23 +313,13 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
     }
     const nextLists = (data as EmailList[]) ?? [];
     setLists(nextLists);
+    setListContactCounts({});
 
-    const counts: Record<string, number> = {};
-    for (let offset = 0; offset < nextLists.length; offset += 20) {
-      const countResults = await Promise.all(nextLists.slice(offset, offset + 20).map(async (list) => {
-        const { count, error: countError } = await supabase.from("email_list_contacts")
-          .select("contact_id", { count: "exact", head: true })
-          .eq("list_id", list.id);
-        return { listId: list.id, count: count ?? 0, error: countError?.message ?? null };
-      }));
-      const failedCount = countResults.find((result) => result.error);
-      if (failedCount?.error) {
-        setError(failedCount.error);
-        return;
-      }
-      countResults.forEach(({ listId, count }) => { counts[listId] = count; });
+    try {
+      setListContactCounts(await loadEmailListContactCounts(nextLists.map((list) => list.id)));
+    } catch (countError) {
+      setError(countError instanceof Error ? countError.message : "Could not load saved-list contact counts.");
     }
-    setListContactCounts(counts);
   }, []);
 
   const loadRuns = useCallback(async () => {
@@ -336,7 +338,23 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
       nextRuns.push(...pageRows);
       if (pageRows.length < DATA_PAGE_SIZE) break;
     }
-    setRuns(nextRuns.filter((run) => run.total_emails > 0 || run.status === "queued" || run.status === "running"));
+    const contactCounts: Record<string, number> = {};
+    for (let offset = 0; offset < nextRuns.length; offset += 20) {
+      const countResults = await Promise.all(nextRuns.slice(offset, offset + 20).map(async (run) => {
+        const { count, error: countError } = await supabase.from("email_contacts")
+          .select("id", { count: "exact", head: true })
+          .eq("source_run_id", run.id);
+        return { runId: run.id, count: count ?? 0, error: countError };
+      }));
+      const failedCount = countResults.find((result) => result.error);
+      if (failedCount?.error) {
+        setError(`Could not load exact batch contact counts: ${failedCount.error.message}`);
+        return;
+      }
+      countResults.forEach(({ runId, count }) => { contactCounts[runId] = count; });
+    }
+    const visibleRuns = nextRuns.filter((run) => (contactCounts[run.id] ?? 0) > 0 || run.status === "queued" || run.status === "running");
+    setRuns(visibleRuns.map((run) => ({ ...run, total_emails: contactCounts[run.id] ?? 0 })));
   }, []);
 
   const loadContacts = useCallback(async () => {
@@ -353,22 +371,27 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
     setLoading(false);
   }, [page, makeQuery]);
 
+  const fetchBatchContacts = useCallback(async (runId: string) => {
+    const rows: Contact[] = [];
+    for (let offset = 0; ; offset += DATA_PAGE_SIZE) {
+      const { data, error: batchError } = await supabase.from("email_contacts")
+        .select("id,email,domain,first_seen_at,last_seen_at,last_sent_at,suppressed_at,replied_at,source_run_id")
+        .eq("source_run_id", runId)
+        .order("last_seen_at", { ascending: false })
+        .order("id", { ascending: false })
+        .range(offset, offset + DATA_PAGE_SIZE - 1);
+      if (batchError) throw batchError;
+      const pageRows = (data as Contact[]) ?? [];
+      rows.push(...pageRows);
+      if (pageRows.length < DATA_PAGE_SIZE) break;
+    }
+    return rows;
+  }, []);
+
   const loadBatchContacts = useCallback(async (runId: string) => {
     setLoadingBatches((current) => new Set(current).add(runId));
     try {
-      const rows: Contact[] = [];
-      for (let offset = 0; ; offset += DATA_PAGE_SIZE) {
-        const { data, error: batchError } = await supabase.from("email_contacts")
-          .select("id,email,domain,first_seen_at,last_seen_at,last_sent_at,suppressed_at,replied_at,source_run_id")
-          .eq("source_run_id", runId)
-          .order("last_seen_at", { ascending: false })
-          .order("id", { ascending: false })
-          .range(offset, offset + DATA_PAGE_SIZE - 1);
-        if (batchError) throw batchError;
-        const pageRows = (data as Contact[]) ?? [];
-        rows.push(...pageRows);
-        if (pageRows.length < DATA_PAGE_SIZE) break;
-      }
+      const rows = await fetchBatchContacts(runId);
       setBatchContacts((current) => ({ ...current, [runId]: rows }));
     } catch (batchError) {
       setError(batchError instanceof Error ? batchError.message : "Could not load this scrape batch.");
@@ -379,7 +402,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
         return next;
       });
     }
-  }, []);
+  }, [fetchBatchContacts]);
 
   const fetchRunEmails = async (runId: string, remindersOnly = false) => {
     const emails: string[] = [];
@@ -826,6 +849,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
   const createList = async () => {
     if (!user || !newListName.trim()) return;
     setBusy(true);
+    setError("");
     setNotice("");
     const { data, error: createError } = await supabase
       .from("email_lists")
@@ -841,20 +865,227 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
     setListContactCounts((current) => ({ ...current, [data.id]: 0 }));
     setTargetList(data.id);
     setNewListName("");
-    setNotice("List created.");
+    setSection("lists");
+    setExpandedLists((current) => new Set(current).add(data.id));
+    setAddingEmailsToListId(data.id);
+    setListAddSource("");
+    setListAddSourceContacts([]);
+    setListAddSelected(new Set());
+    setNotice("List created. Add emails below.");
+  };
+
+  const startEditingList = (list: EmailList) => {
+    setEditingListId(list.id);
+    setEditingListName(list.name);
+    setEditingListCategory(list.description ?? "");
+    setExpandedLists((current) => new Set(current).add(list.id));
+  };
+
+  const saveListDetails = async (listId: string) => {
+    if (!editingListName.trim()) {
+      setError("Enter a name for this contact list.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    const { data, error: updateError } = await supabase.from("email_lists")
+      .update({ name: editingListName.trim(), description: editingListCategory.trim() || "General" })
+      .eq("id", listId)
+      .select("id,name,description,created_at")
+      .single();
+    setBusy(false);
+    if (updateError) {
+      setError(updateError.message);
+      return;
+    }
+    const updatedList = data as EmailList;
+    setLists((current) => current.map((list) => list.id === listId ? updatedList : list).sort((a, b) => a.name.localeCompare(b.name)));
+    setEditingListId(null);
+    setNotice(`Updated "${updatedList.name}".`);
+  };
+
+  const loadListAddSource = async (source: string) => {
+    setListAddSource(source);
+    setListAddSourceContacts([]);
+    setListAddSelected(new Set());
+    setListAddSearch("");
+    setError("");
+    if (!source) return;
+    setListAddSourceLoading(true);
+    try {
+      const [kind, id] = source.split(":", 2);
+      const rows = kind === "batch"
+        ? await fetchBatchContacts(id)
+        : kind === "list"
+          ? await fetchListContacts(id)
+          : [];
+      if (kind !== "batch" && kind !== "list") throw new Error("Choose a saved list or valid email batch.");
+      setListAddSourceContacts(rows);
+    } catch (sourceError) {
+      setError(sourceError instanceof Error ? sourceError.message : "Could not load contacts from that source.");
+    } finally {
+      setListAddSourceLoading(false);
+    }
+  };
+
+  const toggleListAddContact = (contactId: string) => {
+    setListAddSelected((current) => {
+      const next = new Set(current);
+      if (next.has(contactId)) next.delete(contactId);
+      else next.add(contactId);
+      return next;
+    });
+  };
+
+  const selectListAddCount = () => {
+    const requested = Number.parseInt(listAddSelectionCount, 10);
+    const visible = listAddSourceContacts.filter((contact) => contact.email.toLowerCase().includes(listAddSearch.trim().toLowerCase()));
+    if (!Number.isInteger(requested) || requested < 1) {
+      setError("Enter a contact count greater than zero.");
+      return;
+    }
+    const ids = visible.slice(0, requested).map((contact) => contact.id);
+    setListAddSelected(new Set(ids));
+    setNotice(`Selected ${ids.length.toLocaleString()} contacts.`);
+    setError("");
+  };
+
+  const addSelectedEmailsToList = async (listId: string) => {
+    if (!user || listAddSelected.size === 0) return;
+    setBusy(true);
+    setError("");
+    setNotice("");
+    const relations = [...listAddSelected].map((contact_id) => ({
+      user_id: user.id,
+      list_id: listId,
+      contact_id,
+    }));
+    let added = 0;
+    try {
+      for (let offset = 0; offset < relations.length; offset += 500) {
+        const { data, error: addError } = await supabase.from("email_list_contacts")
+          .upsert(relations.slice(offset, offset + 500), { onConflict: "list_id,contact_id", ignoreDuplicates: true })
+          .select("contact_id");
+        if (addError) throw addError;
+        added += data?.length ?? 0;
+      }
+      const refreshedRows = await fetchListContacts(listId);
+      setListContacts((current) => ({ ...current, [listId]: refreshedRows }));
+      await loadLists();
+      setListAddSelected(new Set());
+      setNotice(`Added ${added.toLocaleString()} emails; ${(relations.length - added).toLocaleString()} duplicates skipped.`);
+    } catch (addError) {
+      setError(addError instanceof Error ? addError.message : "Could not add selected contacts to this list.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const addManualEmailsToList = async (listId: string) => {
+    if (!user) {
+      setError("Sign in to add email contacts.");
+      return;
+    }
+    const entries = manualListEmails.split(/[,\s;]+/).map((email) => email.trim().toLowerCase()).filter(Boolean);
+    const validEntries = entries.filter((email) => email.length <= 254 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email));
+    const uniqueEmails = [...new Set(validEntries)];
+    const invalidCount = entries.length - validEntries.length;
+    if (entries.length === 0) {
+      setError("Enter at least one email address.");
+      return;
+    }
+    if (uniqueEmails.length === 0) {
+      setManualListEmails("");
+      setNotice(`Added 0 emails; ${invalidCount.toLocaleString()} invalid entries skipped.`);
+      setError("");
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+    setNotice("");
+    let added = 0;
+    try {
+      const now = new Date().toISOString();
+      for (let offset = 0; offset < uniqueEmails.length; offset += 500) {
+        const emails = uniqueEmails.slice(offset, offset + 500);
+        const contactRows = emails.map((email) => ({
+          user_id: user.id,
+          email,
+          domain: email.slice(email.lastIndexOf("@") + 1),
+          first_seen_at: now,
+          last_seen_at: now,
+        }));
+        const { error: contactError } = await supabase.from("email_contacts")
+          .upsert(contactRows, { onConflict: "user_id,email", ignoreDuplicates: true });
+        if (contactError) throw new Error(`Could not save pasted contacts: ${contactError.message}`);
+
+        const contactIds: Array<{ id: string }> = [];
+        for (let emailOffset = 0; emailOffset < emails.length; emailOffset += 200) {
+          const { data, error: lookupError } = await supabase.from("email_contacts").select("id")
+            .eq("user_id", user.id)
+            .in("email", emails.slice(emailOffset, emailOffset + 200));
+          if (lookupError) throw new Error(`Could not load saved contacts: ${lookupError.message}`);
+          contactIds.push(...((data ?? []) as Array<{ id: string }>));
+        }
+        if (contactIds.length !== emails.length) throw new Error("Some pasted contacts could not be found after saving.");
+
+        for (let idOffset = 0; idOffset < contactIds.length; idOffset += 500) {
+          const { data, error: addError } = await supabase.from("email_list_contacts")
+            .upsert(contactIds.slice(idOffset, idOffset + 500).map(({ id: contact_id }) => ({
+              user_id: user.id,
+              list_id: listId,
+              contact_id,
+            })), { onConflict: "list_id,contact_id", ignoreDuplicates: true })
+            .select("contact_id");
+          if (addError) throw new Error(`Could not add contacts to this list: ${addError.message}`);
+          added += data?.length ?? 0;
+        }
+      }
+      setManualListEmails("");
+      const refreshedRows = await fetchListContacts(listId);
+      setListContacts((current) => ({ ...current, [listId]: refreshedRows }));
+      await loadLists();
+      const duplicateCount = validEntries.length - added;
+      setNotice(`Added ${added.toLocaleString()} emails; ${duplicateCount.toLocaleString()} duplicates and ${invalidCount.toLocaleString()} invalid entries skipped.`);
+    } catch (addError) {
+      setError(addError instanceof Error ? addError.message : "Could not add pasted email addresses to this list.");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const removeContactFromList = async (listId: string, contact: Contact) => {
+    const { error: removeError } = await supabase.from("email_list_contacts")
+      .delete()
+      .eq("list_id", listId)
+      .eq("contact_id", contact.id);
+    if (removeError) {
+      setError(removeError.message);
+      return;
+    }
+    setListContacts((current) => ({
+      ...current,
+      [listId]: (current[listId] ?? []).filter((row) => row.id !== contact.id),
+    }));
+    await loadLists();
+    setNotice(`Removed ${contact.email} from this list. The email remains in your saved contacts.`);
   };
 
   const addSelectedToList = async () => {
     if (!user || !targetList || selected.size === 0) return;
     setBusy(true);
+    setError("");
     const rows = [...selected].map((contact_id) => ({ user_id: user.id, list_id: targetList, contact_id }));
-    const { error: addError } = await supabase
+    const { data, error: addError } = await supabase
       .from("email_list_contacts")
-      .upsert(rows, { onConflict: "list_id,contact_id", ignoreDuplicates: true });
+      .upsert(rows, { onConflict: "list_id,contact_id", ignoreDuplicates: true })
+      .select("contact_id");
     setBusy(false);
     if (addError) setError(addError.message);
     else {
-      setNotice(`Added ${rows.length} contact${rows.length === 1 ? "" : "s"} to the list.`);
+      const added = data?.length ?? 0;
+      setNotice(`Added ${added.toLocaleString()} contacts; ${(rows.length - added).toLocaleString()} duplicates skipped.`);
       await loadLists();
     }
   };
@@ -1042,9 +1273,15 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
   };
 
   const deleteList = async (id: string) => {
+    const list = lists.find((item) => item.id === id);
+    if (!list || !window.confirm(`Delete the list "${list.name}" and its membership? Saved email contacts will remain in your master contacts.`)) return;
+    setBusy(true);
+    setError("");
     const { error: deleteError } = await supabase.from("email_lists").delete().eq("id", id);
-    if (deleteError) setError(deleteError.message);
-    else {
+    setBusy(false);
+    if (deleteError) {
+      setError(deleteError.message);
+    } else {
       setLists((current) => current.filter((list) => list.id !== id));
       setListContactCounts((current) => {
         const next = { ...current };
@@ -1061,6 +1298,15 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
         next.delete(id);
         return next;
       });
+      if (targetList === id) setTargetList("");
+      if (listAddSource === `list:${id}`) {
+        setListAddSource("");
+        setListAddSourceContacts([]);
+        setListAddSelected(new Set());
+      }
+      if (addingEmailsToListId === id) setAddingEmailsToListId(null);
+      if (editingListId === id) setEditingListId(null);
+      setNotice(`Deleted "${list.name}". Saved contacts remain available.`);
     }
   };
 
@@ -1107,11 +1353,11 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
   };
 
   return (
-    <div className="w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
+    <div className="email-lists-page w-full px-4 sm:px-6 lg:px-8 py-10 animate-fade-in">
       <div className="flex flex-wrap items-end justify-between gap-4 mb-8">
         <div>
-          <h1 className="text-3xl font-bold mb-2">Valid Email Lists</h1>
-          <p className="text-neutral-600">Browse valid email lists, manage contacts, and organize saved lists.</p>
+          <h1 className="text-3xl font-bold mb-2">Email Lists</h1>
+          <p className="text-neutral-600">Browse email lists, manage contacts, and organize saved lists.</p>
         </div>
         {section === "all" && <div className="flex flex-wrap gap-2">
           <button onClick={exportCsv} disabled={busy || total === 0} className="inline-flex items-center gap-2 px-4 py-2.5 border border-neutral-200 bg-white rounded-lg text-sm font-medium disabled:opacity-50">
@@ -1190,36 +1436,36 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
             : run.status === "failed"
               ? "bg-red-50 text-red-700"
               : "bg-amber-50 text-amber-800";
-          return <article key={run.id} className="overflow-hidden rounded-xl border border-neutral-200 bg-white">
+          return <article key={run.id} className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-700 dark:bg-neutral-900">
             <div className="flex flex-col gap-4 p-4 sm:p-5 lg:flex-row lg:items-center">
               <button type="button" onClick={() => toggleBatch(run.id)} aria-expanded={isExpanded} className="flex min-w-0 flex-1 items-start gap-3 text-left">
                 <span className="mt-0.5 rounded-lg bg-primary-50 p-2 text-primary-700"><Layers3 size={18} /></span>
                 <span className="min-w-0 flex-1">
                   <span className="flex flex-wrap items-center gap-2">
-                    <span className="break-words text-base font-semibold text-neutral-900">Scraped Emails</span>
-                    <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600">Batch: {run.batch_label || run.domain || "Email scrape"}</span>
+                    <span className="break-words text-base font-semibold text-neutral-900 dark:text-neutral-100">Valid Email List</span>
+                    <span className="rounded-full border border-neutral-200 bg-neutral-50 px-2 py-0.5 text-xs font-semibold text-neutral-600 dark:border-neutral-700 dark:bg-neutral-800 dark:text-neutral-300">Batch: {run.batch_label || run.domain || "Email scrape"}</span>
                     <span className={`rounded-full px-2.5 py-1 text-[11px] font-semibold capitalize ${statusClass}`}>{run.status.replace(/_/g, " ")}</span>
                   </span>
-                  <span className="mt-1 block break-all text-sm font-medium text-neutral-600">{sourceLabel}{run.domain ? ` · Source URL: ${run.domain}` : run.source_query ? ` · Source: ${run.source_query}` : ""}</span>
+                  <span className="mt-1 block break-all text-sm font-medium text-neutral-600 dark:text-neutral-300">{sourceLabel}{run.domain ? ` · Source URL: ${run.domain}` : run.source_query ? ` · Source: ${run.source_query}` : ""}</span>
                   {linkedList && <span className="mt-1 inline-flex rounded-full bg-green-50 px-2 py-0.5 text-xs font-medium text-green-700">Saved in {linkedList.name}</span>}
                 </span>
                 {isExpanded ? <ChevronUp size={18} className="mt-1 shrink-0 text-neutral-500" /> : <ChevronDown size={18} className="mt-1 shrink-0 text-neutral-500" />}
               </button>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:min-w-[370px]">
-                <div className="rounded-lg bg-neutral-50 px-3 py-2"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Emails found</p><p className="mt-1 font-semibold text-neutral-900">{run.total_emails.toLocaleString()}</p></div>
-                <div className="rounded-lg bg-neutral-50 px-3 py-2"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Date &amp; time</p><time dateTime={run.created_at} className="mt-1 flex items-center gap-1.5 text-sm font-medium text-neutral-800"><CalendarDays size={14} />{formatDateTime(run.created_at)}</time></div>
-                <div className="col-span-2 rounded-lg bg-neutral-50 px-3 py-2 sm:col-span-1"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Delivery status</p><p className="mt-1 text-xs font-medium text-neutral-700">{isExpanded ? `${sentCount} sent · ${repliedCount} replied · ${suppressedCount} suppressed` : "Expand to view contact activity"}</p></div>
+                <div className="rounded-lg bg-neutral-50 px-3 py-2 dark:bg-neutral-800"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">Total emails</p><p className="mt-1 font-semibold text-neutral-900 dark:text-neutral-100">{run.total_emails.toLocaleString()}</p></div>
+                <div className="rounded-lg bg-neutral-50 px-3 py-2 dark:bg-neutral-800"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">Date &amp; time</p><time dateTime={run.created_at} className="mt-1 flex items-center gap-1.5 text-sm font-medium text-neutral-800 dark:text-neutral-100"><CalendarDays size={14} />{formatDateTime(run.created_at)}</time></div>
+                <div className="col-span-2 rounded-lg bg-neutral-50 px-3 py-2 sm:col-span-1 dark:bg-neutral-800"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">Delivery status</p><p className="mt-1 text-xs font-medium text-neutral-700 dark:text-neutral-300">{isExpanded ? `${sentCount} sent · ${repliedCount} replied · ${suppressedCount} suppressed` : "Expand to view contact activity"}</p></div>
               </div>
               <div className="flex flex-wrap gap-2 lg:justify-end">
                 <button type="button" onClick={() => void startBatchCampaign(run)} disabled={openingAction !== null} className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50">
                   {openingAction === `message-${run.id}` ? <Loader2 size={15} className="animate-spin" /> : <MessageSquare size={15} />}Send Message
                 </button>
-                <button type="button" onClick={() => void startBatchReminder(run)} disabled={openingAction !== null} className="inline-flex items-center justify-center gap-2 rounded-lg border border-neutral-200 px-3 py-2.5 text-sm font-semibold text-neutral-700 hover:border-primary-300 disabled:opacity-50">
-                  {openingAction === `reminder-${run.id}` ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}Send Reminder Email
+                <button type="button" onClick={() => void startBatchReminder(run)} disabled={openingAction !== null} className="inline-flex items-center justify-center gap-2 rounded-lg border border-neutral-200 px-3 py-2.5 text-sm font-semibold text-neutral-700 hover:border-primary-300 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-200">
+                  {openingAction === `reminder-${run.id}` ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}Send Reminder
                 </button>
               </div>
             </div>
-            {isExpanded && <div className="border-t border-neutral-200 px-4 py-4 sm:px-5">
+            {isExpanded && <div className="border-t border-neutral-200 px-4 py-4 sm:px-5 dark:border-neutral-700">
               {loadingBatches.has(run.id)
                 ? <NetvantagePreloader statusText="Loading batch contacts..." />
                 : visibleRows.length === 0
@@ -1328,12 +1574,12 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
           </label>
           <div className="flex gap-2 mb-3">
             <input value={newListName} onChange={(event) => setNewListName(event.target.value)} onKeyDown={(event) => event.key === "Enter" && void createList()} placeholder="New list name" className="min-w-0 flex-1 px-3 py-2 border border-neutral-200 rounded-lg text-sm" />
-            <button onClick={createList} disabled={busy || !newListName.trim()} title="Create list" aria-label="Create list" className="p-2.5 bg-primary-600 text-white rounded-lg disabled:opacity-50"><Plus size={18} /></button>
+            <button onClick={createList} disabled={busy || !newListName.trim()} title="Create Contact" className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-sm font-semibold text-white disabled:opacity-50"><Plus size={16} />Create Contact</button>
           </div>
           <button onClick={() => void createListFromFiltered()} disabled={busy || loading || !newListName.trim() || total === 0} className="mb-5 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-primary-200 bg-primary-50 px-3 py-2 text-sm font-medium text-primary-700 disabled:opacity-50"><FolderPlus size={16} />Create list from filtered contacts</button>
           <div className="flex gap-2 mb-5">
             <select value={targetList} onChange={(event) => setTargetList(event.target.value)} className="min-w-0 flex-1 px-3 py-2 border border-neutral-200 rounded-lg bg-white text-sm">
-              <option value="">Choose a list</option>{lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}
+              <option value="">Choose a list</option>{lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({listContactCounts[list.id] === undefined ? "count loading" : `${listContactCounts[list.id].toLocaleString()} emails`})</option>)}
             </select>
             <button onClick={addSelectedToList} disabled={busy || selected.size === 0 || !targetList} title="Add selected contacts" aria-label="Add selected contacts" className="p-2.5 border border-neutral-200 rounded-lg disabled:opacity-50"><FolderPlus size={18} /></button>
           </div>
@@ -1344,7 +1590,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
         </aside>
       </section>}
 
-      {section === "lists" && <section aria-label="Saved email lists" className="space-y-4">
+      {section === "lists" && <section aria-label="Saved email lists" className="saved-lists-surface space-y-4 bg-white">
         <div>
           <h2 className="text-xl font-semibold">Saved lists</h2>
           <p className="mt-1 text-sm text-neutral-500">Custom contact groups with independent message and reminder workflows.</p>
@@ -1355,50 +1601,132 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
           const sentCount = rows.filter((contact) => contact.last_sent_at).length;
           const repliedCount = rows.filter((contact) => contact.replied_at).length;
           const suppressedCount = rows.filter((contact) => contact.suppressed_at).length;
-          return <article key={list.id} className="overflow-hidden rounded-xl border border-neutral-200 bg-white">
+          const visibleSourceContacts = listAddSourceContacts.filter((contact) =>
+            contact.email.toLowerCase().includes(listAddSearch.trim().toLowerCase()),
+          );
+          return <article key={list.id} className="overflow-hidden rounded-xl border border-neutral-200 bg-white dark:border-neutral-700 dark:bg-neutral-900">
             <div className="flex flex-col gap-4 p-4 sm:p-5 lg:flex-row lg:items-center">
               <button type="button" onClick={() => toggleSavedList(list.id)} aria-expanded={isExpanded} className="flex min-w-0 flex-1 items-start gap-3 text-left">
-                <span className="mt-0.5 rounded-lg bg-primary-50 p-2 text-primary-700"><Mail size={18} /></span>
+                <span className="mt-0.5 rounded-lg bg-primary-50 p-2 text-primary-700 dark:bg-primary-950 dark:text-primary-300"><Mail size={18} /></span>
                 <span className="min-w-0 flex-1">
-                  <span className="block break-words text-base font-semibold text-neutral-900">{list.name}</span>
-                  <span className="mt-1 block text-sm text-neutral-500">{list.description || "Uncategorized"} · Created {new Date(list.created_at).toLocaleDateString()}</span>
+                  <span className="block break-words text-base font-semibold text-neutral-900 dark:text-neutral-100">{list.name}</span>
+                  <span className="mt-1 block text-sm text-neutral-500 dark:text-neutral-400">{list.description || "Uncategorized"} · Created {new Date(list.created_at).toLocaleDateString()}</span>
                 </span>
                 {isExpanded ? <ChevronUp size={18} className="mt-1 shrink-0 text-neutral-500" /> : <ChevronDown size={18} className="mt-1 shrink-0 text-neutral-500" />}
               </button>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:min-w-[370px]">
-                <div className="rounded-lg bg-neutral-50 px-3 py-2"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Contacts</p><p className="mt-1 font-semibold text-neutral-900">{(listContactCounts[list.id] ?? 0).toLocaleString()}</p></div>
-                <div className="rounded-lg bg-neutral-50 px-3 py-2"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Sent</p><p className="mt-1 font-semibold text-neutral-900">{isExpanded ? sentCount.toLocaleString() : "—"}</p></div>
-                <div className="col-span-2 rounded-lg bg-neutral-50 px-3 py-2 sm:col-span-1"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500">Delivery</p><p className="mt-1 text-xs font-medium text-neutral-700">{isExpanded ? `${repliedCount} replied · ${suppressedCount} suppressed` : "Expand for activity"}</p></div>
+                <div className="rounded-lg border border-neutral-200 bg-white px-3 py-2 dark:border-neutral-700"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">Contacts</p><p className="mt-1 font-semibold text-neutral-900 dark:text-neutral-100">{listContactCounts[list.id] === undefined ? "Loading…" : listContactCounts[list.id].toLocaleString()}</p></div>
+                <div className="rounded-lg border border-neutral-200 bg-white px-3 py-2 dark:border-neutral-700"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">Sent</p><p className="mt-1 font-semibold text-neutral-900 dark:text-neutral-100">{isExpanded ? sentCount.toLocaleString() : "—"}</p></div>
+                <div className="col-span-2 rounded-lg border border-neutral-200 bg-white px-3 py-2 sm:col-span-1 dark:border-neutral-700"><p className="text-[11px] font-medium uppercase tracking-wide text-neutral-500 dark:text-neutral-400">Delivery</p><p className="mt-1 text-xs font-medium text-neutral-700 dark:text-neutral-300">{isExpanded ? `${repliedCount} replied · ${suppressedCount} suppressed` : "Expand for activity"}</p></div>
               </div>
               <div className="flex flex-wrap gap-2 lg:justify-end">
+                <button type="button" onClick={() => {
+                  setAddingEmailsToListId((current) => current === list.id ? null : list.id);
+                  setExpandedLists((current) => new Set(current).add(list.id));
+                  setListAddSource("");
+                  setListAddSourceContacts([]);
+                  setListAddSelected(new Set());
+                }} aria-expanded={addingEmailsToListId === list.id} className="inline-flex items-center justify-center gap-2 rounded-lg border border-primary-200 bg-primary-50 px-3 py-2.5 text-sm font-semibold text-primary-700 hover:border-primary-300 dark:border-primary-900 dark:bg-primary-950 dark:text-primary-300">
+                  <Plus size={15} />{addingEmailsToListId === list.id ? "Close Add Emails" : "Add Emails"}
+                </button>
+                <button type="button" onClick={() => startEditingList(list)} title={`Edit ${list.name}`} aria-label={`Edit ${list.name}`} className="rounded-lg border border-neutral-200 p-2.5 text-neutral-600 hover:border-primary-300 hover:text-primary-700 dark:border-neutral-700 dark:text-neutral-300"><Edit2 size={16} /></button>
                 <button type="button" onClick={() => void startListCampaign(list)} disabled={openingAction !== null} className="inline-flex items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2.5 text-sm font-semibold text-white hover:bg-primary-700 disabled:opacity-50">
                   {openingAction === `message-${list.id}` ? <Loader2 size={15} className="animate-spin" /> : <MessageSquare size={15} />}Send Message
                 </button>
-                <button type="button" onClick={() => void startListReminder(list)} disabled={openingAction !== null} className="inline-flex items-center justify-center gap-2 rounded-lg border border-neutral-200 px-3 py-2.5 text-sm font-semibold text-neutral-700 hover:border-primary-300 disabled:opacity-50">
-                  {openingAction === `reminder-${list.id}` ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}Send Reminder Email
+                <button type="button" onClick={() => void startListReminder(list)} disabled={openingAction !== null} className="inline-flex items-center justify-center gap-2 rounded-lg border border-neutral-200 px-3 py-2.5 text-sm font-semibold text-primary-700 hover:border-primary-300 disabled:opacity-50 dark:border-neutral-700 dark:text-primary-300">
+                  {openingAction === `reminder-${list.id}` ? <Loader2 size={15} className="animate-spin" /> : <Send size={15} />}Send Reminder
                 </button>
-                <button type="button" onClick={() => void deleteList(list.id)} title={`Delete ${list.name}`} aria-label={`Delete ${list.name}`} className="rounded-lg p-2.5 text-neutral-400 hover:bg-red-50 hover:text-red-600"><Trash2 size={16} /></button>
+                <button type="button" onClick={() => void deleteList(list.id)} title={`Delete ${list.name}`} aria-label={`Delete ${list.name}`} className="rounded-lg border border-neutral-200 p-2.5 text-neutral-500 hover:bg-red-50 hover:text-red-600 dark:border-neutral-700 dark:text-neutral-300"><Trash2 size={16} /></button>
               </div>
             </div>
-            {isExpanded && <div className="border-t border-neutral-200 px-4 py-4 sm:px-5">
+            {isExpanded && <div className="border-t border-neutral-200 px-4 py-4 sm:px-5 dark:border-neutral-700">
+              {editingListId === list.id && <section aria-label={`Edit ${list.name}`} className="mb-4 rounded-lg border border-neutral-200 bg-white p-4 dark:border-neutral-700">
+                <div className="grid gap-3 sm:grid-cols-2">
+                  <label className="text-xs font-medium text-neutral-700 dark:text-neutral-200">List name
+                    <input value={editingListName} onChange={(event) => setEditingListName(event.target.value)} maxLength={120} className="mt-1 block w-full rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100" />
+                  </label>
+                  <label className="text-xs font-medium text-neutral-700 dark:text-neutral-200">Category
+                    <input value={editingListCategory} onChange={(event) => setEditingListCategory(event.target.value)} maxLength={120} className="mt-1 block w-full rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100" />
+                  </label>
+                </div>
+                <div className="mt-3 flex gap-2">
+                  <button type="button" onClick={() => void saveListDetails(list.id)} disabled={busy || !editingListName.trim()} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50"><Check size={15} />Save changes</button>
+                  <button type="button" onClick={() => setEditingListId(null)} disabled={busy} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium text-neutral-700 disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-200"><X size={15} />Cancel</button>
+                </div>
+              </section>}
+              {addingEmailsToListId === list.id && <section aria-label={`Add emails to ${list.name}`} className="mb-4 rounded-lg border border-neutral-200 bg-white p-4 dark:border-neutral-700">
+                <h3 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Add emails to {list.name}</h3>
+                <p className="mt-1 text-xs text-neutral-600 dark:text-neutral-300">Choose individual contacts from a saved list or valid email batch, or paste addresses manually. Existing memberships are skipped.</p>
+                <div className="mt-4 grid gap-4 lg:grid-cols-2">
+                  <div className="min-w-0 rounded-lg border border-neutral-200 bg-white p-3 dark:border-neutral-700 dark:bg-neutral-900">
+                    <h4 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Select from saved contacts or batches</h4>
+                    <label className="mt-3 block text-xs font-medium text-neutral-700 dark:text-neutral-200">Source
+                      <select value={listAddSource} onChange={(event) => void loadListAddSource(event.target.value)} className="mt-1.5 w-full min-w-0 rounded-lg border border-neutral-200 bg-white px-3 py-2.5 text-sm dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100">
+                        <option value="">Choose a batch or saved list</option>
+                        <optgroup label="Valid email batches">
+                          {runs.map((run) => <option key={run.id} value={`batch:${run.id}`}>{run.batch_label || run.domain || "Email batch"} ({run.total_emails.toLocaleString()} emails)</option>)}
+                        </optgroup>
+                        <optgroup label="Saved lists">
+                          {lists.map((sourceList) => <option key={sourceList.id} value={`list:${sourceList.id}`}>{sourceList.name} ({listContactCounts[sourceList.id] === undefined ? "count loading" : `${listContactCounts[sourceList.id].toLocaleString()} emails`})</option>)}
+                        </optgroup>
+                      </select>
+                    </label>
+                    {listAddSource && <div className="mt-3">
+                      <div className="grid gap-2 sm:grid-cols-[minmax(0,1fr)_auto]">
+                        <input value={listAddSearch} onChange={(event) => setListAddSearch(event.target.value)} placeholder="Filter source emails" aria-label="Filter source emails" className="min-w-0 rounded-lg border border-neutral-200 px-3 py-2 text-sm dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100" />
+                        <div className="flex gap-2">
+                          <input type="number" min={1} max={visibleSourceContacts.length} value={listAddSelectionCount} onChange={(event) => setListAddSelectionCount(event.target.value)} aria-label="Number of source contacts to select" placeholder="Count" className="w-24 min-w-0 rounded-lg border border-neutral-200 px-2 py-2 text-sm dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100" />
+                          <button type="button" onClick={selectListAddCount} disabled={listAddSourceLoading || visibleSourceContacts.length === 0} className="rounded-lg border border-neutral-200 px-3 py-2 text-xs font-medium disabled:opacity-50 dark:border-neutral-700 dark:text-neutral-200">Select count</button>
+                        </div>
+                      </div>
+                      <div className="mt-2 flex flex-wrap items-center justify-between gap-2 text-xs text-neutral-500 dark:text-neutral-400">
+                        <span>{listAddSelected.size.toLocaleString()} selected · {visibleSourceContacts.length.toLocaleString()} matching</span>
+                        <button type="button" onClick={() => setListAddSelected(new Set(visibleSourceContacts.map((contact) => contact.id)))} disabled={listAddSourceLoading || visibleSourceContacts.length === 0} className="font-medium text-primary-700 hover:underline disabled:opacity-50 dark:text-primary-300">Select all matching</button>
+                      </div>
+                      <div className="mt-2 max-h-56 space-y-1 overflow-y-auto rounded-lg border border-neutral-200 p-2 dark:border-neutral-700">
+                        {listAddSourceLoading
+                          ? <p className="p-3 text-sm text-neutral-500 dark:text-neutral-400">Loading source contacts…</p>
+                          : visibleSourceContacts.length === 0
+                            ? <p className="p-3 text-sm text-neutral-500 dark:text-neutral-400">No source contacts match this filter.</p>
+                            : visibleSourceContacts.map((contact) => <label key={contact.id} className="flex min-w-0 items-center gap-2 rounded px-2 py-1.5 text-sm hover:bg-neutral-50 dark:hover:bg-neutral-800">
+                              <input type="checkbox" checked={listAddSelected.has(contact.id)} onChange={() => toggleListAddContact(contact.id)} />
+                              <span className="min-w-0 break-all font-mono text-neutral-800 dark:text-neutral-100">{contact.email}</span>
+                            </label>)}
+                      </div>
+                      <button type="button" onClick={() => void addSelectedEmailsToList(list.id)} disabled={busy || listAddSelected.size === 0} className="mt-3 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-2.5 text-sm font-semibold text-white disabled:opacity-50">
+                        {busy ? <Loader2 size={15} className="animate-spin" /> : <FolderPlus size={15} />}Add {listAddSelected.size.toLocaleString()} selected
+                      </button>
+                    </div>}
+                  </div>
+                  <div className="min-w-0 rounded-lg border border-neutral-200 bg-white p-3 dark:border-neutral-700 dark:bg-neutral-900">
+                    <h4 className="text-sm font-semibold text-neutral-900 dark:text-neutral-100">Paste email addresses</h4>
+                    <p className="mt-1 text-xs text-neutral-500 dark:text-neutral-400">Separate addresses with commas, semicolons, spaces, or new lines.</p>
+                    <textarea value={manualListEmails} onChange={(event) => setManualListEmails(event.target.value)} rows={7} aria-label={`Email addresses to add to ${list.name}`} placeholder={"name@example.com, another@example.com"} className="mt-3 w-full resize-y rounded-lg border border-neutral-200 px-3 py-2.5 text-sm dark:border-neutral-700 dark:bg-neutral-900 dark:text-neutral-100" />
+                    <button type="button" onClick={() => void addManualEmailsToList(list.id)} disabled={busy || !manualListEmails.trim()} className="mt-2 inline-flex w-full items-center justify-center gap-2 rounded-lg border border-primary-300 bg-white px-3 py-2.5 text-sm font-semibold text-primary-700 disabled:opacity-50 dark:border-primary-800 dark:bg-neutral-900 dark:text-primary-300">
+                      {busy ? <Loader2 size={15} className="animate-spin" /> : <Plus size={15} />}Add pasted emails
+                    </button>
+                  </div>
+                </div>
+              </section>}
               {loadingLists.has(list.id)
                 ? <NetvantagePreloader statusText="Loading saved-list contacts..." />
                 : rows.length === 0
-                  ? <p className="py-5 text-sm text-neutral-500">This list is empty.</p>
+                  ? <p className="py-5 text-sm text-neutral-500">This list is empty. Use Add Emails to populate it.</p>
                   : <div className="overflow-x-auto">
-                    <table className="w-full min-w-[600px] text-left text-sm">
-                      <thead className="text-xs text-neutral-500"><tr><th className="pb-2 pr-3">Select</th><th className="pb-2 pr-3">Email</th><th className="pb-2 pr-3">Domain</th><th className="pb-2 pr-3">Scraped</th><th className="pb-2">Delivery</th></tr></thead>
+                    <table className="w-full min-w-[650px] text-left text-sm">
+                      <thead className="text-xs text-neutral-500"><tr><th className="pb-2 pr-3">Select</th><th className="pb-2 pr-3">Email</th><th className="pb-2 pr-3">Domain</th><th className="pb-2 pr-3">Scraped</th><th className="pb-2 pr-3">Delivery</th><th className="pb-2">Action</th></tr></thead>
                       <tbody className="divide-y divide-neutral-100">
                         {rows.map((contact) => <tr key={contact.id}>
                           <td className="py-2 pr-3"><input aria-label={`Select ${contact.email}`} type="checkbox" checked={selected.has(contact.id)} onChange={() => toggleContact(contact.id)} /></td>
-                          <td className="break-all py-2 pr-3 font-mono text-neutral-800">{contact.email}</td>
-                          <td className="py-2 pr-3 text-neutral-600">{contact.domain ?? "-"}</td>
-                          <td className="whitespace-nowrap py-2 pr-3 text-neutral-600">{new Date(contact.last_seen_at).toLocaleDateString()}</td>
-                          <td className="py-2 text-xs">{contact.replied_at ? "Replied" : contact.suppressed_at ? "Suppressed" : contact.last_sent_at ? "Previously sent" : "Not sent"}</td>
+                          <td className="break-all py-2 pr-3 font-mono text-neutral-800 dark:text-neutral-100">{contact.email}</td>
+                          <td className="py-2 pr-3 text-neutral-600 dark:text-neutral-300">{contact.domain ?? "-"}</td>
+                          <td className="whitespace-nowrap py-2 pr-3 text-neutral-600 dark:text-neutral-300">{new Date(contact.last_seen_at).toLocaleDateString()}</td>
+                          <td className="py-2 pr-3 text-xs text-neutral-700 dark:text-neutral-300">{contact.replied_at ? "Replied" : contact.suppressed_at ? "Suppressed" : contact.last_sent_at ? "Previously sent" : "Not sent"}</td>
+                          <td className="py-2"><button type="button" onClick={() => void removeContactFromList(list.id, contact)} title={`Remove ${contact.email} from this list`} aria-label={`Remove ${contact.email} from ${list.name}`} disabled={busy} className="rounded p-1 text-neutral-500 hover:bg-red-50 hover:text-red-600 disabled:opacity-50 dark:text-neutral-300"><Trash2 size={15} /></button></td>
                         </tr>)}
                       </tbody>
                     </table>
-                    <p className="mt-3 text-xs text-neutral-500">{rows.length.toLocaleString()} contacts in this saved list. Select contacts, then add them to another list from View All.</p>
+                    <p className="mt-3 text-xs text-neutral-500 dark:text-neutral-400">{rows.length.toLocaleString()} contacts in this saved list. Sending messages or reminders does not remove list members.</p>
                   </div>}
             </div>}
           </article>;
@@ -1418,7 +1746,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
             <label className="mt-4 block text-sm font-medium text-neutral-800">Saved contact list
               <select value={assignmentListId} onChange={(event) => setAssignmentListId(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
                 <option value="">Choose a list</option>
-                {lists.map((list) => <option key={list.id} value={list.id}>{list.name}{list.description ? ` · ${list.description}` : ""}</option>)}
+                {lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({listContactCounts[list.id] === undefined ? "count loading" : `${listContactCounts[list.id].toLocaleString()} emails`}){list.description ? ` · ${list.description}` : ""}</option>)}
               </select>
             </label>
           ) : <div className="mt-4 grid gap-3 sm:grid-cols-2">
@@ -1451,7 +1779,7 @@ export function EmailListsPage({ onSendCampaign, onSendReminder }: EmailListsPag
             <label className="block text-sm font-medium text-neutral-800">Target audience
               <select value={reminderAudience} onChange={(event) => setReminderAudience(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
                 <option value="batch">All contacts from this scrape batch</option>
-                {lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}
+                {lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({listContactCounts[list.id] === undefined ? "count loading" : `${listContactCounts[list.id].toLocaleString()} emails`})</option>)}
               </select>
             </label>
             <section className="rounded-xl border border-neutral-200 bg-neutral-50 p-4">

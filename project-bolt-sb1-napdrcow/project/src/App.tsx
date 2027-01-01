@@ -70,6 +70,7 @@ function AppContent() {
     window.location.pathname === "/admin" || window.location.pathname.startsWith("/admin/"),
   );
   const [maintenanceMode, setMaintenanceMode] = useState(false);
+  const [systemSettingsError, setSystemSettingsError] = useState("");
   const [pendingDomains, setPendingDomains] = useState<string[]>([]);
   const [pendingIntent, setPendingIntent] = useState("");
   const [pendingVerificationBatch, setPendingVerificationBatch] = useState<ScrapeCampaignBatch | null>(null);
@@ -102,8 +103,16 @@ function AppContent() {
   }, []);
 
   const refreshSystemSettings = useCallback(async () => {
-    const { data } = await supabase.from("system_settings").select("maintenance_mode").eq("id", 1).maybeSingle();
-    setMaintenanceMode(Boolean(data?.maintenance_mode));
+    try {
+      const { data, error } = await supabase.from("system_settings").select("maintenance_mode").eq("id", 1).maybeSingle();
+      if (error) throw new Error(error.message);
+      setMaintenanceMode(Boolean(data?.maintenance_mode));
+      setSystemSettingsError("");
+    } catch (error) {
+      const message = error instanceof Error ? error.message : "An unexpected system settings error occurred.";
+      console.error("Could not refresh system settings:", message);
+      setSystemSettingsError(`Could not verify system availability settings: ${message}`);
+    }
   }, []);
 
   useEffect(() => {
@@ -230,6 +239,11 @@ function AppContent() {
       {startupPreloader}
     </>
   );
+  const systemSettingsNotice = systemSettingsError ? (
+    <p role="alert" className="mx-auto mt-3 max-w-5xl rounded-lg border border-amber-300 bg-amber-50 px-4 py-3 text-sm text-amber-900">
+      {systemSettingsError} The workspace remains available, but its maintenance status could not be confirmed.
+    </p>
+  ) : null;
 
   if (loading) return startupPreloader ?? <LoadingScreen message={startupMessage} />;
 
@@ -266,6 +280,7 @@ function AppContent() {
   if (adminRoute) {
     return renderWithStartupPreloader(
       <div className="min-h-screen bg-neutral-50">
+        {systemSettingsNotice}
         <main>
           {user ? (
             <AdminDashboard
@@ -365,6 +380,7 @@ function AppContent() {
   return renderWithStartupPreloader(
     <div className="min-h-screen bg-neutral-50">
       {!isAuthPage && <Header view={view} onNavigate={navigate} />}
+      {systemSettingsNotice}
       <main>
         {view === "home" && !user && <Landing onNavigate={navigate} />}
         {view === "about" && <AboutUsPage onNavigate={navigate} />}

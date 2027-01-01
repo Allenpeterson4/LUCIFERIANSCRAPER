@@ -1,6 +1,7 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
 import { simpleParser } from "npm:mailparser@3.9.0";
 import { storeInboundReply, type InboundEmail } from "../_shared/inbound-reply.ts";
+import { parseEmailMessageIds } from "../_shared/message-id.ts";
 
 interface SmtpConfig {
   id: string;
@@ -12,7 +13,8 @@ interface SmtpConfig {
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, X-Email-Webhook-Token",
+  "Access-Control-Allow-Headers": "Authorization, X-Client-Info, Apikey, Content-Type, Cache-Control, X-Supabase-Api-Version, X-Email-Webhook-Token",
+  "Access-Control-Max-Age": "600",
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -39,12 +41,39 @@ function emailAddress(value: unknown): string {
   return (bracketed?.[1] ?? source).trim().toLowerCase();
 }
 
-function messageIds(value: unknown): string[] {
-  if (Array.isArray(value)) return value.flatMap(messageIds);
+function emailDisplayName(value: unknown): string {
+  if (Array.isArray(value)) return value.map(emailDisplayName).find(Boolean) ?? "";
+  if (value && typeof value === "object") {
+    const item = value as Record<string, unknown>;
+    if (typeof item.name === "string") return item.name.trim();
+    if (Array.isArray(item.value)) return emailDisplayName(item.value);
+  }
+  if (typeof value !== "string") return "";
+  const match = value.match(/^\s*"?([^"<]+?)"?\s*<[^<>]+>\s*$/);
+  return match?.[1]?.trim() ?? "";
+}
+
+function emailAddresses(value: unknown): string[] {
+  if (Array.isArray(value)) return [...new Set(value.flatMap(emailAddresses))];
+  if (value && typeof value === "object") {
+    const item = value as Record<string, unknown>;
+    if (Array.isArray(item.value)) return emailAddresses(item.value);
+    const address = typeof item.address === "string" ? item.address : item.email;
+    return typeof address === "string" ? [emailAddress(address)] : [];
+  }
+
   const source = stringValue(value);
   if (!source) return [];
-  const matches = source.match(/<[^<>]+>/g);
-  return (matches ?? [source]).map((id) => id.trim()).filter(Boolean);
+  const bracketed = source.match(/<[^<>]+>/g);
+  const addresses = bracketed
+    ? bracketed.map(emailAddress)
+    : source.match(/[A-Z0-9.!#$%&'*+/=?^_`{|}~-]+@[A-Z0-9.-]+/gi)?.map(emailAddress) ?? [];
+  return [...new Set(addresses.filter(Boolean))];
+}
+
+function headerValue(headers: Record<string, unknown>, name: string): unknown {
+  const entry = Object.entries(headers).find(([key]) => key.toLowerCase() === name.toLowerCase());
+  return entry?.[1];
 }
 
 async function fallbackMessageId(email: Omit<InboundEmail, "providerMessageId">): Promise<string> {
@@ -60,11 +89,13 @@ async function parseRawEmail(source: Uint8Array): Promise<InboundEmail> {
   if (!senderEmail) throw new Error("The inbound message has no sender address.");
   const email: Omit<InboundEmail, "providerMessageId"> = {
     senderEmail,
+    senderName: parsed.from?.value?.[0]?.name?.trim().slice(0, 200) || undefined,
+    recipientEmails: emailAddresses(parsed.to),
     subject: parsed.subject ?? "",
     bodyText: parsed.text ?? "",
     bodyHtml: typeof parsed.html === "string" ? parsed.html : null,
-    inReplyTo: messageIds(parsed.inReplyTo),
-    references: messageIds(parsed.references).reverse(),
+    inReplyTo: parseEmailMessageIds(parsed.inReplyTo),
+    references: parseEmailMessageIds(parsed.references).reverse(),
   };
   return { ...email, providerMessageId: parsed.messageId?.trim() || await fallbackMessageId(email) };
 }
@@ -77,17 +108,24 @@ async function parseJsonEmail(payload: Record<string, unknown>): Promise<Inbound
     : {};
   const senderEmail = emailAddress(payload.from ?? payload.sender ?? payload.sender_email ?? payload.from_email);
   if (!senderEmail) throw new Error("The JSON message must include a sender email address.");
+  const senderName = stringValue(payload.from_name ?? payload.sender_name) ||
+    emailDisplayName(payload.from ?? payload.sender);
   const bodyHtml = stringValue(payload.html ?? payload.body_html).slice(0, 50000);
   const email: Omit<InboundEmail, "providerMessageId"> = {
     senderEmail,
+    senderName: senderName.slice(0, 200) || undefined,
+    recipientEmails: emailAddresses(
+      payload.to ?? payload.recipients ?? payload.recipient ?? payload.to_email ?? payload.recipient_email ??
+        headerValue(headers, "to"),
+    ),
     subject: stringValue(payload.subject),
     bodyText: (stringValue(payload.text ?? payload.body_text ?? payload.body)
       || bodyHtml.replace(/<[^>]*>/g, " ").replace(/&nbsp;/gi, " ")).slice(0, 20000),
     bodyHtml: bodyHtml || null,
-    inReplyTo: messageIds(payload.in_reply_to ?? payload.inReplyTo ?? headers["in-reply-to"] ?? headers["In-Reply-To"]),
-    references: messageIds(payload.references ?? headers.references ?? headers.References).reverse(),
+    inReplyTo: parseEmailMessageIds(payload.in_reply_to ?? payload.inReplyTo ?? headerValue(headers, "in-reply-to")),
+    references: parseEmailMessageIds(payload.references ?? headerValue(headers, "references")).reverse(),
   };
-  const providerMessageId = stringValue(payload.message_id ?? payload.messageId ?? headers["message-id"] ?? headers["Message-ID"]);
+  const providerMessageId = stringValue(payload.message_id ?? payload.messageId ?? headerValue(headers, "message-id"));
   return { ...email, providerMessageId: providerMessageId || await fallbackMessageId(email) };
 }
 
@@ -135,9 +173,12 @@ Deno.serve(async (req: Request) => {
   }
 
   try {
-    const result = await storeInboundReply(supabase, configData as SmtpConfig, email);
+    const result = await storeInboundReply(supabase, configData as SmtpConfig, email, {
+      exactThreadingRequired: true,
+    });
     if (result.status === "unmatched") return jsonResponse({ error: "No conversation matched the reply headers." }, 404);
     if (result.status === "sender_mismatch") return jsonResponse({ error: "The sender does not match the conversation recipient." }, 403);
+    if (result.status === "ambiguous") return jsonResponse({ error: "Multiple conversations matched; include valid reply threading headers." }, 409);
     if (result.status === "conflict") return jsonResponse({ error: "The message identifier is already attached to another conversation." }, 409);
     return jsonResponse({ received: true, duplicate: result.duplicate, thread_id: result.threadId });
   } catch (error) {

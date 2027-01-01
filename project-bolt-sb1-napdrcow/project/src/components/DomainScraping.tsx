@@ -1601,7 +1601,6 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
             {runs.map((run, runIndex) => {
               const revision = domainRunRevision(run);
               const results = resultsRevisionByRun[run.id] === revision ? resultsByRun[run.id] : undefined;
-              const runActivities = activitiesRevisionByRun[run.id] === revision ? activitiesByRun[run.id] : undefined;
               const normalizedListings = results ? normalizeRunListings(run.source_url, results) : null;
               const allListings = normalizedListings?.allListings ?? [];
               const validDomains = normalizedListings?.validDomains ?? [];
@@ -1916,35 +1915,6 @@ export function DomainScraping({ onSendToScraper, onSendCampaign }: DomainScrapi
                           </div>
                         </div>)}
                       </section> : null}
-                      <div className="mt-5 border-t border-neutral-100 pt-4">
-                        <h3 className="text-sm font-semibold text-neutral-800">Transaction log</h3>
-                        {!runActivities ? (
-                          <NetvantagePreloader statusText="Loading domain scrape activity..." />
-                        ) : runActivities.length === 0 ? (
-                          <p className="mt-2 text-xs text-neutral-500">No activity was recorded for this run.</p>
-                        ) : (
-                          <ol className="mt-2 max-h-72 space-y-2 overflow-y-auto">
-                            {[...runActivities]
-                              .filter((activity) => activity.event_type !== "href_traversed")
-                              .reverse()
-                              .map((activity) => {
-                                const result = activity.event_type === "listing_extracted"
-                                  ? (results ?? []).find((item) => item.ordinal === activity.entry_ordinal)
-                                  : undefined;
-                                const activityDomain = normalizePrimaryDomain(result?.domain, run.source_url);
-                                const message = activity.event_type === "listing_extracted" && result
-                                  ? `${cleanCompanyText(result.business_name || result.name, "Company")} · ${activityDomain ?? "No official domain"} · ${listingCategory(result.category)}`
-                                  : activity.message;
-                                return (
-                              <li key={activity.id} className="flex gap-3 text-xs">
-                                <time className="shrink-0 text-neutral-400">{formatDate(activity.created_at)}</time>
-                                <span className="min-w-0 flex-1 text-neutral-700">{message}</span>
-                              </li>
-                                );
-                              })}
-                          </ol>
-                        )}
-                      </div>
                     </div>
                   )}
                 </div>

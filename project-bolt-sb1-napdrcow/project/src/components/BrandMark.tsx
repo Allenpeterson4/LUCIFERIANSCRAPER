@@ -9,11 +9,11 @@ export function BrandMark({ markClassName }: BrandMarkProps) {
 
   return (
     <img
-      src={branding.logoUrl ?? "/pwa-icon.svg"}
+      src={branding.logoUrl ?? "/pwa-icon-512.png"}
       alt="NetVantage logo"
       onError={(event) => {
-        if (event.currentTarget.getAttribute("src") !== "/pwa-icon.svg") {
-          event.currentTarget.src = "/pwa-icon.svg";
+        if (event.currentTarget.getAttribute("src") !== "/pwa-icon-512.png") {
+          event.currentTarget.src = "/pwa-icon-512.png";
         }
       }}
       className={`${markClassName} block shrink-0 object-contain`}

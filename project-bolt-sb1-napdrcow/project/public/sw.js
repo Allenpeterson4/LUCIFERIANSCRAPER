@@ -1,5 +1,10 @@
-const cacheName = "netvantage-shell-v2";
-const shellFiles = ["/", "/manifest.webmanifest", "/pwa-icon.svg"];
+const cacheName = "netvantage-shell-v4";
+const shellFiles = [
+  "/",
+  "/manifest.webmanifest",
+  "/pwa-icon-192.png",
+  "/pwa-icon-512.png",
+];
 
 globalThis.addEventListener("install", (event) => {
   event.waitUntil(globalThis.caches.open(cacheName).then((cache) => cache.addAll(shellFiles)));

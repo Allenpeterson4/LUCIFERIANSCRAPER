@@ -29,9 +29,14 @@ async function callSmtpFunction(
 
 export async function testSmtpConnection(
   accessToken: string,
-  configId?: string
+  configId?: string,
+  testRecipient?: string
 ): Promise<SmtpSendResponse> {
-  const res = await callSmtpFunction({ action: "test", config_id: configId }, accessToken);
+  const res = await callSmtpFunction({
+    action: "test",
+    config_id: configId,
+    ...(testRecipient ? { test_recipient: testRecipient } : {}),
+  }, accessToken);
   const data = await res.json();
   if (!res.ok) {
     return { success: false, message: data.error || `Test failed (${res.status})` };

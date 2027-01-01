@@ -61,9 +61,9 @@ export function BrandingProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     const favicon = document.querySelector<HTMLLinkElement>('link[rel="icon"]');
     if (favicon) {
-      favicon.href = branding.faviconUrl ?? "/pwa-icon.svg";
+      favicon.href = branding.faviconUrl ?? "/pwa-icon-192.png";
       if (branding.faviconUrl) favicon.removeAttribute("type");
-      else favicon.type = "image/svg+xml";
+      else favicon.type = "image/png";
     }
   }, [branding.faviconUrl]);
 

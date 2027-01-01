@@ -1,5 +1,13 @@
 import type { SupabaseClient } from "npm:@supabase/supabase-js@2.57.4";
-import { SMTPClient } from "https://deno.land/x/denomailer@1.6.0/mod.ts";
+import {
+  cleanSmtpHeader,
+  createSmtpMessageId,
+  formatSmtpDate,
+  formatSmtpFromHeader,
+  normalizeSmtpRecipient,
+  smtpDeliveryChecklist,
+} from "./smtp-message.ts";
+import { createSmtpTransport, sendSmtpMessage } from "./smtp-transport.ts";
 
 function stringValue(value: unknown): string {
   if (typeof value === "string") return value;
@@ -18,23 +26,23 @@ interface SmtpConfig {
 }
 
 export async function sendReplyAlert(
-  supabase: SupabaseClient<any, any, any, any, any>,
+  supabase: SupabaseClient,
   thread: Record<string, unknown>,
   reply: Record<string, unknown>,
 ): Promise<void> {
   const userId = stringValue(thread.user_id);
-  const smtpConfigId = stringValue(thread.smtp_config_id);
+  const smtpConfigId = stringValue(reply.smtp_config_id) || stringValue(thread.smtp_config_id);
   let query = supabase.from("smtp_configs").select("*").eq("user_id", userId);
   if (smtpConfigId) query = query.eq("id", smtpConfigId);
-  else query = query.eq("is_active", true);
-  let { data: configData, error } = await query.maybeSingle();
-  let config = configData as SmtpConfig | null;
-  if ((!config || error) && smtpConfigId) {
-    const fallback = await supabase.from("smtp_configs").select("*").eq("user_id", userId).eq("is_active", true).maybeSingle();
-    config = fallback.data as SmtpConfig | null;
-    error = fallback.error;
+  else query = query.eq("is_active", true).order("updated_at", { ascending: false }).limit(1);
+  const initialResult = await query.maybeSingle();
+  const config = initialResult.data as SmtpConfig | null;
+  if (initialResult.error) throw new Error(`Could not load the SMTP account for the reply alert: ${initialResult.error.message}`);
+  if (!config) {
+    throw new Error(smtpConfigId
+      ? "The SMTP account linked to this reply is unavailable for reply alerts."
+      : "No active SMTP configuration is available for reply alerts.");
   }
-  if (error || !config) throw new Error("No SMTP configuration is available for reply alerts.");
 
   const appUrl = Deno.env.get("APP_URL")?.trim().replace(/\/+$/, "");
   const link = appUrl ? `\n\nOpen the conversation: ${appUrl}/messages` : "\n\nOpen NetVantage and visit Messages to respond.";
@@ -50,24 +58,33 @@ export async function sendReplyAlert(
     stringValue(reply.body_text).slice(0, 10000),
     link,
   ].join("\n");
-  const client = new SMTPClient({
-    connection: {
-      hostname: config.host,
-      port: config.port,
-      tls: String(config.encryption).toLowerCase() === "ssl",
-      auth: { username: config.username, password: config.password },
-    },
-    debug: { noStartTLS: String(config.encryption).toLowerCase() === "none" },
-  });
+  const messageId = createSmtpMessageId(crypto.randomUUID(), config.from_email);
+  const client = createSmtpTransport(config);
   try {
-    await client.send({
-      from: config.from_name ? `${config.from_name} <${config.from_email}>` : config.from_email,
-      to: stringValue(thread.sender_email),
-      subject,
+    console.debug("SMTP sender deliverability checklist:", smtpDeliveryChecklist(
+      config.from_email,
+      config.username,
+      messageId,
       content,
-      headers: { "X-NetVantage-Thread-ID": stringValue(thread.id) },
+      false,
+    ));
+    await sendSmtpMessage(client, {
+      date: formatSmtpDate(),
+      from: formatSmtpFromHeader(config.from_email, config.from_name),
+      to: normalizeSmtpRecipient(stringValue(thread.sender_email)),
+      replyTo: normalizeSmtpRecipient(config.from_email),
+      subject: cleanSmtpHeader(subject),
+      text: content,
+      messageId,
+      headers: {
+        "X-NetVantage-Thread-ID": cleanSmtpHeader(stringValue(thread.id)),
+      },
     });
   } finally {
-    try { await client.close(); } catch { /* ignore */ }
+    try {
+      await client.close();
+    } catch (error) {
+      console.warn("Could not close SMTP connection after reply alert:", error instanceof Error ? error.message : String(error));
+    }
   }
 }

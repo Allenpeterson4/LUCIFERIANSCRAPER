@@ -1,8 +1,9 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { AlertCircle, AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, CheckCircle2, Clock, Copy, Edit2, Eye, FileText, Filter, FolderOpen, Inbox, Italic, Link2, List, ListOrdered, Loader2, Mail, MessageSquare, Monitor, Paperclip, Plus, RefreshCw, RemoveFormatting, Search, Send, Smartphone, Sparkles, Tag, Trash2, Underline, Upload, X, Zap } from "lucide-react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { AlertCircle, AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, CheckCircle2, ChevronDown, Clock, Copy, Edit2, Eye, FileText, Filter, FolderOpen, Inbox, Italic, Link2, List, ListOrdered, Loader2, Mail, Menu as MenuIcon, MessageSquare, Monitor, Paperclip, Plus, RefreshCw, RemoveFormatting, Search, Send, Smartphone, Sparkles, Tag, Trash2, Underline, Upload, X, Zap } from "lucide-react";
 import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
+import { loadEmailListContactCounts } from "@/lib/email-list-counts";
 import { deleteConversationReply, processQueueBatch, retryConversationReply, sendConversationReply, sendEmailsNow } from "@/lib/smtp";
 import { cleanReplyHtml, cleanReplyText, HTML_REPLY_BODY_SLOT_END, HTML_REPLY_BODY_SLOT_START, replyHtmlTextMatchesDraft, resolveHtmlReplyTemplate } from "@/lib/email-reply-content";
 import type { CampaignQueueItem, EmailMessage, EmailMessageEvent, EmailMessageReply, EmailMessageThread } from "@/lib/smtp-types";
@@ -10,7 +11,7 @@ import type { ScrapeCampaignBatch } from "@/lib/types";
 
 interface SavedList { id: string; name: string }
 interface SmtpSummary { id: string; from_email: string; imap_host: string | null }
-interface MessageSmtpAccount { id: string; host: string; from_email: string; from_name: string | null; imap_host: string | null; baseline_hourly_limit: number; hourly_limit: number; is_active: boolean }
+interface MessageSmtpAccount { id: string; host: string; from_email: string; from_name: string | null; imap_host: string | null; baseline_hourly_limit: number; hourly_limit: number; is_active: boolean; inbound_webhook_enabled?: boolean }
 interface ContactProfile { email: string; domain: string | null }
 interface ReplyAttachment {
   id: string;
@@ -67,6 +68,7 @@ interface ReplyHtmlPreviewDraft {
   bodyText: string;
   html: string;
   styleId: HtmlEmailStyleId | null;
+  inlineImages: Array<Pick<ReplyAttachment, "id" | "contentType" | "base64">>;
 }
 type HtmlSocialLinks = Record<string, string>;
 interface HtmlEmailBranding {
@@ -76,6 +78,43 @@ interface HtmlEmailBranding {
   footerLinkLabel?: string | null;
   footerLinkUrl?: string | null;
   headerTitle?: string | null;
+}
+
+const MESSAGE_LIST_PAGE_SIZE = 50;
+
+function paginateItems<T>(items: readonly T[], requestedPageIndex: number) {
+  const pageCount = Math.max(1, Math.ceil(items.length / MESSAGE_LIST_PAGE_SIZE));
+  const pageIndex = Math.min(requestedPageIndex, pageCount - 1);
+  const startIndex = pageIndex * MESSAGE_LIST_PAGE_SIZE;
+  return {
+    items: items.slice(startIndex, startIndex + MESSAGE_LIST_PAGE_SIZE),
+    pageIndex,
+    pageCount,
+  };
+}
+
+function ListPagination({
+  pageIndex,
+  totalItems,
+  onPageChange,
+  label,
+}: {
+  pageIndex: number;
+  totalItems: number;
+  onPageChange: (pageIndex: number) => void;
+  label: string;
+}) {
+  const pageCount = Math.max(1, Math.ceil(totalItems / MESSAGE_LIST_PAGE_SIZE));
+  const firstItem = totalItems === 0 ? 0 : pageIndex * MESSAGE_LIST_PAGE_SIZE + 1;
+  const lastItem = Math.min((pageIndex + 1) * MESSAGE_LIST_PAGE_SIZE, totalItems);
+  return <nav aria-label={`${label} pagination`} className="flex shrink-0 flex-wrap items-center justify-between gap-1.5 border-t border-neutral-200 px-2 py-1.5 text-[10px] text-neutral-500">
+    <span>{firstItem}–{lastItem} of {totalItems.toLocaleString()}</span>
+    <div className="flex items-center gap-1">
+      <button type="button" onClick={() => onPageChange(Math.max(0, pageIndex - 1))} disabled={pageIndex === 0} className="inline-flex min-h-9 items-center rounded border border-neutral-200 px-2 font-medium text-neutral-700 disabled:opacity-40">Previous</button>
+      <span className="whitespace-nowrap px-1">Page {pageIndex + 1} of {pageCount}</span>
+      <button type="button" onClick={() => onPageChange(Math.min(pageCount - 1, pageIndex + 1))} disabled={pageIndex >= pageCount - 1} className="inline-flex min-h-9 items-center rounded border border-neutral-200 px-2 font-medium text-neutral-700 disabled:opacity-40">Next</button>
+    </div>
+  </nav>;
 }
 
 const HTML_CTA_THEMES: Record<HtmlEmailStyleId, { background: string; hover: string }> = {
@@ -401,11 +440,15 @@ interface ProviderThrottle {
   send_lock_until: string | null;
   last_adjustment: string;
   health_score: number;
-  quarantined_until: string | null;
 }
 type Audience = "all" | "all_lists" | "today" | "list" | "batch" | "reminder";
 type MessageSection = "replyInbox" | "conversations" | "reminders" | "bounces" | "saved" | "templates";
 type LibraryKind = "snippet" | "template";
+type PersistedActionKind = "reply" | "send" | "schedule" | "campaign_send" | "campaign_schedule" | "sync" | "save_draft";
+interface PersistedAction {
+  kind: PersistedActionKind;
+  startedAt: string;
+}
 const IMAP_MAILBOX_PAGE_SIZE = 500;
 interface MessageOrganization {
   kind: LibraryKind;
@@ -466,26 +509,51 @@ interface SmtpAccountLoadResult {
 }
 
 async function loadMessageSmtpAccounts(offset = 0): Promise<SmtpAccountLoadResult> {
+  const normalizeRows = (
+    rows: Array<Record<string, unknown>>,
+    baselineFallback: boolean,
+  ): MessageSmtpAccount[] => rows.map((row) => {
+    const { inbound_webhook_token: webhookToken, baseline_hourly_limit: baseline, ...account } = row;
+    return {
+      ...account,
+      baseline_hourly_limit: baselineFallback
+        ? Math.min(Number(row.hourly_limit), 20)
+        : Number(baseline),
+      inbound_webhook_enabled: typeof webhookToken === "string" && Boolean(webhookToken.trim()),
+    } as MessageSmtpAccount;
+  });
   const current = await supabase.from("smtp_configs")
-    .select("id,host,from_email,from_name,imap_host,baseline_hourly_limit,hourly_limit,is_active")
+    .select("id,host,from_email,from_name,imap_host,baseline_hourly_limit,hourly_limit,is_active,inbound_webhook_token")
     .order("created_at", { ascending: false })
     .range(offset, offset + 999);
   if (!current.error) {
-    return { data: current.data as MessageSmtpAccount[], error: null, usingLegacyBaseline: false };
+    return { data: normalizeRows(current.data ?? [], false), error: null, usingLegacyBaseline: false };
   }
-  if (current.error.code !== "42703" || !/baseline_hourly_limit/i.test(current.error.message)) {
+  if (current.error.code !== "42703" || !/baseline_hourly_limit|inbound_webhook_token/i.test(current.error.message)) {
     return { data: null, error: current.error, usingLegacyBaseline: false };
   }
 
   const legacy = await supabase.from("smtp_configs")
+    .select("id,host,from_email,from_name,imap_host,hourly_limit,is_active,inbound_webhook_token")
+    .order("created_at", { ascending: false })
+    .range(offset, offset + 999);
+  if (!legacy.error) {
+    return { data: normalizeRows(legacy.data ?? [], true), error: null, usingLegacyBaseline: true };
+  }
+  if (legacy.error.code !== "42703" || !/inbound_webhook_token/i.test(legacy.error.message)) {
+    return { data: null, error: legacy.error, usingLegacyBaseline: false };
+  }
+
+  const withoutWebhookStatus = await supabase.from("smtp_configs")
     .select("id,host,from_email,from_name,imap_host,hourly_limit,is_active")
     .order("created_at", { ascending: false })
     .range(offset, offset + 999);
-  if (legacy.error) return { data: null, error: legacy.error, usingLegacyBaseline: false };
+  if (withoutWebhookStatus.error) return { data: null, error: withoutWebhookStatus.error, usingLegacyBaseline: false };
   return {
-    data: (legacy.data ?? []).map((account) => ({
-      ...account,
-      baseline_hourly_limit: Math.min(account.hourly_limit, 20),
+    data: (withoutWebhookStatus.data ?? []).map((row) => ({
+      ...row,
+      baseline_hourly_limit: Math.min(row.hourly_limit, 20),
+      inbound_webhook_enabled: false,
     })) as MessageSmtpAccount[],
     error: null,
     usingLegacyBaseline: true,
@@ -496,6 +564,12 @@ const MESSAGE_PAGE_CACHE_VERSION = 1;
 
 function messagePageCacheKey(userId: string): string {
   return `netvantage-message-page-v${MESSAGE_PAGE_CACHE_VERSION}:${userId}`;
+}
+
+const MESSAGE_UI_STATE_VERSION = 1;
+
+function messageUiStateKey(userId: string): string {
+  return `netvantage-message-ui-v${MESSAGE_UI_STATE_VERSION}:${userId}`;
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
@@ -518,6 +592,70 @@ function isArrayOf<T>(value: unknown, isItem: (item: unknown) => item is T): val
   return Array.isArray(value) && value.every(isItem);
 }
 
+function isMessageSection(value: unknown): value is MessageSection {
+  return ["replyInbox", "conversations", "reminders", "bounces", "saved", "templates"].includes(String(value));
+}
+
+function isAudience(value: unknown): value is Audience {
+  return ["all", "all_lists", "today", "list", "batch", "reminder"].includes(String(value));
+}
+
+function isLibraryKind(value: unknown): value is LibraryKind {
+  return value === "snippet" || value === "template";
+}
+
+function isConversationView(value: unknown): value is "threads" | "mailbox" {
+  return value === "threads" || value === "mailbox";
+}
+
+function isMessageFormat(value: unknown): value is "text" | "html" {
+  return value === "text" || value === "html";
+}
+
+function isSendTiming(value: unknown): value is "now" | "scheduled" {
+  return value === "now" || value === "scheduled";
+}
+
+function isCampaignStatusFilter(value: unknown): value is "all" | "outbound" | "active" | "draft" {
+  return value === "all" || value === "outbound" || value === "active" || value === "draft";
+}
+
+function isStringArray(value: unknown): value is string[] {
+  return isArrayOf(value, isString);
+}
+
+function isHtmlSocialLinks(value: unknown): value is HtmlSocialLinks {
+  return isRecord(value) && Object.values(value).every(isString);
+}
+
+function isPersistedAction(value: unknown): value is PersistedAction {
+  return isRecord(value) &&
+    ["reply", "send", "schedule", "campaign_send", "campaign_schedule", "sync", "save_draft"].includes(String(value.kind)) &&
+    isString(value.startedAt);
+}
+
+function readMessageManagerUiState(userId: string): Record<string, unknown> | null {
+  try {
+    const raw = sessionStorage.getItem(messageUiStateKey(userId));
+    if (!raw) return null;
+    const value: unknown = JSON.parse(raw);
+    if (!isRecord(value) || value.version !== MESSAGE_UI_STATE_VERSION || value.userId !== userId) return null;
+    return value;
+  } catch (error) {
+    console.warn("Could not restore the saved message composer state.", error);
+    return null;
+  }
+}
+
+function restoredValue<T>(
+  state: Record<string, unknown> | null,
+  key: string,
+  guard: (value: unknown) => value is T,
+): T | undefined {
+  const value = state?.[key];
+  return guard(value) ? value : undefined;
+}
+
 function isEmailMessage(value: unknown): value is EmailMessage {
   return isRecord(value) && isString(value.id) && isString(value.subject) && isString(value.body);
 }
@@ -535,6 +673,7 @@ function isMessageSmtpAccount(value: unknown): value is MessageSmtpAccount {
     isString(value.from_email) && isNullableString(value.from_name) &&
     isNullableString(value.imap_host) && isNumber(value.hourly_limit) &&
     isNumber(value.baseline_hourly_limit) &&
+    (value.inbound_webhook_enabled === undefined || typeof value.inbound_webhook_enabled === "boolean") &&
     typeof value.is_active === "boolean";
 }
 
@@ -546,8 +685,7 @@ function isProviderThrottle(value: unknown): value is ProviderThrottle {
     isNumber(value.provider_ceiling) && isNumber(value.baseline_hourly_limit) &&
     isNullableString(value.hourly_window_started_at) && isNullableString(value.pause_reason) &&
     isNumber(value.connection_failure_count) && isNullableString(value.send_lock_until) &&
-    isString(value.last_adjustment) && isNumber(value.health_score) &&
-    isNullableString(value.quarantined_until);
+    isString(value.last_adjustment) && isNumber(value.health_score);
 }
 
 function isCampaignQueueItem(value: unknown): value is CampaignQueueItem {
@@ -853,6 +991,26 @@ function displayNameForEmail(email: string): string {
   return name.replace(/\b\w/g, (letter) => letter.toUpperCase()) || email;
 }
 
+function cleanReplyInboxPreview(body: string, senderName: string, senderEmail: string): string {
+  const previewText = /<\/?[a-z][\s\S]*>/i.test(body) ? plainTextFromHtml(body) : body;
+  const lines = previewText.replace(/\r\n?/g, "\n").split("\n");
+  const quotedAttributionIndex = lines.findIndex((line) => {
+    const trimmed = line.trim();
+    return trimmed.startsWith(">") ||
+      /^On\b.*(?:\bwrote:|<[^>]*@[^>]*>|\b(?:Jan(?:uary)?|Feb(?:ruary)?|Mar(?:ch)?|Apr(?:il)?|May|Jun(?:e)?|Jul(?:y)?|Aug(?:ust)?|Sep(?:tember)?|Oct(?:ober)?|Nov(?:ember)?|Dec(?:ember)?)\s+\d{1,2}\b|\b\d{1,2}[/-]\d{1,2}[/-]\d{2,4}\b|\b\d{4}-\d{2}-\d{2}\b)/i.test(trimmed) ||
+      /^[-_]{2,}\s*(?:original|forwarded) message\s*[-_]{2,}$/i.test(trimmed);
+  });
+  const contentLines = quotedAttributionIndex >= 0 ? lines.slice(0, quotedAttributionIndex) : lines;
+  const identities = new Set([senderName, senderEmail, `${senderName} <${senderEmail}>`]
+    .map((identity) => identity.trim().replace(/[<>]/g, "").toLowerCase()));
+  const cleaned = contentLines
+    .filter((line) => !identities.has(line.trim().replace(/[<>]/g, "").replace(/[\s:.,;]+$/g, "").toLowerCase()))
+    .join(" ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return cleaned.length > 180 ? `${cleaned.slice(0, 177).trimEnd()}…` : cleaned;
+}
+
 function initialsForEmail(email: string): string {
   const name = displayNameForEmail(email).split(/\s+/).filter(Boolean);
   return `${name[0]?.[0] ?? "?"}${name.length > 1 ? name[name.length - 1][0] : ""}`.toUpperCase();
@@ -994,8 +1152,11 @@ function sanitizeReplyComposerHtml(html: string): string {
   return parsed.body.innerHTML;
 }
 
-function emailPreviewDocument(html: string): string {
-  const protections = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src https: http: data:; style-src 'unsafe-inline' https: http:; font-src https: http: data:"><style>html,body{background:#fff;}</style>`;
+function emailPreviewDocument(html: string, fitContent = false): string {
+  const responsiveStyle = fitContent
+    ? "<style>html,body{height:auto!important;min-height:0!important;width:100%!important;max-width:100%!important;overflow-x:hidden!important;overflow-y:visible!important;margin:0!important}img,table,video,iframe{max-width:100%!important}td,th{overflow-wrap:anywhere!important}</style>"
+    : "";
+  const protections = `<meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'none'; connect-src 'none'; object-src 'none'; frame-src 'none'; form-action 'none'; base-uri 'none'; img-src https: http: data:; style-src 'unsafe-inline' https: http:; font-src https: http: data:"><style>html,body{background:#fff;}</style>${responsiveStyle}`;
   const headOpen = /<head\b[^>]*>/i;
   const htmlOpen = /<html\b[^>]*>/i;
   if (headOpen.test(html)) return html.replace(headOpen, (opening) => `${opening}${protections}`);
@@ -1044,14 +1205,74 @@ function HtmlEmailPreview({ html, subject }: { html: string; subject: string }) 
   );
 }
 
-function ThreadHtmlPreview({ html, subject, className }: { html: string; subject: string; className?: string }) {
+function htmlWithInlineReplyImages(
+  html: string,
+  inlineImages: readonly Pick<ReplyAttachment, "id" | "contentType" | "base64">[] = [],
+): string {
+  return inlineImages.reduce((previewHtml, image) => {
+    const cidSource = new RegExp(`(src\\s*=\\s*["'])cid:${image.id}(["'])`, "gi");
+    return previewHtml.replace(
+      cidSource,
+      (_match, prefix: string, suffix: string) => `${prefix}data:${image.contentType};base64,${image.base64}${suffix}`,
+    );
+  }, html);
+}
+
+function ThreadHtmlPreview({
+  html,
+  subject,
+  className,
+  inlineImages,
+  fitContent = false,
+}: {
+  html: string;
+  subject: string;
+  className?: string;
+  inlineImages?: readonly Pick<ReplyAttachment, "id" | "contentType" | "base64">[];
+  fitContent?: boolean;
+}) {
+  const iframeRef = useRef<HTMLIFrameElement>(null);
+  const resizeObserverRef = useRef<ResizeObserver | null>(null);
+  const frameHeightRef = useRef(160);
+  const [frameHeight, setFrameHeight] = useState(160);
+  const updateFrameHeight = useCallback(() => {
+    const frameDocument = iframeRef.current?.contentDocument;
+    if (!frameDocument) return;
+    const measuredHeight = Math.ceil(Math.max(
+      frameDocument.documentElement?.scrollHeight ?? 0,
+      frameDocument.body?.scrollHeight ?? 0,
+    ));
+    const nextHeight = measuredHeight;
+    if (nextHeight > 0 && nextHeight !== frameHeightRef.current) {
+      frameHeightRef.current = nextHeight;
+      setFrameHeight(nextHeight);
+    }
+  }, []);
+  const handleFrameLoad = useCallback(() => {
+    if (!fitContent) return;
+    resizeObserverRef.current?.disconnect();
+    const frameDocument = iframeRef.current?.contentDocument;
+    if (!frameDocument) return;
+    const observer = new ResizeObserver(updateFrameHeight);
+    if (frameDocument.documentElement) observer.observe(frameDocument.documentElement);
+    if (frameDocument.body) observer.observe(frameDocument.body);
+    resizeObserverRef.current = observer;
+    updateFrameHeight();
+  }, [fitContent, updateFrameHeight]);
+
+  useEffect(() => () => resizeObserverRef.current?.disconnect(), []);
+
   return (
     <iframe
+      ref={iframeRef}
+      onLoad={handleFrameLoad}
       title={`HTML message preview: ${subject || "Email"}`}
-      sandbox=""
+      sandbox={fitContent ? "allow-same-origin" : ""}
       referrerPolicy="no-referrer"
-      srcDoc={emailPreviewDocument(html)}
-      className={`mt-2 block w-full rounded-lg border border-neutral-200 bg-white ${className ?? "h-72"}`}
+      scrolling={fitContent ? "no" : undefined}
+      srcDoc={emailPreviewDocument(htmlWithInlineReplyImages(html, inlineImages), fitContent)}
+      style={fitContent ? { height: frameHeight } : undefined}
+      className={`${fitContent ? "mt-1" : "mt-2"} block w-full max-w-full rounded-lg border border-neutral-200 bg-white ${className ?? (fitContent ? "" : "h-72")}`}
     />
   );
 }
@@ -1072,13 +1293,12 @@ function ReplyCountBadge({ count }: { count: number }) {
 
 async function fetchBatchRecipients(emails: string[], includeUnregistered: boolean): Promise<string[]> {
   const pageSize = 1000;
-  const eligibility = new Map<string, { last_sent_at: string | null; suppressed_at: string | null }>();
+  const eligibility = new Map<string, { suppressed_at: string | null }>();
   for (let offset = 0; offset < emails.length; offset += 200) {
-    const { data, error } = await supabase.from("email_contacts").select("email,last_sent_at,suppressed_at")
+    const { data, error } = await supabase.from("email_contacts").select("email,suppressed_at")
       .in("email", emails.slice(offset, offset + 200).map((email) => email.toLowerCase()));
     if (error) throw error;
     (data ?? []).forEach((contact) => eligibility.set(contact.email.toLowerCase(), {
-      last_sent_at: contact.last_sent_at,
       suppressed_at: contact.suppressed_at,
     }));
   }
@@ -1099,7 +1319,7 @@ async function fetchBatchRecipients(emails: string[], includeUnregistered: boole
   return [...new Set(emails)].filter((email) => {
     const knownContact = eligibility.get(email.toLowerCase());
     if (!includeUnregistered && !knownContact) return false;
-    if (knownContact && (knownContact.last_sent_at || knownContact.suppressed_at)) return false;
+    if (knownContact?.suppressed_at) return false;
     return !queuedEmails.has(email.toLowerCase());
   });
 }
@@ -1125,9 +1345,19 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
 }) {
   const { session } = useAuth();
   const [initialCache] = useState(() => readMessagePageCache(session?.user.id));
+  const [initialUiState] = useState(() => session?.user.id ? readMessageManagerUiState(session.user.id) : null);
+  const restoredSmtpConfigId = restoredValue(initialUiState, "smtpConfigId", isString);
   const [messages, setMessages] = useState<EmailMessage[]>(initialCache?.messages ?? []);
   const [lists, setLists] = useState<SavedList[]>(initialCache?.lists ?? []);
-  const [config, setConfig] = useState<SmtpSummary | null>(initialCache?.config ?? null);
+  const [listContactCounts, setListContactCounts] = useState<Record<string, number>>({});
+  const listIdsKey = useMemo(() => lists.map((list) => list.id).sort().join("|"), [lists]);
+  const [config, setConfig] = useState<SmtpSummary | null>(() => {
+    const configId = restoredValue(initialUiState, "smtpConfigId", isString);
+    const account = configId ? initialCache?.smtpAccounts.find((item) => item.id === configId) : undefined;
+    return account
+      ? { id: account.id, from_email: account.from_email, imap_host: account.imap_host }
+      : initialCache?.config ?? null;
+  });
   const [smtpSchemaWarning, setSmtpSchemaWarning] = useState(false);
   const [smtpAccounts, setSmtpAccounts] = useState<MessagePageCache["smtpAccounts"]>(initialCache?.smtpAccounts ?? []);
   const [providerThrottles, setProviderThrottles] = useState<ProviderThrottle[]>(initialCache?.providerThrottles ?? []);
@@ -1138,6 +1368,9 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const [threads, setThreads] = useState<EmailMessageThread[]>(initialCache?.threads ?? []);
   const [campaignReplyCounts, setCampaignReplyCounts] = useState<Record<string, number>>(initialCache?.campaignReplyCounts ?? {});
   const [unreadReplyCounts, setUnreadReplyCounts] = useState<Record<string, number>>({});
+  const [latestReplySnippets, setLatestReplySnippets] = useState<Record<string, string>>({});
+  const [latestReplyDirections, setLatestReplyDirections] = useState<Record<string, "inbound" | "outbound">>({});
+  const previousUnreadReplyTotalRef = useRef<number | null>(null);
   const [selectedReplyThreadIds, setSelectedReplyThreadIds] = useState<Set<string>>(() => new Set());
   const [deletedThreadIds, setDeletedThreadIds] = useState<Set<string>>(() => new Set(initialCache?.deletedThreadIds ?? []));
   const [mailboxMessages, setMailboxMessages] = useState<ImapMessage[]>(initialCache?.mailboxMessages ?? []);
@@ -1145,31 +1378,67 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const [mailboxLoadedCount, setMailboxLoadedCount] = useState(initialCache?.mailboxLoadedCount ?? initialCache?.mailboxMessages.length ?? 0);
   const [loadingOlderMailboxMessages, setLoadingOlderMailboxMessages] = useState(false);
   const [mailboxFolders, setMailboxFolders] = useState<ImapFolder[]>(initialCache?.mailboxFolders ?? [{ path: "INBOX", specialUse: "\\Inbox" }]);
-  const [selectedMailboxFolder, setSelectedMailboxFolder] = useState(initialCache?.selectedMailboxFolder ?? "INBOX");
-  const [selectedMailboxMessageId, setSelectedMailboxMessageId] = useState<string | null>(null);
-  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(null);
-  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(null);
+  const [selectedMailboxFolder, setSelectedMailboxFolder] = useState(() =>
+    restoredValue(initialUiState, "selectedMailboxFolder", isString) ?? initialCache?.selectedMailboxFolder ?? "INBOX",
+  );
+  const [selectedMailboxMessageId, setSelectedMailboxMessageId] = useState<string | null>(() =>
+    restoredValue(initialUiState, "selectedMailboxMessageId", isNullableString) ?? null,
+  );
+  const [selectedThreadId, setSelectedThreadId] = useState<string | null>(() =>
+    restoredValue(initialUiState, "selectedThreadId", isNullableString) ?? null,
+  );
+  const [replyComposerOpen, setReplyComposerOpen] = useState(() =>
+    restoredValue(initialUiState, "replyComposerOpen", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const suppressDesktopThreadAutoSelectRef = useRef(false);
+  const replyInboxListRef = useRef<HTMLDivElement>(null);
+  const campaignsListRef = useRef<HTMLDivElement>(null);
+  const campaignThreadsListRef = useRef<HTMLDivElement>(null);
+  const activeConversationsListRef = useRef<HTMLDivElement>(null);
+  const [selectedCampaignId, setSelectedCampaignId] = useState<string | null>(() =>
+    restoredValue(initialUiState, "selectedCampaignId", isNullableString) ?? null,
+  );
   const [isMobileViewport, setIsMobileViewport] = useState(() => typeof window !== "undefined" && window.matchMedia("(max-width: 1023px)").matches);
-  const [mobileCampaignsOpen, setMobileCampaignsOpen] = useState(false);
-  const [conversationView, setConversationView] = useState<"threads" | "mailbox">("threads");
+  const [mobileMessageMenuOpen, setMobileMessageMenuOpen] = useState(() =>
+    restoredValue(initialUiState, "mobileMessageMenuOpen", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [conversationView, setConversationView] = useState<"threads" | "mailbox">(() =>
+    restoredValue(initialUiState, "conversationView", isConversationView) ?? "threads",
+  );
+  const isMobileThreadFocus = isMobileViewport && selectedThreadId !== null;
+  const isMobileMailboxMessageFocus = isMobileViewport &&
+    conversationView === "mailbox" && selectedMailboxMessageId !== null;
+  const isMobileConversationFocus = isMobileThreadFocus || isMobileMailboxMessageFocus;
   const [threadReplies, setThreadReplies] = useState<EmailMessageReply[]>([]);
   const [threadEvents, setThreadEvents] = useState<EmailMessageEvent[]>([]);
-  const [deliveryLogOpen, setDeliveryLogOpen] = useState(false);
-  const [replyDraft, setReplyDraft] = useState("");
-  const [replyDraftHtml, setReplyDraftHtml] = useState("");
+  const [deliveryLogOpen, setDeliveryLogOpen] = useState(() =>
+    restoredValue(initialUiState, "deliveryLogOpen", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [replyDraft, setReplyDraft] = useState(() => restoredValue(initialUiState, "replyDraft", isString) ?? "");
+  const [replyDraftHtml, setReplyDraftHtml] = useState(() =>
+    sanitizeReplyComposerHtml(restoredValue(initialUiState, "replyDraftHtml", isString) ?? ""),
+  );
   const [replyPreview, setReplyPreview] = useState<ReplyHtmlPreviewDraft | null>(null);
   const [replyPreviewError, setReplyPreviewError] = useState("");
   const [generatingReplyPreview, setGeneratingReplyPreview] = useState(false);
+  const [showReplyInboxFilters, setShowReplyInboxFilters] = useState(false);
+  const [replyInboxPageIndex, setReplyInboxPageIndex] = useState(0);
+  const [campaignPageIndex, setCampaignPageIndex] = useState(0);
+  const [campaignThreadsPageIndex, setCampaignThreadsPageIndex] = useState(0);
+  const [activeConversationsPageIndex, setActiveConversationsPageIndex] = useState(0);
   const [replyAttachments, setReplyAttachments] = useState<ReplyAttachment[]>([]);
-  const [replyTemplateId, setReplyTemplateId] = useState("");
-  const [threadSearch, setThreadSearch] = useState("");
+  const [replyTemplateId, setReplyTemplateId] = useState(() => restoredValue(initialUiState, "replyTemplateId", isString) ?? "");
+  const [threadSearch, setThreadSearch] = useState(() => restoredValue(initialUiState, "threadSearch", isString) ?? "");
   const [contactProfiles, setContactProfiles] = useState<Record<string, ContactProfile>>({});
-  const [campaignSearch, setCampaignSearch] = useState("");
-  const [campaignStatusFilter, setCampaignStatusFilter] = useState<"all" | "outbound" | "active" | "draft">("all");
-  const [showQueueDetails, setShowQueueDetails] = useState(false);
+  const [campaignSearch, setCampaignSearch] = useState(() => restoredValue(initialUiState, "campaignSearch", isString) ?? "");
+  const [campaignStatusFilter, setCampaignStatusFilter] = useState<"all" | "outbound" | "active" | "draft">(() =>
+    restoredValue(initialUiState, "campaignStatusFilter", isCampaignStatusFilter) ?? "all",
+  );
   const [sendingReply, setSendingReply] = useState(false);
   const [replyActionId, setReplyActionId] = useState<string | null>(null);
-  const [section, setSection] = useState<MessageSection>("replyInbox");
+  const [section, setSection] = useState<MessageSection>(() =>
+    restoredValue(initialUiState, "section", isMessageSection) ?? "replyInbox",
+  );
   const [deliveryAttempts, setDeliveryAttempts] = useState<DeliveryAttempt[]>(initialCache?.deliveryAttempts ?? []);
   const [deliveryMetrics, setDeliveryMetrics] = useState<DeliveryMetrics>(initialCache?.deliveryMetrics ?? {
     sent: 0, failed: 0, throttled: 0, bounces: 0, replied: 0, queued: 0,
@@ -1178,25 +1447,40 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const [suppressedRecipients, setSuppressedRecipients] = useState<Set<string>>(() => new Set(initialCache?.suppressedRecipients ?? []));
   const [messageOrganizations, setMessageOrganizations] = useState<MessageOrganizations>({});
   const [organizationMetadataReady, setOrganizationMetadataReady] = useState(false);
-  const [contentSearch, setContentSearch] = useState("");
-  const [contentCategoryFilter, setContentCategoryFilter] = useState("all");
-  const [messageId, setMessageId] = useState("");
-  const [editing, setEditing] = useState<EmailMessage | null>(null);
-  const [editorOpen, setEditorOpen] = useState(false);
-  const [contentKind, setContentKind] = useState<LibraryKind>("template");
-  const [category, setCategory] = useState("");
-  const [tagInput, setTagInput] = useState("");
-  const [htmlPreviewMode, setHtmlPreviewMode] = useState<"code" | "preview">("code");
+  const [contentSearch, setContentSearch] = useState(() => restoredValue(initialUiState, "contentSearch", isString) ?? "");
+  const [contentCategoryFilter, setContentCategoryFilter] = useState(() => restoredValue(initialUiState, "contentCategoryFilter", isString) ?? "all");
+  const [messageId, setMessageId] = useState(() => restoredValue(initialUiState, "messageId", isString) ?? "");
+  const [editing, setEditing] = useState<EmailMessage | null>(() => {
+    const editingId = restoredValue(initialUiState, "editingId", isString);
+    return initialCache?.messages.find((message) => message.id === editingId) ?? null;
+  });
+  const [editorOpen, setEditorOpen] = useState(() =>
+    restoredValue(initialUiState, "editorOpen", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [contentKind, setContentKind] = useState<LibraryKind>(() =>
+    restoredValue(initialUiState, "contentKind", isLibraryKind) ?? "template",
+  );
+  const [category, setCategory] = useState(() => restoredValue(initialUiState, "category", isString) ?? "");
+  const [tagInput, setTagInput] = useState(() => restoredValue(initialUiState, "tagInput", isString) ?? "");
+  const [htmlPreviewMode, setHtmlPreviewMode] = useState<"code" | "preview">(() =>
+    restoredValue(initialUiState, "htmlPreviewMode", (value): value is "code" | "preview" => value === "code" || value === "preview") ?? "code",
+  );
   const [previewSavedTemplate, setPreviewSavedTemplate] = useState<EmailMessage | null>(null);
-  const [htmlGeneratorSource, setHtmlGeneratorSource] = useState("");
-  const [htmlStyleId, setHtmlStyleId] = useState<HtmlEmailStyleId | null>(null);
-  const [htmlSourceText, setHtmlSourceText] = useState("");
-  const [htmlLogoUrl, setHtmlLogoUrl] = useState("");
-  const [htmlSocialLinks, setHtmlSocialLinks] = useState<HtmlSocialLinks>({});
-  const [htmlSignatureText, setHtmlSignatureText] = useState("");
-  const [htmlFooterLinkEnabled, setHtmlFooterLinkEnabled] = useState(false);
-  const [htmlFooterLinkLabel, setHtmlFooterLinkLabel] = useState("Unsubscribe");
-  const [htmlFooterLinkUrl, setHtmlFooterLinkUrl] = useState("");
+  const [htmlGeneratorSource, setHtmlGeneratorSource] = useState(() => restoredValue(initialUiState, "htmlGeneratorSource", isString) ?? "");
+  const [htmlStyleId, setHtmlStyleId] = useState<HtmlEmailStyleId | null>(() =>
+    restoredValue(initialUiState, "htmlStyleId", isHtmlEmailStyleId) ?? null,
+  );
+  const [htmlSourceText, setHtmlSourceText] = useState(() => restoredValue(initialUiState, "htmlSourceText", isString) ?? "");
+  const [htmlLogoUrl, setHtmlLogoUrl] = useState(() => restoredValue(initialUiState, "htmlLogoUrl", isString) ?? "");
+  const [htmlSocialLinks, setHtmlSocialLinks] = useState<HtmlSocialLinks>(() =>
+    restoredValue(initialUiState, "htmlSocialLinks", isHtmlSocialLinks) ?? {},
+  );
+  const [htmlSignatureText, setHtmlSignatureText] = useState(() => restoredValue(initialUiState, "htmlSignatureText", isString) ?? "");
+  const [htmlFooterLinkEnabled, setHtmlFooterLinkEnabled] = useState(() =>
+    restoredValue(initialUiState, "htmlFooterLinkEnabled", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [htmlFooterLinkLabel, setHtmlFooterLinkLabel] = useState(() => restoredValue(initialUiState, "htmlFooterLinkLabel", isString) ?? "Unsubscribe");
+  const [htmlFooterLinkUrl, setHtmlFooterLinkUrl] = useState(() => restoredValue(initialUiState, "htmlFooterLinkUrl", isString) ?? "");
   const [htmlLogoUploading, setHtmlLogoUploading] = useState(false);
   const [htmlLogoUploadError, setHtmlLogoUploadError] = useState<string | null>(null);
   const [htmlSamples, setHtmlSamples] = useState<HtmlEmailSample[]>([]);
@@ -1209,32 +1493,62 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const [htmlSampleFooterLinkLabel, setHtmlSampleFooterLinkLabel] = useState("Unsubscribe");
   const [htmlSampleFooterLinkUrl, setHtmlSampleFooterLinkUrl] = useState<string | null>(null);
   const [previewingSavedHtml, setPreviewingSavedHtml] = useState(false);
-  const [subject, setSubject] = useState("");
-  const [body, setBody] = useState("");
-  const [format, setFormat] = useState<"text" | "html">("text");
-  const [audience, setAudience] = useState<Audience>("all");
-  const [listId, setListId] = useState("");
-  const [batchRecipients, setBatchRecipients] = useState<string[]>([]);
-  const [batchRecipientListId, setBatchRecipientListId] = useState("");
-  const [batchSourceRunId, setBatchSourceRunId] = useState<string | null>(null);
-  const [batchRecipientMode, setBatchRecipientMode] = useState<"scraped" | "verified">("scraped");
-  const [batchLabel, setBatchLabel] = useState("");
-  const [batchSaveOpen, setBatchSaveOpen] = useState(false);
-  const [batchListTarget, setBatchListTarget] = useState("");
-  const [newBatchListName, setNewBatchListName] = useState("");
-  const [isReminder, setIsReminder] = useState(false);
-  const [sendTiming, setSendTiming] = useState<"now" | "scheduled">("now");
-  const [scheduledAt, setScheduledAt] = useState(() => localDateTimeValue(new Date(Date.now() + 5 * 60_000)));
-  const [reminderRecipients, setReminderRecipients] = useState<string[]>([]);
-  const [reminderLabel, setReminderLabel] = useState("");
-  const [reminderSubject, setReminderSubject] = useState("");
-  const [reminderBody, setReminderBody] = useState("");
-  const [reminderFormat, setReminderFormat] = useState<"text" | "html">("text");
-  const [reminderCampaignId, setReminderCampaignId] = useState<string | null>(null);
-  const [reminderCampaignTotal, setReminderCampaignTotal] = useState(0);
-  const [reminderRepliedExcluded, setReminderRepliedExcluded] = useState(0);
-  const [reminderSourceId, setReminderSourceId] = useState("");
-  const [reminderSaveAs, setReminderSaveAs] = useState<"none" | "template" | "snippet">("none");
+  const [subject, setSubject] = useState(() => restoredValue(initialUiState, "subject", isString) ?? "");
+  const [body, setBody] = useState(() => restoredValue(initialUiState, "body", isString) ?? "");
+  const [format, setFormat] = useState<"text" | "html">(() =>
+    restoredValue(initialUiState, "format", isMessageFormat) ?? "text",
+  );
+  const [audience, setAudience] = useState<Audience>(() =>
+    restoredValue(initialUiState, "audience", isAudience) ?? "all",
+  );
+  const [listId, setListId] = useState(() => restoredValue(initialUiState, "listId", isString) ?? "");
+  const [batchRecipients, setBatchRecipients] = useState<string[]>(() =>
+    restoredValue(initialUiState, "batchRecipients", isStringArray) ?? [],
+  );
+  const [batchRecipientListId, setBatchRecipientListId] = useState(() => restoredValue(initialUiState, "batchRecipientListId", isString) ?? "");
+  const [batchSourceRunId, setBatchSourceRunId] = useState<string | null>(() =>
+    restoredValue(initialUiState, "batchSourceRunId", isNullableString) ?? null,
+  );
+  const [batchRecipientMode, setBatchRecipientMode] = useState<"scraped" | "verified">(() =>
+    restoredValue(initialUiState, "batchRecipientMode", (value): value is "scraped" | "verified" => value === "scraped" || value === "verified") ?? "scraped",
+  );
+  const [batchLabel, setBatchLabel] = useState(() => restoredValue(initialUiState, "batchLabel", isString) ?? "");
+  const [batchSaveOpen, setBatchSaveOpen] = useState(() =>
+    restoredValue(initialUiState, "batchSaveOpen", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [batchListTarget, setBatchListTarget] = useState(() => restoredValue(initialUiState, "batchListTarget", isString) ?? "");
+  const [newBatchListName, setNewBatchListName] = useState(() => restoredValue(initialUiState, "newBatchListName", isString) ?? "");
+  const [isReminder, setIsReminder] = useState(() =>
+    restoredValue(initialUiState, "isReminder", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [sendTiming, setSendTiming] = useState<"now" | "scheduled">(() =>
+    restoredValue(initialUiState, "sendTiming", isSendTiming) ?? "now",
+  );
+  const [scheduledAt, setScheduledAt] = useState(() =>
+    restoredValue(initialUiState, "scheduledAt", isString) ?? localDateTimeValue(new Date(Date.now() + 5 * 60_000)),
+  );
+  const [reminderRecipients, setReminderRecipients] = useState<string[]>(() =>
+    restoredValue(initialUiState, "reminderRecipients", isStringArray) ?? [],
+  );
+  const [reminderLabel, setReminderLabel] = useState(() => restoredValue(initialUiState, "reminderLabel", isString) ?? "");
+  const [reminderSubject, setReminderSubject] = useState(() => restoredValue(initialUiState, "reminderSubject", isString) ?? "");
+  const [reminderBody, setReminderBody] = useState(() => restoredValue(initialUiState, "reminderBody", isString) ?? "");
+  const [reminderFormat, setReminderFormat] = useState<"text" | "html">(() =>
+    restoredValue(initialUiState, "reminderFormat", isMessageFormat) ?? "text",
+  );
+  const [reminderCampaignId, setReminderCampaignId] = useState<string | null>(() =>
+    restoredValue(initialUiState, "reminderCampaignId", isNullableString) ?? null,
+  );
+  const [reminderCampaignTotal, setReminderCampaignTotal] = useState(() =>
+    restoredValue(initialUiState, "reminderCampaignTotal", isNumber) ?? 0,
+  );
+  const [reminderRepliedExcluded, setReminderRepliedExcluded] = useState(() =>
+    restoredValue(initialUiState, "reminderRepliedExcluded", isNumber) ?? 0,
+  );
+  const [reminderSourceId, setReminderSourceId] = useState(() => restoredValue(initialUiState, "reminderSourceId", isString) ?? "");
+  const [reminderSaveAs, setReminderSaveAs] = useState<"none" | "template" | "snippet">(() =>
+    restoredValue(initialUiState, "reminderSaveAs", (value): value is "none" | "template" | "snippet" => value === "none" || value === "template" || value === "snippet") ?? "none",
+  );
   const [savedReminders, setSavedReminders] = useState<SavedReminder[]>(() => {
     try {
       return session?.user.id ? readSavedReminders(session.user.id) : [];
@@ -1242,39 +1556,80 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       return [];
     }
   });
-  const [selectedReminderId, setSelectedReminderId] = useState("");
+  const [selectedReminderId, setSelectedReminderId] = useState(() => restoredValue(initialUiState, "selectedReminderId", isString) ?? "");
   const [loadingReminderId, setLoadingReminderId] = useState("");
-  const [previewCount, setPreviewCount] = useState<number | null>(null);
-  const [modalOpen, setModalOpen] = useState(false);
-  const [campaignComposerOpen, setCampaignComposerOpen] = useState(false);
-  const [editingCampaignId, setEditingCampaignId] = useState<string | null>(null);
-  const [campaignComposerResend, setCampaignComposerResend] = useState(false);
-  const [campaignComposerSubject, setCampaignComposerSubject] = useState("");
-  const [campaignComposerBody, setCampaignComposerBody] = useState("");
-  const [campaignComposerFormat, setCampaignComposerFormat] = useState<"text" | "html">("text");
-  const [campaignComposerHtmlStyleId, setCampaignComposerHtmlStyleId] = useState<HtmlEmailStyleId | null>(null);
-  const [campaignComposerHtmlSourceText, setCampaignComposerHtmlSourceText] = useState("");
-  const [campaignComposerHtmlLogoUrl, setCampaignComposerHtmlLogoUrl] = useState("");
-  const [campaignComposerHtmlSocialLinks, setCampaignComposerHtmlSocialLinks] = useState<HtmlSocialLinks>({});
-  const [campaignComposerHtmlSignatureText, setCampaignComposerHtmlSignatureText] = useState("");
-  const [campaignComposerHtmlFooterLinkLabel, setCampaignComposerHtmlFooterLinkLabel] = useState<string | null>(null);
-  const [campaignComposerHtmlFooterLinkUrl, setCampaignComposerHtmlFooterLinkUrl] = useState<string | null>(null);
-  const [campaignComposerCategory, setCampaignComposerCategory] = useState("");
-  const [campaignComposerListId, setCampaignComposerListId] = useState("");
-  const [campaignComposerRecipients, setCampaignComposerRecipients] = useState<string[]>([]);
-  const [campaignComposerSmtpId, setCampaignComposerSmtpId] = useState("");
-  const [campaignComposerUsingSnapshot, setCampaignComposerUsingSnapshot] = useState(false);
+  const [previewCount, setPreviewCount] = useState<number | null>(() =>
+    restoredValue(initialUiState, "previewCount", isNumber) ?? null,
+  );
+  const recipientPreviewRequestRef = useRef(0);
+  const [modalOpen, setModalOpen] = useState(() =>
+    restoredValue(initialUiState, "modalOpen", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [campaignComposerOpen, setCampaignComposerOpen] = useState(() =>
+    restoredValue(initialUiState, "campaignComposerOpen", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [editingCampaignId, setEditingCampaignId] = useState<string | null>(() =>
+    restoredValue(initialUiState, "editingCampaignId", isNullableString) ?? null,
+  );
+  const [campaignComposerResend, setCampaignComposerResend] = useState(() =>
+    restoredValue(initialUiState, "campaignComposerResend", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
+  const [campaignComposerSubject, setCampaignComposerSubject] = useState(() => restoredValue(initialUiState, "campaignComposerSubject", isString) ?? "");
+  const [campaignComposerBody, setCampaignComposerBody] = useState(() => restoredValue(initialUiState, "campaignComposerBody", isString) ?? "");
+  const [campaignComposerFormat, setCampaignComposerFormat] = useState<"text" | "html">(() =>
+    restoredValue(initialUiState, "campaignComposerFormat", isMessageFormat) ?? "text",
+  );
+  const [campaignComposerHtmlStyleId, setCampaignComposerHtmlStyleId] = useState<HtmlEmailStyleId | null>(() =>
+    restoredValue(initialUiState, "campaignComposerHtmlStyleId", isHtmlEmailStyleId) ?? null,
+  );
+  const [campaignComposerHtmlSourceText, setCampaignComposerHtmlSourceText] = useState(() => restoredValue(initialUiState, "campaignComposerHtmlSourceText", isString) ?? "");
+  const [campaignComposerHtmlLogoUrl, setCampaignComposerHtmlLogoUrl] = useState(() => restoredValue(initialUiState, "campaignComposerHtmlLogoUrl", isString) ?? "");
+  const [campaignComposerHtmlSocialLinks, setCampaignComposerHtmlSocialLinks] = useState<HtmlSocialLinks>(() =>
+    restoredValue(initialUiState, "campaignComposerHtmlSocialLinks", isHtmlSocialLinks) ?? {},
+  );
+  const [campaignComposerHtmlSignatureText, setCampaignComposerHtmlSignatureText] = useState(() => restoredValue(initialUiState, "campaignComposerHtmlSignatureText", isString) ?? "");
+  const [campaignComposerHtmlFooterLinkLabel, setCampaignComposerHtmlFooterLinkLabel] = useState<string | null>(() =>
+    restoredValue(initialUiState, "campaignComposerHtmlFooterLinkLabel", isNullableString) ?? null,
+  );
+  const [campaignComposerHtmlFooterLinkUrl, setCampaignComposerHtmlFooterLinkUrl] = useState<string | null>(() =>
+    restoredValue(initialUiState, "campaignComposerHtmlFooterLinkUrl", isNullableString) ?? null,
+  );
+  const [campaignComposerCategory, setCampaignComposerCategory] = useState(() => restoredValue(initialUiState, "campaignComposerCategory", isString) ?? "");
+  const [campaignComposerListId, setCampaignComposerListId] = useState(() => restoredValue(initialUiState, "campaignComposerListId", isString) ?? "");
+  const [campaignComposerRecipients, setCampaignComposerRecipients] = useState<string[]>(() =>
+    restoredValue(initialUiState, "campaignComposerRecipients", isStringArray) ?? [],
+  );
+  const [campaignComposerSmtpId, setCampaignComposerSmtpId] = useState(() => restoredValue(initialUiState, "campaignComposerSmtpId", isString) ?? "");
+  const [campaignComposerUsingSnapshot, setCampaignComposerUsingSnapshot] = useState(() =>
+    restoredValue(initialUiState, "campaignComposerUsingSnapshot", (value): value is boolean => typeof value === "boolean") ?? false,
+  );
   const [campaignComposerPreviewed, setCampaignComposerPreviewed] = useState(false);
   const [deleteConfirmCampaignId, setDeleteConfirmCampaignId] = useState<string | null>(null);
   const [loading, setLoading] = useState(!initialCache);
   const [cacheReady, setCacheReady] = useState(Boolean(initialCache));
   const [busy, setBusy] = useState(false);
-  const [processingQueue, setProcessingQueue] = useState(false);
   const [purgingBounces, setPurgingBounces] = useState(false);
   const [failureDeleteConfirmation, setFailureDeleteConfirmation] = useState<"all-bounced" | "all-soft" | null>(null);
   const [resumingFailures, setResumingFailures] = useState(false);
   const [syncingReplies, setSyncingReplies] = useState(false);
-  const [feedback, setFeedback] = useState<{ success: boolean; message: string } | null>(null);
+  const [feedback, setFeedback] = useState<{ success: boolean; message: string } | null>(() => {
+    const action = restoredValue(initialUiState, "pendingAction", isPersistedAction);
+    const actionLabel = action?.kind.includes("schedule") || action?.kind === "schedule"
+      ? "A scheduled send"
+      : action?.kind === "send" || action?.kind === "campaign_send"
+        ? "A send"
+        : action?.kind === "reply"
+          ? "A reply"
+          : action?.kind === "sync"
+            ? "An inbox sync"
+            : action?.kind === "save_draft" ? "A draft save" : null;
+    const attachments = restoredValue(initialUiState, "replyAttachmentNames", isStringArray) ?? [];
+    const notices = [
+      actionLabel ? `${actionLabel} was in progress when this page was refreshed. It was not restarted; check the thread or campaign queue before retrying.` : "",
+      attachments.length ? `Reply text was restored, but reattach these files before sending: ${attachments.join(", ")}.` : "",
+    ].filter(Boolean);
+    return notices.length ? { success: false, message: notices.join(" ") } : null;
+  });
   const [mailboxNotice, setMailboxNotice] = useState<{ success: boolean; message: string } | null>(null);
   const syncInProgressRef = useRef(false);
   const queueWorkerRef = useRef(false);
@@ -1286,6 +1641,221 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   const lastBackgroundSyncErrorRef = useRef("");
   const handledBatchId = useRef<string | null>(null);
   const handledReminderId = useRef<string | null>(null);
+  const restoreEditingIdRef = useRef<string | null>(
+    restoredValue(initialUiState, "editorOpen", (value): value is boolean => typeof value === "boolean") === true
+      ? restoredValue(initialUiState, "editingId", isString) ?? null
+      : null,
+  );
+  const restoreSmtpSelectionRef = useRef(initialUiState?.modalOpen === true);
+  const [pendingAction, setPendingAction] = useState<PersistedAction | null>(null);
+  const persistenceWarningShownRef = useRef(false);
+  const persistedUiState = useMemo(() => ({
+    version: MESSAGE_UI_STATE_VERSION,
+    userId: session?.user.id ?? "",
+    section,
+    selectedThreadId,
+    replyMessageId: threads.find((thread) => thread.id === selectedThreadId)?.provider_message_id ?? null,
+    selectedCampaignId,
+    selectedMailboxMessageId,
+    conversationView,
+    selectedMailboxFolder,
+    mobileMessageMenuOpen,
+    deliveryLogOpen,
+    replyComposerOpen,
+    replyDraft,
+    replyDraftHtml,
+    replyTemplateId,
+    replyAttachmentNames: replyAttachments.map((attachment) => attachment.name),
+    threadSearch,
+    campaignSearch,
+    campaignStatusFilter,
+    contentSearch,
+    contentCategoryFilter,
+    messageId,
+    editingId: editing?.id ?? null,
+    editorOpen,
+    contentKind,
+    category,
+    tagInput,
+    htmlPreviewMode,
+    htmlGeneratorSource,
+    htmlStyleId,
+    htmlSourceText,
+    htmlLogoUrl,
+    htmlSocialLinks,
+    htmlSignatureText,
+    htmlFooterLinkEnabled,
+    htmlFooterLinkLabel,
+    htmlFooterLinkUrl,
+    subject,
+    body,
+    format,
+    audience,
+    listId,
+    batchRecipients,
+    batchRecipientListId,
+    batchSourceRunId,
+    batchRecipientMode,
+    batchLabel,
+    batchSaveOpen,
+    batchListTarget,
+    newBatchListName,
+    isReminder,
+    sendTiming,
+    scheduledAt,
+    reminderRecipients,
+    reminderLabel,
+    reminderSubject,
+    reminderBody,
+    reminderFormat,
+    reminderCampaignId,
+    reminderCampaignTotal,
+    reminderRepliedExcluded,
+    reminderSourceId,
+    reminderSaveAs,
+    selectedReminderId,
+    previewCount,
+    modalOpen,
+    smtpConfigId: config?.id ?? null,
+    campaignComposerOpen,
+    editingCampaignId,
+    campaignComposerResend,
+    campaignComposerSubject,
+    campaignComposerBody,
+    campaignComposerFormat,
+    campaignComposerHtmlStyleId,
+    campaignComposerHtmlSourceText,
+    campaignComposerHtmlLogoUrl,
+    campaignComposerHtmlSocialLinks,
+    campaignComposerHtmlSignatureText,
+    campaignComposerHtmlFooterLinkLabel,
+    campaignComposerHtmlFooterLinkUrl,
+    campaignComposerCategory,
+    campaignComposerListId,
+    campaignComposerRecipients,
+    campaignComposerSmtpId,
+    campaignComposerUsingSnapshot,
+    pendingAction,
+  }), [
+    audience,
+    batchLabel,
+    batchListTarget,
+    batchRecipientListId,
+    batchRecipientMode,
+    batchRecipients,
+    batchSaveOpen,
+    batchSourceRunId,
+    body,
+    campaignComposerBody,
+    campaignComposerCategory,
+    campaignComposerFormat,
+    campaignComposerHtmlFooterLinkLabel,
+    campaignComposerHtmlFooterLinkUrl,
+    campaignComposerHtmlLogoUrl,
+    campaignComposerHtmlSignatureText,
+    campaignComposerHtmlSocialLinks,
+    campaignComposerHtmlSourceText,
+    campaignComposerHtmlStyleId,
+    campaignComposerListId,
+    campaignComposerOpen,
+    campaignComposerRecipients,
+    campaignComposerResend,
+    campaignComposerSmtpId,
+    campaignComposerSubject,
+    campaignComposerUsingSnapshot,
+    campaignSearch,
+    campaignStatusFilter,
+    category,
+    config?.id,
+    contentCategoryFilter,
+    contentKind,
+    contentSearch,
+    conversationView,
+    deliveryLogOpen,
+    editing?.id,
+    editingCampaignId,
+    editorOpen,
+    format,
+    htmlFooterLinkEnabled,
+    htmlFooterLinkLabel,
+    htmlFooterLinkUrl,
+    htmlGeneratorSource,
+    htmlLogoUrl,
+    htmlSignatureText,
+    htmlSocialLinks,
+    htmlSourceText,
+    htmlStyleId,
+    htmlPreviewMode,
+    isReminder,
+    listId,
+    messageId,
+    mobileMessageMenuOpen,
+    modalOpen,
+    newBatchListName,
+    pendingAction,
+    previewCount,
+    reminderBody,
+    reminderCampaignId,
+    reminderCampaignTotal,
+    reminderFormat,
+    reminderLabel,
+    reminderRecipients,
+    reminderRepliedExcluded,
+    reminderSaveAs,
+    reminderSourceId,
+    reminderSubject,
+    replyAttachments,
+    replyComposerOpen,
+    replyDraft,
+    replyDraftHtml,
+    replyTemplateId,
+    scheduledAt,
+    section,
+    selectedCampaignId,
+    selectedMailboxFolder,
+    selectedMailboxMessageId,
+    selectedReminderId,
+    selectedThreadId,
+    sendTiming,
+    session?.user.id,
+    subject,
+    tagInput,
+    threads,
+    threadSearch,
+  ]);
+  const persistedUiStateRef = useRef(persistedUiState);
+  persistedUiStateRef.current = persistedUiState;
+
+  const writePersistedUiState = useCallback((state: Record<string, unknown>) => {
+    if (!session?.user.id) return;
+    try {
+      sessionStorage.setItem(messageUiStateKey(session.user.id), JSON.stringify(state));
+    } catch (error) {
+      console.warn("Could not persist the message composer state.", error);
+      if (!persistenceWarningShownRef.current) {
+        persistenceWarningShownRef.current = true;
+        setFeedback({
+          success: false,
+          message: error instanceof Error
+            ? `This browser could not save the current message draft for reload recovery: ${error.message}`
+            : "This browser could not save the current message draft for reload recovery.",
+        });
+      }
+    }
+  }, [session?.user.id]);
+
+  const markPendingAction = useCallback((kind: PersistedActionKind) => {
+    const action = { kind, startedAt: new Date().toISOString() };
+    writePersistedUiState({ ...persistedUiStateRef.current, pendingAction: action });
+    setPendingAction(action);
+  }, [writePersistedUiState]);
+
+  const clearPendingAction = useCallback(() => setPendingAction(null), []);
+
+  useEffect(() => {
+    if (!session?.user.id) return;
+    writePersistedUiState(persistedUiState);
+  }, [persistedUiState, session?.user.id, writePersistedUiState]);
 
   useEffect(() => {
     const timer = window.setInterval(() => setClockNow(Date.now()), 1000);
@@ -1293,8 +1863,51 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   }, []);
 
   useEffect(() => {
+    const editingId = restoreEditingIdRef.current;
+    if (!editingId || loading) return;
+    restoreEditingIdRef.current = null;
+    const savedMessage = messages.find((message) => message.id === editingId);
+    if (savedMessage) {
+      setEditing(savedMessage);
+    } else {
+      setEditorOpen(false);
+      setFeedback({
+        success: false,
+        message: "The saved content being edited could not be restored. It may have been deleted; reopen a saved item before editing.",
+      });
+    }
+  }, [loading, messages]);
+
+  useEffect(() => {
+    if (!restoreSmtpSelectionRef.current || loading) return;
+    restoreSmtpSelectionRef.current = false;
+    const account = smtpAccounts.find((item) => item.id === restoredSmtpConfigId && item.is_active);
+    setConfig(account ? { id: account.id, from_email: account.from_email, imap_host: account.imap_host } : null);
+  }, [loading, restoredSmtpConfigId, smtpAccounts]);
+
+  useEffect(() => {
+    const listIds = listIdsKey ? listIdsKey.split("|") : [];
+    if (listIds.length === 0) {
+      setListContactCounts({});
+      return;
+    }
+    let active = true;
+    void loadEmailListContactCounts(listIds).then((counts) => {
+      if (active) setListContactCounts(counts);
+    }).catch((countError: unknown) => {
+      if (active) setFeedback({
+        success: false,
+        message: countError instanceof Error ? countError.message : "Could not load saved-list contact counts.",
+      });
+    });
+    return () => { active = false; };
+  }, [listIdsKey]);
+
+  useEffect(() => {
     const openReplyInbox = () => {
       setSection("replyInbox");
+      setThreadSearch("");
+      setReplyInboxPageIndex(0);
       setSelectedThreadId(null);
       setSelectedCampaignId(null);
       setSelectedMailboxMessageId(null);
@@ -1415,6 +2028,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     }
     const replyCounts: Record<string, number> = {};
     const unreadCounts: Record<string, number> = {};
+    const latestReplySnippets: Record<string, string> = {};
+    const latestReplyDirections: Record<string, "inbound" | "outbound"> = {};
     let replyCountLoadFailed = false;
     for (let offset = 0; offset < threadIds.length; offset += 200) {
       threadIds.slice(offset, offset + 200).forEach((threadId) => {
@@ -1423,9 +2038,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       });
       for (let replyOffset = 0; ; replyOffset += 1000) {
         const { data: replyRows, error: replyCountError } = await supabase.from("email_message_replies")
-          .select("thread_id,read_at")
+          .select("thread_id,read_at,body_text,direction,created_at")
           .in("thread_id", threadIds.slice(offset, offset + 200))
-          .eq("direction", "inbound")
           .order("created_at", { ascending: true })
           .order("id", { ascending: true })
           .range(replyOffset, replyOffset + 999);
@@ -1435,8 +2049,15 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
           break;
         }
         (replyRows ?? []).forEach((reply) => {
-          replyCounts[reply.thread_id] = (replyCounts[reply.thread_id] ?? 0) + 1;
-          if (!reply.read_at) unreadCounts[reply.thread_id] = (unreadCounts[reply.thread_id] ?? 0) + 1;
+          if (reply.direction === "inbound") {
+            replyCounts[reply.thread_id] = (replyCounts[reply.thread_id] ?? 0) + 1;
+            if (!reply.read_at) unreadCounts[reply.thread_id] = (unreadCounts[reply.thread_id] ?? 0) + 1;
+          }
+          if (reply.direction === "inbound" || reply.direction === "outbound") {
+            latestReplyDirections[reply.thread_id] = reply.direction;
+          }
+          const snippet = (reply.body_text ?? "").trim();
+          if (snippet) latestReplySnippets[reply.thread_id] = snippet;
         });
         if ((replyRows ?? []).length < 1000) break;
       }
@@ -1447,6 +2068,10 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       else setCampaignReplyCounts((current) => ({ ...current, ...replyCounts }));
       if (refreshCampaignHistory) setUnreadReplyCounts(unreadCounts);
       else setUnreadReplyCounts((current) => ({ ...current, ...unreadCounts }));
+      if (refreshCampaignHistory) setLatestReplySnippets(latestReplySnippets);
+      else setLatestReplySnippets((current) => ({ ...current, ...latestReplySnippets }));
+      if (refreshCampaignHistory) setLatestReplyDirections(latestReplyDirections);
+      else setLatestReplyDirections((current) => ({ ...current, ...latestReplyDirections }));
     }
     const mailboxRows = await Promise.all(((mailboxMessageResult.data as ImapMessage[] | null) ?? []).map(async (message) => {
       try {
@@ -1500,7 +2125,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     }
     const rateResult = smtpRows.length
       ? await supabase.from("smtp_provider_rate_state")
-        .select("smtp_config_id,messages_per_minute,attempts_this_minute,paused_until,hourly_attempts,hourly_window_started_at,pause_reason,connection_failure_count,send_lock_until,adaptive_hourly_limit,health_score,last_adjustment,quarantined_until")
+        .select("smtp_config_id,messages_per_minute,attempts_this_minute,paused_until,hourly_attempts,hourly_window_started_at,pause_reason,connection_failure_count,send_lock_until,adaptive_hourly_limit,health_score,last_adjustment")
         .in("smtp_config_id", smtpRows.map((row) => row.id))
       : null;
     if (rateResult?.error) {
@@ -1525,7 +2150,6 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         send_lock_until: state?.send_lock_until ?? null,
         last_adjustment: state?.last_adjustment ?? "held",
         health_score: state?.health_score ?? 100,
-        quarantined_until: state?.quarantined_until ?? null,
       };
     });
     setProviderThrottles(nextProviderThrottles);
@@ -1536,6 +2160,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       item.host === smtpRows[index]?.host &&
       item.from_email === smtpRows[index]?.from_email &&
       item.imap_host === smtpRows[index]?.imap_host &&
+      item.inbound_webhook_enabled === smtpRows[index]?.inbound_webhook_enabled &&
       item.baseline_hourly_limit === smtpRows[index]?.baseline_hourly_limit &&
       item.hourly_limit === smtpRows[index]?.hourly_limit &&
       item.is_active === smtpRows[index]?.is_active
@@ -1890,12 +2515,60 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     };
   }, [initialCache, loadData, loadThreadReplies, selectedThreadId]);
 
+  useEffect(() => {
+    if (!session?.user.id) return;
+    let refreshTimer: number | null = null;
+    const scheduleRefresh = () => {
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      refreshTimer = window.setTimeout(() => {
+        refreshTimer = null;
+        void loadData(false, false);
+        if (selectedThreadId) void loadThreadReplies(selectedThreadId);
+      }, 250);
+    };
+    const channel = supabase.channel(`reply-inbox:${session.user.id}`)
+      .on("postgres_changes", {
+        event: "INSERT",
+        schema: "public",
+        table: "email_message_replies",
+        filter: `user_id=eq.${session.user.id}`,
+      }, (payload) => {
+        const insertedReply = payload.new as { direction?: unknown };
+        if (insertedReply.direction === "inbound") scheduleRefresh();
+      })
+      .on("postgres_changes", {
+        event: "UPDATE",
+        schema: "public",
+        table: "email_message_threads",
+        filter: `user_id=eq.${session.user.id}`,
+      }, (payload) => {
+        const updatedThread = payload.new as { status?: unknown };
+        if (updatedThread.status === "replied") scheduleRefresh();
+      })
+      .subscribe((status) => {
+        if (status === "SUBSCRIBED") {
+          setMailboxNotice((current) => current?.message.startsWith("Real-time reply updates are unavailable") ? null : current);
+        } else if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          setMailboxNotice({
+            success: false,
+            message: "Real-time reply updates are unavailable; periodic inbox refresh will continue.",
+          });
+        }
+      });
+    return () => {
+      if (refreshTimer !== null) window.clearTimeout(refreshTimer);
+      void supabase.removeChannel(channel);
+    };
+  }, [loadData, loadThreadReplies, selectedThreadId, session?.user.id]);
+
   const selectThread = useCallback((threadId: string) => {
+    suppressDesktopThreadAutoSelectRef.current = false;
     if (selectedThreadId === threadId) return;
     replyAttachments.forEach((attachment) => {
       if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
     });
     setSelectedThreadId(threadId);
+    setReplyComposerOpen(false);
     setThreadReplies([]);
     setThreadEvents([]);
     setReplyDraft("");
@@ -1905,8 +2578,11 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setReplyAttachments([]);
     setReplyTemplateId("");
     setDeliveryLogOpen(false);
-    void loadThreadReplies(threadId);
-  }, [loadThreadReplies, replyAttachments, selectedThreadId]);
+  }, [replyAttachments, selectedThreadId]);
+
+  useEffect(() => {
+    if (selectedThreadId) void loadThreadReplies(selectedThreadId);
+  }, [loadThreadReplies, selectedThreadId]);
 
   useEffect(() => {
     const mediaQuery = window.matchMedia("(max-width: 1023px)");
@@ -1917,6 +2593,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   }, []);
 
   useEffect(() => {
+    if (loading) return;
     let campaignId = selectedCampaignId;
     if (campaignId && !campaigns.some((campaign) => campaign.id === campaignId)) {
       campaignId = null;
@@ -1932,15 +2609,17 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       .filter((thread) => thread.campaign_queue_id === campaignId && !deletedThreadIds.has(thread.id))
       .sort((left, right) => right.last_activity_at.localeCompare(left.last_activity_at));
     if (!isMobileViewport && campaignThreadList.length && !campaignThreadList.some((thread) => thread.id === selectedThreadId)) {
-      selectThread(campaignThreadList[0].id);
-      return;
+      if (!suppressDesktopThreadAutoSelectRef.current) {
+        selectThread(campaignThreadList[0].id);
+        return;
+      }
     }
     if (!campaignThreadList.length && selectedThreadId && threads.some((thread) => thread.id === selectedThreadId)) {
       setSelectedThreadId(null);
       setThreadReplies([]);
       setThreadEvents([]);
     }
-  }, [campaigns, conversationView, deletedThreadIds, isMobileViewport, section, selectThread, selectedCampaignId, selectedThreadId, threads]);
+  }, [campaigns, conversationView, deletedThreadIds, isMobileViewport, loading, section, selectThread, selectedCampaignId, selectedThreadId, threads]);
 
   const copyMessageId = async (messageId: string) => {
     try {
@@ -2013,18 +2692,16 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     branding: HtmlEmailBranding = {},
   ) => {
     if (generatingReplyPreview) return;
-    const editor = replyEditorRef.current;
-    const bodyText = (editor ? editor.innerText : replyDraft).trim();
-    const draftHtml = editor ? sanitizeReplyComposerHtml(editor.innerHTML) : replyDraftHtml;
-    if (!bodyText && !/<img\b/i.test(draftHtml)) {
-      setReplyPreviewError("Write a reply before generating its HTML preview.");
-      return;
-    }
-
     setReplyPreviewError("");
     setGeneratingReplyPreview(true);
-    await new Promise<void>((resolve) => window.setTimeout(resolve, 0));
     try {
+      const editor = replyEditorRef.current;
+      const bodyText = (editor ? editor.innerText : replyDraft).trim();
+      const draftHtml = editor ? sanitizeReplyComposerHtml(editor.innerHTML) : replyDraftHtml;
+      if (!bodyText && !/<img\b/i.test(draftHtml)) {
+        setReplyPreviewError("Write a reply before generating its HTML preview.");
+        return;
+      }
       if (editor) {
         setReplyDraft(bodyText);
         setReplyDraftHtml(draftHtml);
@@ -2049,6 +2726,15 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             headerTitle: branding.headerTitle ?? thread.subject,
           })
         : "");
+      if (hasHtmlOutbound && !originalTemplateReply) {
+        setReplyPreviewError(!originalHtml
+          ? "The original outbound HTML could not be loaded for this thread."
+          : "The saved HTML template could not be safely updated with this reply.");
+        return;
+      }
+      const inlineImages = replyAttachments
+        .filter((attachment) => attachment.inline)
+        .map(({ id, contentType, base64 }) => ({ id, contentType, base64 }));
       const subject = /^re\s*:/i.test(thread.subject) ? thread.subject : `Re: ${thread.subject}`;
       setReplyPreview({
         previewKey: ++replyPreviewSequenceRef.current,
@@ -2059,12 +2745,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         bodyText,
         html,
         styleId: originalTemplateReply ? styleId : hasHtmlOutbound ? styleId : effectiveStyleId,
+        inlineImages,
       });
-      setReplyPreviewError(!originalHtml && hasHtmlOutbound
-        ? "The original outbound HTML could not be loaded for this thread."
-        : originalHtml && !originalTemplateReply
-          ? "The saved HTML template could not be compiled for preview."
-          : "");
       if (originalTemplateReply && originalTemplateReply.templateWithReplySlot !== originalHtml && session?.user.id) {
         setThreads((current) => current.map((item) => item.id === thread.id
           ? { ...item, original_html_template: originalTemplateReply.templateWithReplySlot }
@@ -2100,6 +2782,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     if (!session || !targetThreadId || (!bodyText && !replyAttachments.length)) return;
     if (preview && preview.threadId !== selectedThreadId) return;
     setSendingReply(true);
+    markPendingAction("reply");
     if (preview) setReplyPreviewError("");
     try {
       const sourceThread = threads.find((thread) => thread.id === targetThreadId);
@@ -2109,8 +2792,13 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       const inheritedStyle = sourceThread ? inheritedHtmlStyleId(sourceThread, sourceMessage) : null;
       const sourceText = sourceThread?.html_source_text ?? sourceMessage?.html_source_text;
       const originalHtml = sourceThread ? resolveOriginalHtmlTemplate(sourceThread, sourceMessage) : null;
-      const replyMarkup = replyBodyMarkup(replyDraftHtml, replyDraft.trim(), inheritedStyle ? HTML_CTA_THEMES[inheritedStyle] : undefined);
-      const compiledOriginalReply = compileReplyWithOriginalTemplate(originalHtml, sourceText, replyMarkup);
+      const compiledOriginalReply = preview
+        ? null
+        : compileReplyWithOriginalTemplate(
+            originalHtml,
+            sourceText,
+            replyBodyMarkup(replyDraftHtml, replyDraft.trim(), inheritedStyle ? HTML_CTA_THEMES[inheritedStyle] : undefined),
+          );
       const hasHtmlOutbound = Boolean(sourceThread && (
         sourceThread.format === "html" || sourceMessage?.format === "html" || originalHtml
       ));
@@ -2162,7 +2850,22 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       await loadThreadReplies(targetThreadId);
     } finally {
       setSendingReply(false);
+      clearPendingAction();
     }
+  };
+
+  const discardReplyDraft = () => {
+    replyAttachments.forEach((attachment) => {
+      if (attachment.previewUrl) URL.revokeObjectURL(attachment.previewUrl);
+    });
+    setReplyDraft("");
+    setReplyDraftHtml("");
+    setReplyAttachments([]);
+    setReplyPreview(null);
+    setReplyPreviewError("");
+    setReplyTemplateId("");
+    setReplyComposerOpen(false);
+    if (feedback?.message.includes("reattach these files")) setFeedback(null);
   };
 
   const retryFailedReply = async (reply: EmailMessageReply) => {
@@ -2214,7 +2917,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   useEffect(() => {
     const editor = replyEditorRef.current;
     if (editor && editor.innerHTML !== replyDraftHtml) editor.innerHTML = replyDraftHtml;
-  }, [replyDraftHtml]);
+  }, [replyComposerOpen, replyDraftHtml]);
 
   const applyReplyFormat = (command: string, value?: string) => {
     replyEditorRef.current?.focus();
@@ -2270,6 +2973,13 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     }
     if (additions.length) {
       setReplyAttachments((current) => [...current, ...additions]);
+      if (feedback?.message.includes("reattach these files")) setFeedback(null);
+      const inlineImages = additions.filter((attachment) => attachment.inline);
+      if (inlineImages.length) {
+        appendReplyHtml(inlineImages.map((attachment) =>
+          `<p><img src="cid:${attachment.id}" alt="${escapeHtml(attachment.name)}" style="max-width:100%;height:auto"></p>`
+        ).join(""));
+      }
     }
     if (errors.length) setFeedback({ success: false, message: `${additions.length ? `${additions.length} attachment(s) added. ` : ""}${errors.join("; ")}` });
     else if (additions.length) setFeedback({ success: true, message: `${additions.length} attachment${additions.length === 1 ? "" : "s"} added.` });
@@ -2314,6 +3024,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setFeedback(null);
     try {
       let linkCacheWarning = "";
+      let listCountWarning = "";
       let targetListId = batchListTarget;
       let targetList = lists.find((item) => item.id === targetListId);
       if (batchListTarget === "__new__") {
@@ -2365,6 +3076,14 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         );
         if (error) throw new Error(`Contacts were saved, but could not be added to the list: ${error.message}`);
       }
+      try {
+        const counts = await loadEmailListContactCounts([targetListId]);
+        setListContactCounts((current) => ({ ...current, ...counts }));
+      } catch (countError) {
+        listCountWarning = countError instanceof Error
+          ? ` The contacts were saved, but the list count could not be refreshed: ${countError.message}`
+          : " The contacts were saved, but the list count could not be refreshed.";
+      }
 
       const sourceRunId = batchSourceRunId ?? initialBatch?.runId ?? "";
       if (sourceRunId) {
@@ -2390,8 +3109,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       setPreviewCount(emails.length);
       setModalOpen(true);
       setFeedback({
-        success: !linkCacheWarning,
-        message: `Saved ${emails.length.toLocaleString()} email addresses to ${targetList.name}.${linkCacheWarning}`,
+        success: !linkCacheWarning && !listCountWarning,
+        message: `Saved ${emails.length.toLocaleString()} email addresses to ${targetList.name}.${linkCacheWarning}${listCountWarning}`,
       });
     } catch (error) {
       setFeedback({ success: false, message: error instanceof Error ? error.message : "Could not save this batch to a contact list." });
@@ -2975,19 +3694,21 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setSection("templates");
   };
 
-  const getRecipients = async () => {
+  const getRecipients = async (selection: { audience?: Audience; listId?: string } = {}) => {
     const pageSize = 1000;
     const rows: Array<{ email: string }> = [];
-    if (audience === "reminder") {
+    const selectedAudience = selection.audience ?? audience;
+    const selectedListId = selection.listId ?? listId;
+    if (selectedAudience === "reminder") {
       rows.push(...(await fetchReminderRecipients(reminderRecipients)).map((email) => ({ email })));
-    } else if (audience === "batch") {
+    } else if (selectedAudience === "batch") {
       return fetchBatchRecipients(batchRecipients, batchRecipientMode === "verified");
-    } else if (audience === "list" || audience === "all_lists") {
-      if (audience === "list" && !listId) throw new Error("Choose a saved list.");
+    } else if (selectedAudience === "list" || selectedAudience === "all_lists") {
+      if (selectedAudience === "list" && !selectedListId) throw new Error("Choose a saved list.");
       const contactIds: string[] = [];
       for (let offset = 0; ; offset += pageSize) {
         let query = supabase.from("email_list_contacts").select("contact_id");
-        if (audience === "list") query = query.eq("list_id", listId);
+        if (selectedAudience === "list") query = query.eq("list_id", selectedListId);
         const { data, error } = await query.order("contact_id").range(offset, offset + pageSize - 1);
         if (error) throw error;
         const batch = data ?? [];
@@ -2999,16 +3720,15 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
           .select("id,email")
           .in("id", contactIds.slice(offset, offset + 200))
           .is("suppressed_at", null);
-        if (!isReminder) query = query.is("last_sent_at", null);
-        else query = query.is("replied_at", null);
+        if (isReminder) query = query.is("replied_at", null);
         const { data, error } = await query;
         if (error) throw error;
         rows.push(...(data ?? []));
       }
     } else {
       for (let offset = 0; ; offset += pageSize) {
-        let query = supabase.from("email_contacts").select("email").is("last_sent_at", null).is("suppressed_at", null);
-        if (audience === "today") {
+        let query = supabase.from("email_contacts").select("email").is("suppressed_at", null);
+        if (selectedAudience === "today") {
           const start = new Date();
           start.setHours(0, 0, 0, 0);
           query = query.gte("last_seen_at", start.toISOString()).lte("last_seen_at", new Date().toISOString());
@@ -3034,19 +3754,29 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     return [...new Set(rows.map((row) => row.email))].filter((email) => !queuedEmails.has(email.toLowerCase()));
   };
 
-  const previewRecipients = async () => {
+  const previewRecipients = async (selectedAudience: Audience = audience, selectedListId = listId) => {
+    const requestId = ++recipientPreviewRequestRef.current;
     setBusy(true);
     setFeedback(null);
+    setPreviewCount(null);
     try {
-      const recipients = await getRecipients();
-      setPreviewCount(recipients.length);
+      const recipients = await getRecipients({ audience: selectedAudience, listId: selectedListId });
+      if (requestId === recipientPreviewRequestRef.current) setPreviewCount(recipients.length);
     } catch (error) {
-      setFeedback({ success: false, message: error instanceof Error ? error.message : "Could not load contacts." });
+      if (requestId === recipientPreviewRequestRef.current) {
+        setFeedback({ success: false, message: error instanceof Error ? error.message : "Could not load contacts." });
+      }
+    } finally {
+      if (requestId === recipientPreviewRequestRef.current) setBusy(false);
     }
-    setBusy(false);
   };
 
   const openDispatch = (id?: string) => {
+    const enabledAccounts = smtpAccounts.filter((account) => account.is_active);
+    setConfig((current) => {
+      const selected = enabledAccounts.find((account) => account.id === current?.id) ?? enabledAccounts[0];
+      return selected ? { id: selected.id, from_email: selected.from_email, imap_host: selected.imap_host } : null;
+    });
     setIsReminder(false);
     setReminderCampaignId(null);
     setSelectedReminderId("");
@@ -3062,6 +3792,36 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setPreviewCount(null);
     setFeedback(null);
     setModalOpen(true);
+  };
+
+  const resetDispatchDraft = () => {
+    setModalOpen(false);
+    setIsReminder(false);
+    setReminderCampaignId(null);
+    setSelectedReminderId("");
+    setReminderRecipients([]);
+    setReminderLabel("");
+    setReminderSubject("");
+    setReminderBody("");
+    setReminderFormat("text");
+    setReminderCampaignTotal(0);
+    setReminderRepliedExcluded(0);
+    setReminderSourceId("");
+    setReminderSaveAs("none");
+    setMessageId("");
+    setAudience("all");
+    setListId("");
+    setBatchRecipients([]);
+    setBatchRecipientListId("");
+    setBatchSourceRunId(null);
+    setBatchRecipientMode("scraped");
+    setBatchLabel("");
+    setBatchSaveOpen(false);
+    setBatchListTarget("");
+    setNewBatchListName("");
+    setSendTiming("now");
+    setScheduledAt(localDateTimeValue(new Date(Date.now() + 5 * 60_000)));
+    setPreviewCount(null);
   };
 
   const openCampaignComposer = (campaign?: CampaignQueueItem, resend = false) => {
@@ -3084,11 +3844,33 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     setCampaignComposerListId("");
     setCampaignComposerRecipients(campaign?.recipients ?? []);
     setCampaignComposerUsingSnapshot(Boolean(campaign));
-    setCampaignComposerSmtpId(campaign?.smtp_config_id ?? smtpAccounts.find((account) => account.is_active)?.id ?? smtpAccounts[0]?.id ?? "");
+    setCampaignComposerSmtpId(campaign?.smtp_config_id ?? smtpAccounts.find((account) => account.is_active)?.id ?? "");
     setCampaignComposerPreviewed(false);
     setSendTiming("now");
     setFeedback(null);
     setCampaignComposerOpen(true);
+  };
+
+  const resetCampaignComposerDraft = () => {
+    setCampaignComposerOpen(false);
+    setEditingCampaignId(null);
+    setCampaignComposerResend(false);
+    setCampaignComposerSubject("");
+    setCampaignComposerBody("");
+    setCampaignComposerFormat("text");
+    setCampaignComposerHtmlStyleId(null);
+    setCampaignComposerHtmlSourceText("");
+    setCampaignComposerHtmlLogoUrl("");
+    setCampaignComposerHtmlSocialLinks({});
+    setCampaignComposerHtmlSignatureText("");
+    setCampaignComposerHtmlFooterLinkLabel(null);
+    setCampaignComposerHtmlFooterLinkUrl(null);
+    setCampaignComposerCategory("");
+    setCampaignComposerListId("");
+    setCampaignComposerRecipients([]);
+    setCampaignComposerSmtpId("");
+    setCampaignComposerUsingSnapshot(false);
+    setCampaignComposerPreviewed(false);
   };
 
   const getCampaignComposerRecipients = async () => {
@@ -3123,8 +3905,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       const { data, error } = await supabase.from("email_contacts").select("email")
         .eq("user_id", session?.user.id ?? "")
         .in("id", contactIds.slice(offset, offset + 200))
-        .is("suppressed_at", null)
-        .is("last_sent_at", null);
+        .is("suppressed_at", null);
       if (error) throw error;
       recipients.push(...(data ?? []).map((contact) => contact.email));
     }
@@ -3170,12 +3951,13 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
   };
 
   const saveCampaignDraft = async () => {
-    if (!session?.user.id || !campaignComposerSmtpId) {
-      setFeedback({ success: false, message: "Choose an SMTP account before saving the campaign." });
+    if (!session?.user.id || !smtpAccounts.some((account) => account.id === campaignComposerSmtpId && account.is_active)) {
+      setFeedback({ success: false, message: "Choose an enabled SMTP account before saving the campaign." });
       return;
     }
     setBusy(true);
     setFeedback(null);
+    markPendingAction("save_draft");
     try {
       const recipients = await getCampaignComposerRecipients();
       if (!recipients.length) throw new Error("No eligible recipients match this campaign.");
@@ -3205,22 +3987,24 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         [messageId]: { kind: "template", category: campaignComposerCategory.trim() || "Uncategorized", tags: [] },
       }));
       await loadData();
-      setCampaignComposerOpen(false);
+      resetCampaignComposerDraft();
       setFeedback({ success: true, message: "Campaign saved to Draft in Conversations." });
     } catch (error) {
       setFeedback({ success: false, message: error instanceof Error ? error.message : "Could not save the campaign draft." });
     } finally {
       setBusy(false);
+      clearPendingAction();
     }
   };
 
   const launchCampaign = async () => {
-    if (!session?.access_token || !campaignComposerSmtpId) {
-      setFeedback({ success: false, message: "Choose an SMTP account before sending." });
+    if (!session?.access_token || !smtpAccounts.some((account) => account.id === campaignComposerSmtpId && account.is_active)) {
+      setFeedback({ success: false, message: "Choose an enabled SMTP account before sending." });
       return;
     }
     setBusy(true);
     setFeedback(null);
+    markPendingAction("campaign_send");
     try {
       const recipients = await getCampaignComposerRecipients();
       if (!recipients.length) throw new Error("No eligible recipients match this campaign.");
@@ -3248,11 +4032,12 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         setFeedback({ success: true, message: result.message });
       }
       await loadData();
-      setCampaignComposerOpen(false);
+      resetCampaignComposerDraft();
     } catch (error) {
       setFeedback({ success: false, message: error instanceof Error ? error.message : "Campaign dispatch failed." });
     } finally {
       setBusy(false);
+      clearPendingAction();
     }
   };
 
@@ -3571,6 +4356,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     }
     setBusy(true);
     setFeedback(null);
+    markPendingAction(sendTiming === "scheduled" ? "schedule" : "send");
     let temporaryReminderMessageId: string | null = null;
     try {
       let recipients = await getRecipients();
@@ -3630,6 +4416,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       } else {
         setFeedback({ success: true, message: result.message });
       }
+      resetDispatchDraft();
       await loadData();
     } catch (error) {
       if (temporaryReminderMessageId) {
@@ -3638,12 +4425,12 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       setFeedback({ success: false, message: error instanceof Error ? error.message : "Dispatch failed." });
     }
     setBusy(false);
+    clearPendingAction();
   };
 
   const processNextBatch = async () => {
     if (!session || queueWorkerRef.current) return;
     queueWorkerRef.current = true;
-    setProcessingQueue(true);
     try {
       const result = await processQueueBatch(session.access_token);
       setFeedback({ success: result.success, message: result.message });
@@ -3652,7 +4439,6 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       setFeedback({ success: false, message: error instanceof Error ? error.message : "Could not process the next SMTP queue item." });
     } finally {
       queueWorkerRef.current = false;
-      setProcessingQueue(false);
     }
   };
 
@@ -3676,7 +4462,6 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         return;
       }
       queueWorkerRef.current = true;
-      setProcessingQueue(true);
       let nextDelay = 15_000;
       try {
         const result = await processQueueBatch(session.access_token);
@@ -3691,7 +4476,6 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         setFeedback({ success: false, message: error instanceof Error ? error.message : "Automatic SMTP dispatch could not continue." });
       } finally {
         queueWorkerRef.current = false;
-        setProcessingQueue(false);
         if (!cancelled) timer = window.setTimeout(runQueue, nextDelay);
       }
     };
@@ -3709,6 +4493,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     if (!accounts.length) return true;
     syncInProgressRef.current = true;
     setSyncingReplies(true);
+    if (manual) markPendingAction("sync");
     if (manual) setMailboxNotice(null);
     let messagesChecked = 0;
     const failures: string[] = [];
@@ -3751,7 +4536,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       lastBackgroundSyncErrorRef.current = "";
       if (manual) setMailboxNotice({ success: true, message: `Inbox checked; ${messagesChecked.toLocaleString()} new messages processed.` });
       else setMailboxNotice((current) => current?.message.startsWith("Background inbox sync is retrying") ? null : current);
-      if (messagesChecked > 0) {
+      if (messagesChecked > 0 || manual) {
         await Promise.all([
           loadData(false),
           selectedThreadId ? loadThreadReplies(selectedThreadId) : Promise.resolve(),
@@ -3767,8 +4552,9 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     } finally {
       syncInProgressRef.current = false;
       setSyncingReplies(false);
+      if (manual) clearPendingAction();
     }
-  }, [loadData, loadThreadReplies, selectedThreadId, session?.user.id, smtpAccounts]);
+  }, [clearPendingAction, loadData, loadThreadReplies, markPendingAction, selectedThreadId, session?.user.id, smtpAccounts]);
 
   const syncRepliesNow = () => syncConfiguredAccounts(true);
   useEffect(() => {
@@ -3884,6 +4670,11 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     return folder.path;
   };
   const visibleFolders = [...new Map(mailboxFolders.map((folder) => [folder.path, folder])).values()];
+  const mobileMenuFolders = visibleFolders.filter((folder, index, folders) => {
+    const label = folderLabel(folder);
+    if (label === "Main Inbox") return false;
+    return label !== "Spam / Junk" || folders.findIndex((candidate) => folderLabel(candidate) === label) === index;
+  });
   const campaignThreads = threads.filter((thread) => !deletedThreadIds.has(thread.id));
   const selectedCampaign = campaigns.find((campaign) => campaign.id === selectedCampaignId) ?? null;
   const selectedCampaignThreads = selectedCampaign
@@ -3904,7 +4695,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     const query = campaignSearch.trim().toLowerCase();
     return !query || [message?.subject ?? "", campaign.status]
       .some((value) => value.toLowerCase().includes(query));
-  });
+  }).sort((left, right) => right.created_at.localeCompare(left.created_at));
   const campaignReplyCount = selectedCampaignThreads.reduce(
     (total, thread) => total + (campaignReplyCounts[thread.id] ?? 0),
     0,
@@ -3913,13 +4704,18 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     selectedMailboxFolder === "all" || message.folder_path === selectedMailboxFolder
   );
   const imapConfigured = smtpAccounts.some((account) => account.imap_host?.trim());
+  const activeSmtpAccountCount = smtpAccounts.filter((account) => account.is_active).length;
+  const activeAccountsWithoutReplyCollection = smtpAccounts.filter((account) =>
+    account.is_active && !account.imap_host?.trim() && !account.inbound_webhook_enabled
+  );
   const activeConversationThreads = campaignThreads
     .filter((thread) => ["sent", "delivered", "replied", "opened", "clicked"].includes(thread.status.toLowerCase()))
     .filter((thread) => {
       const query = threadSearch.trim().toLowerCase();
       return !query || [thread.subject, thread.recipient_email, thread.body]
         .some((value) => value.toLowerCase().includes(query));
-    });
+    })
+    .sort((left, right) => right.last_activity_at.localeCompare(left.last_activity_at));
   const replyInboxThreads = campaignThreads
     .filter((thread) => (campaignReplyCounts[thread.id] ?? 0) > 0)
     .filter((thread) => {
@@ -3929,7 +4725,28 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         .some((value) => value.toLowerCase().includes(query));
     })
     .sort((left, right) => right.last_activity_at.localeCompare(left.last_activity_at));
+  const replyInboxPage = paginateItems(replyInboxThreads, replyInboxPageIndex);
+  const visibleReplyInboxThreads = replyInboxPage.items;
+  const campaignPage = paginateItems(visibleCampaigns, campaignPageIndex);
+  const visibleCampaignPage = campaignPage.items;
+  const campaignThreadsPage = paginateItems(visibleCampaignThreads, campaignThreadsPageIndex);
+  const visibleCampaignThreadPage = campaignThreadsPage.items;
+  const activeConversationsPage = paginateItems(activeConversationThreads, activeConversationsPageIndex);
+  const visibleActiveConversationPage = activeConversationsPage.items;
+  useLayoutEffect(() => {
+    replyInboxListRef.current?.scrollTo({ top: 0, behavior: "auto" });
+    campaignsListRef.current?.scrollTo({ top: 0, behavior: "auto" });
+    campaignThreadsListRef.current?.scrollTo({ top: 0, behavior: "auto" });
+    activeConversationsListRef.current?.scrollTo({ top: 0, behavior: "auto" });
+  }, [replyInboxPageIndex, campaignPageIndex, campaignThreadsPageIndex, activeConversationsPageIndex]);
   const unreadReplyTotal = campaignThreads.reduce((total, thread) => total + (unreadReplyCounts[thread.id] ?? 0), 0);
+  useEffect(() => {
+    const previousUnreadTotal = previousUnreadReplyTotalRef.current;
+    previousUnreadReplyTotalRef.current = unreadReplyTotal;
+    if (previousUnreadTotal !== null && previousUnreadTotal !== unreadReplyTotal) {
+      window.dispatchEvent(new Event("unread-messages-changed"));
+    }
+  }, [unreadReplyTotal]);
   const visibleUnreadReplyThreadIds = replyInboxThreads
     .filter((thread) => (unreadReplyCounts[thread.id] ?? 0) > 0)
     .map((thread) => thread.id);
@@ -3940,6 +4757,10 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     counts[email] = (counts[email] ?? 0) + 1;
     return counts;
   }, {});
+  const unreadConversationCount = campaignThreads.reduce(
+    (count, thread) => count + ((unreadReplyCounts[thread.id] ?? 0) > 0 ? 1 : 0),
+    0,
+  );
   const topSections: Array<{ id: MessageSection; label: string; icon: React.ReactNode; count?: number }> = [
     { id: "replyInbox", label: "Reply Inbox", icon: <Mail size={14} />, count: unreadReplyTotal || undefined },
     { id: "conversations", label: "Conversations", icon: <MessageSquare size={14} />, count: campaignThreads.length },
@@ -3948,32 +4769,140 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
     { id: "saved", label: "Saved Content", icon: <Inbox size={14} /> },
     { id: "templates", label: "Templates", icon: <FileText size={14} />, count: templateMessages.length },
   ];
+  const selectMessageSection = (id: MessageSection) => {
+    suppressDesktopThreadAutoSelectRef.current = false;
+    setSection(id);
+    if (id === "replyInbox") {
+      setThreadSearch("");
+      setReplyInboxPageIndex(0);
+    }
+    setCampaignPageIndex(0);
+    setCampaignThreadsPageIndex(0);
+    setActiveConversationsPageIndex(0);
+    setSelectedThreadId(null);
+    setSelectedCampaignId(null);
+    setSelectedMailboxMessageId(null);
+    setMobileMessageMenuOpen(false);
+    if (id === "conversations" || id === "replyInbox") setConversationView("threads");
+  };
+  const selectCampaignFilter = (filter: "all" | "outbound" | "active" | "draft") => {
+    suppressDesktopThreadAutoSelectRef.current = false;
+    setSection("conversations");
+    setConversationView("threads");
+    setCampaignStatusFilter(filter);
+    setCampaignSearch("");
+    setThreadSearch("");
+    setCampaignPageIndex(0);
+    setCampaignThreadsPageIndex(0);
+    setActiveConversationsPageIndex(0);
+    setSelectedThreadId(null);
+    setSelectedCampaignId(null);
+    setSelectedMailboxMessageId(null);
+    setMobileMessageMenuOpen(false);
+  };
+  const selectMailboxFolder = (folderPath: string) => {
+    setSection("conversations");
+    setConversationView("mailbox");
+    setSelectedMailboxFolder(folderPath);
+    setSelectedThreadId(null);
+    setSelectedCampaignId(null);
+    setSelectedMailboxMessageId(null);
+    setMobileMessageMenuOpen(false);
+  };
   const previewLogoUrl = safeEmailLink(htmlLogoUrl);
+  const isConversationThreadView = section === "conversations" && conversationView === "threads";
+  const isSelectedReplyInboxThread = section === "replyInbox" && selectedThreadId !== null;
+  const isActiveThreadView = selectedThreadId !== null &&
+    (section === "replyInbox" || (section === "conversations" && conversationView === "threads"));
+  const isDesktopThreadFocus = !isMobileViewport && isActiveThreadView;
+  const isThreadReaderFocus = isActiveThreadView && !replyComposerOpen;
+  const hideMessageChrome = isMobileConversationFocus || isDesktopThreadFocus;
+  const useDesktopConversationSplit = isConversationThreadView || isSelectedReplyInboxThread;
+  const useDesktopMessageViewport = useDesktopConversationSplit || section === "replyInbox";
 
   return (
-    <div className="message-manager w-full min-w-0 space-y-3 px-3 py-4 sm:px-5 lg:px-6">
-      <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 pb-3">
+    <div className={`message-manager w-full min-w-0 ${isMobileConversationFocus
+      ? "h-[calc(100dvh-4rem)] min-h-0 space-y-0 overflow-hidden p-0"
+      : `space-y-3 px-3 py-4 sm:px-5 lg:px-6 ${useDesktopMessageViewport ? `lg:flex lg:h-[calc(100dvh-4rem)] lg:min-h-0 lg:flex-col lg:overflow-hidden lg:space-y-0 lg:px-6 ${isDesktopThreadFocus ? "lg:gap-0 lg:py-0" : "lg:gap-2 lg:py-2"}` : ""}`}`}>
+      <header className={`${hideMessageChrome ? "hidden" : "flex flex-col gap-3 border-b border-neutral-200 pb-3 lg:shrink-0 lg:flex-row lg:items-center lg:justify-between"}`}>
         <div className="min-w-0">
           <p className="text-[9px] uppercase tracking-[0.14em] text-neutral-500">Communications</p>
           <h1 className="mt-0.5 text-xl font-bold leading-tight">Messages</h1>
           <p className="mt-1 text-xs text-neutral-500">Manage conversations, delivery health, and reusable templates.</p>
         </div>
-        <div className="flex flex-wrap items-center gap-2">
-          <button onClick={() => openDispatch()} className="inline-flex items-center gap-2 rounded-md bg-primary-600 px-3 py-2 text-xs font-semibold text-white shadow-sm transition hover:bg-primary-700"><Send size={13} />Send Message</button>
-          <button onClick={() => openCampaignComposer()} className="inline-flex items-center gap-2 rounded-md border border-neutral-200 px-3 py-2 text-xs font-medium text-neutral-700 hover:bg-neutral-50"><Plus size={13} />New Campaign</button>
+        <div className="flex w-full min-w-0 items-center gap-2 lg:w-auto">
+          <button onClick={() => openDispatch()} className="inline-flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md bg-primary-600 px-2 py-2 text-[10px] font-semibold text-white shadow-sm transition hover:bg-primary-700 sm:text-xs lg:flex-none lg:gap-2 lg:px-3"><Send size={13} />Send Message</button>
+          <button type="button" onClick={() => selectMessageSection("templates")} className="inline-flex min-h-11 min-w-0 flex-1 items-center justify-center gap-1.5 whitespace-nowrap rounded-md border border-neutral-200 px-2 py-2 text-[10px] font-medium text-neutral-700 hover:bg-neutral-50 sm:text-xs lg:flex-none lg:gap-2 lg:px-3"><FileText size={13} />Templates</button>
+          <button type="button" onClick={() => setMobileMessageMenuOpen(true)} aria-haspopup="dialog" aria-expanded={mobileMessageMenuOpen} aria-label="Open Messages menu" className="inline-flex min-h-11 shrink-0 items-center justify-center gap-1 rounded-md border border-neutral-200 px-2.5 py-2 text-xs font-medium text-neutral-700 hover:bg-neutral-50 lg:hidden"><MenuIcon size={15} />Menu<ChevronDown size={13} /></button>
         </div>
       </header>
 
-      <section aria-label="Campaign health" className="message-card flex flex-wrap items-center gap-2 rounded-lg border border-neutral-200 bg-white px-3 py-2">
-        <div className="mr-auto min-w-40">
-          <h2 className="text-xs font-semibold">Campaign Health at a Glance</h2>
-        </div>
+      {!isMobileConversationFocus && isMobileViewport && <nav aria-label="Messages conversations" className="grid grid-cols-2 gap-1 rounded-lg border border-neutral-200 bg-white p-1 lg:hidden">
+        {([
+          { id: "replyInbox" as const, label: "Reply Inbox", count: unreadReplyTotal, icon: <Mail size={14} /> },
+          { id: "conversations" as const, label: "Conversations", count: unreadConversationCount, icon: <MessageSquare size={14} /> },
+        ]).map(({ id, label, count, icon }) => <button
+          key={id}
+          type="button"
+          onClick={() => selectMessageSection(id)}
+          aria-pressed={section === id}
+          className={`inline-flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-md px-2 text-xs font-medium ${section === id ? "bg-primary-50 text-primary-800" : "text-neutral-600 hover:bg-neutral-50"}`}
+        >
+          {icon}<span className="truncate">{label}</span><span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[10px] ${section === id ? "bg-white/80" : "bg-neutral-100"}`}>{count.toLocaleString()}</span>
+        </button>)}
+      </nav>}
+
+      {mobileMessageMenuOpen && <div className="fixed inset-0 z-[100] bg-black/45 lg:hidden" onClick={() => setMobileMessageMenuOpen(false)}>
+        <aside role="dialog" aria-modal="true" aria-label="Messages navigation" className="absolute inset-y-0 right-0 flex w-[min(90vw,380px)] flex-col border-l border-neutral-200 bg-white shadow-2xl" onClick={(event) => event.stopPropagation()}>
+          <header className="flex min-h-14 items-center justify-between border-b border-neutral-200 px-4">
+            <h2 className="text-sm font-semibold">Messages Menu</h2>
+            <button type="button" onClick={() => setMobileMessageMenuOpen(false)} aria-label="Close Messages menu" className="inline-flex min-h-11 min-w-11 items-center justify-center rounded-lg border border-neutral-200"><X size={16} /></button>
+          </header>
+          <div className="min-h-0 flex-1 space-y-4 overflow-y-auto p-3">
+            <section aria-label="Core views">
+              <h3 className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-500">Core Views</h3>
+              <div className="space-y-0.5">
+                {topSections.map(({ id, label, icon, count }) => <button key={id} type="button" onClick={() => selectMessageSection(id)} aria-current={section === id ? "page" : undefined} className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-sm ${section === id ? "bg-primary-50 font-semibold text-primary-800" : "text-neutral-700 hover:bg-neutral-50"}`}>
+                  <span className="shrink-0">{icon}</span><span className="min-w-0 flex-1">{label}</span>
+                  {typeof count === "number" && <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-0.5 text-xs text-neutral-600">{count.toLocaleString()}</span>}
+                </button>)}
+              </div>
+            </section>
+            <section aria-label="Campaign filters">
+              <h3 className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-500">Campaigns</h3>
+              <div className="space-y-0.5">
+                {([
+                  ["all", "All Campaigns"],
+                  ["outbound", "Outbound"],
+                  ["active", "Active"],
+                  ["draft", "Draft"],
+                ] as const).map(([filter, label]) => <button key={filter} type="button" onClick={() => selectCampaignFilter(filter)} aria-pressed={section === "conversations" && conversationView === "threads" && campaignStatusFilter === filter} className={`flex min-h-11 w-full items-center justify-between rounded-lg px-3 text-left text-sm ${section === "conversations" && conversationView === "threads" && campaignStatusFilter === filter ? "bg-primary-50 font-semibold text-primary-800" : "text-neutral-700 hover:bg-neutral-50"}`}>
+                  <span>{label}</span>{section === "conversations" && conversationView === "threads" && campaignStatusFilter === filter && <Check size={14} />}
+                </button>)}
+              </div>
+            </section>
+            <section aria-label="IMAP folders">
+              <h3 className="px-2 pb-1 text-[10px] font-semibold uppercase tracking-wide text-neutral-500">Main IMAP Inbox &amp; Folders</h3>
+              <div className="space-y-0.5">
+                <button type="button" onClick={() => selectMailboxFolder("all")} aria-pressed={section === "conversations" && conversationView === "mailbox" && selectedMailboxFolder === "all"} className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-sm ${section === "conversations" && conversationView === "mailbox" && selectedMailboxFolder === "all" ? "bg-primary-50 font-semibold text-primary-800" : "text-neutral-700 hover:bg-neutral-50"}`}>
+                  <FolderOpen size={15} /><span className="min-w-0 flex-1">Main Inbox / All folders</span>
+                </button>
+                {mobileMenuFolders.map((folder) => <button key={folder.path} type="button" onClick={() => selectMailboxFolder(folder.path)} aria-pressed={section === "conversations" && conversationView === "mailbox" && selectedMailboxFolder === folder.path} className={`flex min-h-11 w-full items-center gap-3 rounded-lg px-3 text-left text-sm ${section === "conversations" && conversationView === "mailbox" && selectedMailboxFolder === folder.path ? "bg-primary-50 font-semibold text-primary-800" : "text-neutral-700 hover:bg-neutral-50"}`}>
+                  <Inbox size={15} /><span className="min-w-0 flex-1 break-words">{folderLabel(folder)}</span>
+                </button>)}
+                {mobileMenuFolders.length === 0 && <p className="px-3 py-2 text-xs text-neutral-500">No additional IMAP folders are synced.</p>}
+              </div>
+            </section>
+          </div>
+        </aside>
+      </div>}
+
+      <section aria-label="Campaign health" className={`message-card grid min-w-0 grid-cols-3 gap-1 rounded-lg border border-neutral-200 bg-white px-2 py-1.5 sm:flex sm:flex-wrap sm:items-center lg:shrink-0 ${hideMessageChrome ? "hidden" : ""}`}>
+        <h2 className="col-span-3 whitespace-nowrap text-[9px] font-semibold sm:mr-1 sm:text-[10px]">Campaign Health</h2>
         {([
           ["Sent", deliveryMetrics.sent, "blue"],
           ["Replies", deliveryMetrics.replied, "green"],
           ["Queued", deliveryMetrics.queued, "neutral"],
-          ["Throttled", deliveryMetrics.throttled, "neutral"],
-          ["Failed", deliveryMetrics.failed, "red"],
           ["Bounced", deliveryMetrics.bounces, "red"],
         ] as const).map(([label, count, tone]) => {
           const toneClasses = tone === "blue" ? "border-blue-300 bg-blue-50 text-blue-800"
@@ -3981,42 +4910,55 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
               : tone === "green" ? "border-green-300 bg-green-50 text-green-800"
                 : "border-neutral-200 bg-neutral-50 text-neutral-600";
           const onClick = label === "Sent" ? () => {
+            suppressDesktopThreadAutoSelectRef.current = false;
             setSection("conversations");
             setConversationView("threads");
             setSelectedThreadId(null);
             setSelectedCampaignId(null);
             setCampaignStatusFilter("outbound");
+            setCampaignPageIndex(0);
           }
             : label === "Replies" ? () => {
               setSection("replyInbox");
+              setThreadSearch("");
+              setReplyInboxPageIndex(0);
               setSelectedThreadId(null);
               setSelectedCampaignId(null);
             }
-              : label === "Queued" ? () => setShowQueueDetails((show) => !show)
-                : label === "Throttled" ? () => setShowThrottleDetails((show) => !show)
-                  : () => setSection("bounces");
-          const expanded = label === "Queued" ? showQueueDetails : label === "Throttled" ? showThrottleDetails : undefined;
-          return <button key={label} type="button" onClick={onClick} aria-expanded={expanded}
-            className={`message-health-${tone} inline-flex cursor-pointer items-center gap-1 rounded-full border px-2 py-1 text-[10px] hover:brightness-95 ${toneClasses}`}>
-            {label === "Sent" ? <Check size={10} /> : label === "Failed" || label === "Bounced" ? <AlertCircle size={10} /> : label === "Replies" ? <MessageSquare size={10} /> : label === "Queued" ? <Clock size={10} /> : <Zap size={10} />}
+              : () => setSection("bounces");
+          const metricContent = <>
+            {label === "Sent" ? <Check size={10} /> : label === "Bounced" ? <AlertCircle size={10} /> : label === "Replies" ? <MessageSquare size={10} /> : label === "Queued" ? <Clock size={10} /> : <Zap size={10} />}
             <span>{label}: {count.toLocaleString()}</span>
+          </>;
+          const metricClassName = `message-health-${tone} inline-flex w-full min-w-0 items-center justify-center gap-1 whitespace-nowrap rounded-full border px-1 py-1 text-[9px] sm:w-auto sm:shrink-0 sm:justify-start sm:px-2 sm:text-[10px] ${toneClasses}`;
+          if (label === "Queued") {
+            return <span key={label} role="status" aria-label={`${count.toLocaleString()} emails queued`} className={`${metricClassName} cursor-default`}>
+              {metricContent}
+            </span>;
+          }
+          return <button key={label} type="button" onClick={onClick}
+            className={`${metricClassName} cursor-pointer hover:brightness-95`}>
+            {metricContent}
           </button>;
         })}
+        <button type="button" onClick={() => setShowThrottleDetails((show) => !show)} aria-expanded={showThrottleDetails} aria-controls="smtp-throttle-details" className={`inline-flex min-h-7 w-full min-w-0 items-center justify-center gap-1 rounded-full border px-1 py-1 text-[9px] font-medium hover:brightness-95 sm:w-auto sm:shrink-0 sm:justify-start sm:px-2 sm:text-[10px] ${activeSmtpAccountCount > 0 ? "border-green-200 bg-green-50 text-green-800" : "border-neutral-200 bg-neutral-50 text-neutral-600"}`} title={`${activeSmtpAccountCount} active SMTP account${activeSmtpAccountCount === 1 ? "" : "s"}; view hourly limits`}>
+          <Zap size={10} />SMTP: {activeSmtpAccountCount > 0 ? `${activeSmtpAccountCount} active` : smtpAccounts.length > 0 ? "No active account" : "Not configured"}
+        </button>
       </section>
 
-      {showThrottleDetails && <section aria-label="Active SMTP provider throttle limits" className="message-card rounded-2xl border border-neutral-200 bg-white px-5 shadow-sm">
+      {!hideMessageChrome && showThrottleDetails && <section id="smtp-throttle-details" aria-label="Active SMTP provider throttle limits" className="message-card rounded-2xl border border-neutral-200 bg-white px-5 shadow-sm lg:max-h-[22dvh] lg:shrink-0 lg:overflow-y-auto">
         <h3 className="py-4 text-sm font-semibold">SMTP hourly limits and dispatch status</h3>
         {providerThrottles.length === 0 ? <p className="border-t border-neutral-100 py-4 text-sm text-neutral-500">No active SMTP providers.</p> : <div className="divide-y divide-neutral-100">
           {providerThrottles.map((provider) => {
-            const paused = provider.paused_until && new Date(provider.paused_until) > new Date();
+            const paused = provider.pause_reason !== "account_quarantined" &&
+              provider.paused_until && new Date(provider.paused_until) > new Date();
+            const lastAdjustment = provider.last_adjustment === "quarantined" ? "held" : provider.last_adjustment;
             const waitingCount = queue
               .filter((item) => item.smtp_config_id === provider.id && ["queued", "sending"].includes(item.status.toLowerCase()))
               .reduce((total, item) => total + Math.max(0, item.recipients.length - item.total_sent - item.total_failed), 0);
             const pauseMessage = provider.pause_reason === "hourly_limit"
               ? `Hourly limit reached (${provider.hourly_attempts}/${provider.hourly_limit}). Throttled to protect your SMTP — automatically resuming in ${countdownText(provider.paused_until, clockNow)}.`
-              : provider.pause_reason === "account_quarantined"
-                ? `SMTP account quarantined after repeated DNS or authentication failures. ${waitingCount} queued; retrying in ${countdownText(provider.paused_until, clockNow)}.`
-                : provider.pause_reason === "latency"
+              : provider.pause_reason === "latency"
                   ? `SMTP response latency is high. ${waitingCount} queued; adaptive sending resumes in ${countdownText(provider.paused_until, clockNow)}.`
                     : provider.pause_reason === "provider_throttle"
                       ? `Provider rate-limit response. ${waitingCount} queued; retrying in ${countdownText(provider.paused_until, clockNow)}.`
@@ -4030,8 +4972,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                 <span>Warm-up {provider.baseline_hourly_limit} · ceiling {provider.provider_ceiling}</span>
                 <span><strong className="text-neutral-800">{provider.messages_per_minute}</strong> send slots/min</span>
                 <span>{provider.attempts_this_minute} attempts this minute</span>
-                <span>Health {Math.round(provider.health_score)}% · {provider.last_adjustment.replace("_", " ")}</span>
-                <span className={paused ? "font-medium text-amber-700" : provider.last_adjustment === "throttled_down" || provider.last_adjustment === "quarantined" ? "font-medium text-red-700" : "font-medium text-green-700"}>{paused ? `Paused until ${new Date(provider.paused_until!).toLocaleTimeString()}` : provider.last_adjustment === "throttled_down" || provider.last_adjustment === "quarantined" ? "Needs attention" : "Ready"}</span>
+                <span>Health {Math.round(provider.health_score)}% · {lastAdjustment.replace("_", " ")}</span>
+                <span className={paused ? "font-medium text-amber-700" : lastAdjustment === "throttled_down" ? "font-medium text-red-700" : "font-medium text-green-700"}>{paused ? `Paused until ${new Date(provider.paused_until!).toLocaleTimeString()}` : lastAdjustment === "throttled_down" ? "Needs attention" : "Ready"}</span>
               </div>
               {paused && pauseMessage && <p role="status" className="w-full rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900">{pauseMessage}</p>}
             </article>;
@@ -4039,100 +4981,73 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         </div>}
       </section>}
 
-      {smtpSchemaWarning && <p role="status" className="rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 shadow-sm">
+      {!hideMessageChrome && smtpSchemaWarning && <p role="status" className="shrink-0 rounded-xl border border-amber-300 bg-amber-50 p-4 text-sm text-amber-900 shadow-sm">
         SMTP accounts loaded with a conservative warm-up baseline because the database migration is pending. Apply the adaptive SMTP migration to enable saved baseline limits.
       </p>}
-      {feedback && !modalOpen && <p role={feedback.success ? "status" : "alert"} className={`rounded-xl border p-4 text-sm shadow-sm ${feedback.success ? "border-green-300 bg-green-50 text-green-800" : "border-red-300 bg-red-50 text-red-700"}`}>{feedback.message}</p>}
-      <nav aria-label="Message views" className="message-card grid min-w-0 grid-cols-2 gap-1 rounded-lg border border-neutral-200 bg-white p-1.5 sm:flex sm:flex-wrap">
+      {!hideMessageChrome && feedback && !modalOpen && <p role={feedback.success ? "status" : "alert"} className={`shrink-0 rounded-xl border p-4 text-sm shadow-sm ${feedback.success ? "border-green-300 bg-green-50 text-green-800" : "border-red-300 bg-red-50 text-red-700"}`}>{feedback.message}</p>}
+      {!hideMessageChrome && <nav aria-label="Message views" className="message-card hidden min-w-0 flex-wrap gap-1 rounded-lg border border-neutral-200 bg-white p-1.5 lg:flex lg:shrink-0">
         {topSections.map(({ id, label, icon, count }) => <button
             key={id}
             type="button"
-            onClick={() => {
-              setSection(id);
-              setSelectedThreadId(null);
-              setSelectedCampaignId(null);
-              setSelectedMailboxMessageId(null);
-              setMobileCampaignsOpen(false);
-              if (id === "conversations" || id === "replyInbox") setConversationView("threads");
-            }}
+            onClick={() => selectMessageSection(id)}
             aria-current={section === id ? "page" : undefined}
-            className={`message-section-tab flex min-h-11 min-w-0 items-center justify-center gap-1.5 rounded-md px-1.5 py-2 text-[10px] font-medium transition-colors sm:shrink-0 sm:justify-start sm:gap-2 sm:px-3 sm:text-[11px] ${section === id ? "is-active bg-primary-50 text-primary-700" : "text-neutral-500 hover:bg-neutral-50 hover:text-neutral-800"}`}
+            className={`message-section-tab flex min-h-11 min-w-0 items-center justify-center gap-1 rounded-md px-1 py-2 text-[9px] font-medium leading-tight transition-colors sm:shrink-0 sm:justify-start sm:gap-2 sm:px-3 sm:text-[11px] sm:leading-normal ${section === id ? "is-active bg-primary-50 text-primary-700" : "text-neutral-500 hover:bg-neutral-50 hover:text-neutral-800"}`}
           >
-            <span className="shrink-0">{icon}</span><span className="truncate">{label}</span>
-            {typeof count === "number" && <span className="shrink-0 rounded-full bg-neutral-100 px-1.5 py-0.5 text-[9px] text-neutral-500">{count.toLocaleString()}</span>}
+            <span className="shrink-0">{icon}</span><span className="min-w-0 flex-1 text-center sm:flex-none sm:truncate sm:text-left">{label}</span>
+            {typeof count === "number" && <span className="shrink-0 rounded-full bg-neutral-100 px-1 py-0.5 text-[9px] text-neutral-500 sm:px-1.5">{count.toLocaleString()}</span>}
           </button>)}
-      </nav>
-      {showQueueDetails && <section className="message-card rounded-lg border border-neutral-200 bg-white p-3">
-        <div className="mb-2 flex items-center justify-between gap-3"><h2 className="text-xs font-semibold">Dispatch Queue</h2><button onClick={processNextBatch} disabled={processingQueue} title="Process next batch" aria-label="Process next batch" className="rounded border border-neutral-200 p-1.5 disabled:opacity-50">{processingQueue ? <Loader2 className="animate-spin" size={14} /> : <Zap size={14} />}</button></div>
-        <div className="flex gap-2 overflow-x-auto">
-          {queue.map((item) => <div key={item.id} className="min-w-44 flex-1 rounded border border-neutral-200 p-2 text-[10px]">
-            {(() => {
-              const total = item.recipients.length;
-              const completed = Math.min(total, item.total_sent + item.total_failed);
-              const percent = total ? Math.min(100, Math.round(completed / total * 100)) : 0;
-              const bounced = Math.min(item.total_failed, bounceEntries.filter((entry) => entry.campaign_queue_id === item.id).length);
-              const failed = Math.max(0, item.total_failed - bounced);
-              const queued = Math.max(0, total - completed);
-              return <>
-                <div className="flex items-center justify-between gap-2"><span className="font-medium capitalize">{item.status}</span><span className="font-mono text-neutral-500">{completed} / {total}</span><span className="rounded-full bg-primary-50 px-1.5 py-0.5 font-semibold text-primary-700">{percent}%</span></div>
-                <div role="progressbar" aria-label={`Campaign dispatch progress ${completed} of ${total}`} aria-valuemin={0} aria-valuemax={total || 1} aria-valuenow={completed} className="mt-1.5 h-1.5 overflow-hidden rounded-full bg-neutral-100">
-                  <div className="h-full rounded-full bg-primary-600 transition-[width] duration-500 ease-out" style={{ width: `${percent}%` }} />
-                </div>
-                <p className="mt-1.5 flex flex-wrap gap-x-2 text-neutral-500">
-                  <span>Sent {item.total_sent}</span><span>Failed {failed}</span><span>Bounced {bounced}</span><span>Queued {queued}</span>
-                </p>
-              </>;
-            })()}
-            {item.error && <p role="status" className={`mt-1 break-words ${item.error.startsWith("Hourly limit reached") || item.error.startsWith("SMTP provider rate limit reached") ? "text-amber-700" : item.error.startsWith("SMTP connection error") ? "text-red-600" : "text-neutral-600"}`}>
-              {item.error}
-              {item.next_batch_at && new Date(item.next_batch_at).getTime() > clockNow && <>
-                {" "}Resuming in {countdownText(item.next_batch_at, clockNow)}.
-              </>}
-            </p>}
-            {item.status === "completed" && <button onClick={() => openReminder(item)} disabled={busy || loadingReminderId === item.id} className="mt-2 inline-flex items-center gap-1 rounded border border-neutral-200 px-2 py-1 text-[10px]">{loadingReminderId === item.id ? <Loader2 size={11} className="animate-spin" /> : <Send size={11} />}Reminder</button>}
-          </div>)}
-          {queue.length === 0 && <p className="text-xs text-neutral-500">No queued campaigns.</p>}
-        </div>
-      </section>}
-      {section === "replyInbox" && !selectedThreadId && <section className="message-card min-w-0 overflow-hidden rounded-lg border border-neutral-200 bg-white">
-        <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4 sm:p-5">
-          <div><h2 className="font-semibold">Reply Inbox</h2><p className="mt-1 text-xs text-neutral-500">Inbound campaign replies and follow-up conversations.</p></div>
-          <label className="relative min-w-0 flex-1 sm:max-w-sm">
-            <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400" />
-            <input value={threadSearch} onChange={(event) => setThreadSearch(event.target.value)} aria-label="Search Reply Inbox" placeholder="Search sender or campaign" className="w-full rounded-lg border border-neutral-200 py-2 pl-9 pr-3 text-sm" />
-          </label>
-          <div className="flex w-full flex-wrap items-center justify-between gap-2 border-t border-neutral-100 pt-3">
-            <label className="inline-flex items-center gap-2 text-xs text-neutral-600">
-              <input
-                type="checkbox"
-                checked={allVisibleUnreadRepliesSelected}
-                disabled={visibleUnreadReplyThreadIds.length === 0}
-                onChange={(event) => setSelectedReplyThreadIds((current) => {
-                  const next = new Set(current);
-                  visibleUnreadReplyThreadIds.forEach((threadId) => event.target.checked ? next.add(threadId) : next.delete(threadId));
-                  return next;
-                })}
-              />
+      </nav>}
+      {section === "replyInbox" && !selectedThreadId && <section className="message-card flex h-[calc(100dvh-16rem)] min-h-[320px] min-w-0 flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white lg:h-full lg:min-h-0 lg:flex-1">
+        <header className="sticky top-0 z-10 shrink-0 border-b border-neutral-200 bg-white p-2">
+          <h2 className="sr-only">Reply Inbox</h2>
+          <div className="flex min-w-0 items-center gap-1.5">
+            {imapConfigured && <button type="button" onClick={() => void syncRepliesNow()} disabled={syncingReplies} className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg border border-neutral-200 px-2 text-[11px] font-medium disabled:opacity-50">
+              {syncingReplies ? <Loader2 className="animate-spin" size={13} /> : <RefreshCw size={13} />}<span>Sync inbox</span>
+            </button>}
+            <label className="relative min-w-0 flex-1">
+              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-400" />
+              <input value={threadSearch} onChange={(event) => { setThreadSearch(event.target.value); setReplyInboxPageIndex(0); }} aria-label="Search Reply Inbox" placeholder="Search sender or campaign" className="min-h-11 w-full min-w-0 rounded-lg border border-neutral-200 py-2 pl-8 pr-2 text-xs" />
+            </label>
+            <button type="button" onClick={() => setShowReplyInboxFilters((show) => !show)} aria-expanded={showReplyInboxFilters} className="inline-flex min-h-11 shrink-0 items-center gap-1 rounded-lg border border-neutral-200 px-2 text-[11px] font-medium text-neutral-700 lg:hidden">
+              <Filter size={13} />Filters
+            </button>
+          </div>
+          <div className={`mt-2 flex-wrap items-center justify-between gap-1.5 ${showReplyInboxFilters ? "flex" : "hidden lg:flex"}`}>
+            <label className="inline-flex min-h-11 items-center gap-2 rounded-lg px-1 text-[11px] text-neutral-600">
+              <input type="checkbox" checked={allVisibleUnreadRepliesSelected} disabled={visibleUnreadReplyThreadIds.length === 0} onChange={(event) => setSelectedReplyThreadIds((current) => {
+                const next = new Set(current);
+                visibleUnreadReplyThreadIds.forEach((threadId) => event.target.checked ? next.add(threadId) : next.delete(threadId));
+                return next;
+              })} />
               Select unread ({visibleUnreadReplyThreadIds.length})
             </label>
-            <div className="flex flex-wrap items-center gap-2">
-              <button type="button" onClick={() => void markSelectedRepliesRead()} disabled={selectedReplyThreadIds.size === 0} className="rounded-md border border-neutral-200 px-3 py-1.5 text-xs font-medium text-neutral-700 disabled:cursor-not-allowed disabled:opacity-50">
-                Mark Selected as Read ({selectedReplyThreadIds.size})
-              </button>
-              <button type="button" onClick={() => void markAllRepliesRead()} disabled={unreadReplyTotal === 0} className="rounded-md border border-neutral-200 px-3 py-1.5 text-xs font-medium text-neutral-700 disabled:cursor-not-allowed disabled:opacity-50">
-                Mark All as Read
-              </button>
-            </div>
+            <button type="button" onClick={() => void markSelectedRepliesRead()} disabled={selectedReplyThreadIds.size === 0} className="inline-flex min-h-11 items-center rounded-lg border border-neutral-200 px-2 text-[10px] font-medium text-neutral-700 disabled:cursor-not-allowed disabled:opacity-50">
+              Mark Selected as Read ({selectedReplyThreadIds.size})
+            </button>
+            <button type="button" onClick={() => void markAllRepliesRead()} disabled={unreadReplyTotal === 0} className="inline-flex min-h-11 items-center rounded-lg border border-neutral-200 px-2 text-[10px] font-medium text-neutral-700 disabled:cursor-not-allowed disabled:opacity-50">
+              Mark All as Read
+            </button>
           </div>
         </header>
-        {loading ? <NetvantagePreloader statusText="Loading Reply Inbox..." />
-          : replyInboxThreads.length === 0 ? <p className="p-8 text-center text-sm text-neutral-500">{campaignThreads.some((thread) => (campaignReplyCounts[thread.id] ?? 0) > 0) ? "No replies match this search." : "Incoming campaign replies will appear here."}</p>
-            : <div className="divide-y divide-neutral-100">
-              {replyInboxThreads.map((thread) => {
+        {mailboxNotice && <p role={mailboxNotice.success ? "status" : "alert"} className={`mx-4 mt-4 rounded-lg border p-3 text-sm sm:mx-5 ${mailboxNotice.success ? "border-green-200 bg-green-50 text-green-800" : "border-amber-300 bg-amber-50 text-amber-900"}`}>{mailboxNotice.message}</p>}
+        {activeAccountsWithoutReplyCollection.length > 0 && <p role="status" className="mx-4 mt-3 rounded-lg border border-amber-200 bg-amber-50 px-3 py-2 text-xs text-amber-900 sm:mx-5">
+          Reply collection is not configured for {activeAccountsWithoutReplyCollection.map((account) => account.from_email).join(", ")}. Open SMTPs → the account to save or update IMAP settings (recommended for automatic reply fetching); optionally generate a webhook token if your provider can POST incoming messages.
+        </p>}
+        {loading ? <div className="min-h-0 flex-1"><NetvantagePreloader statusText="Loading Reply Inbox..." /></div>
+          : replyInboxThreads.length === 0 ? <p className="flex min-h-0 flex-1 items-center justify-center p-8 text-center text-sm text-neutral-500">{campaignThreads.some((thread) => (campaignReplyCounts[thread.id] ?? 0) > 0) ? "No replies match this search." : "Incoming campaign replies will appear here."}</p>
+            : <div ref={replyInboxListRef} className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto overscroll-y-contain">
+              {visibleReplyInboxThreads.map((thread) => {
                 const replyCount = campaignReplyCounts[thread.id] ?? 0;
                 const unreadCount = unreadReplyCounts[thread.id] ?? 0;
                 const campaignName = messages.find((message) => message.id === thread.message_id)?.subject ?? thread.subject ?? "Campaign";
-                return <article key={thread.id} className="flex min-w-0 items-center gap-2 p-2 sm:gap-3 sm:p-3">
+                const senderName = displayNameForEmail(thread.recipient_email);
+                const preview = cleanReplyInboxPreview(
+                  latestReplySnippets[thread.id] ?? plainTextFromHtml(thread.body),
+                  senderName,
+                  thread.recipient_email,
+                ) || "No message preview available.";
+                const directionLabel = latestReplyDirections[thread.id] === "outbound" ? "You sent" : "Recipient replied";
+                return <article key={thread.id} className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] items-start gap-1 border-b border-neutral-100 px-2 py-1.5 sm:gap-2 sm:px-3">
                   {unreadCount > 0 && <input
                     type="checkbox"
                     aria-label={`Select unread replies from ${thread.recipient_email}`}
@@ -4148,116 +5063,161 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     setConversationView("threads");
                     setSelectedCampaignId(null);
                     selectThread(thread.id);
-                  }} aria-label={`Open ${replyCount} ${replyCount === 1 ? "reply" : "replies"} from ${thread.recipient_email} for ${campaignName}`} className="flex min-w-0 flex-1 items-center gap-3 rounded-lg p-2 text-left transition-colors hover:bg-neutral-50">
-                    <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary-100 text-xs font-semibold text-primary-800">{initialsForEmail(thread.recipient_email)}</span>
+                  }} aria-label={`Open ${replyCount} ${replyCount === 1 ? "reply" : "replies"} from ${thread.recipient_email} for ${campaignName}`} className="flex min-h-11 min-w-0 flex-1 items-start gap-2 rounded-lg p-1.5 text-left transition-colors hover:bg-neutral-50 sm:gap-3 sm:p-2">
+                    <span className="mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary-100 text-[10px] font-semibold text-primary-800">{initialsForEmail(thread.recipient_email)}</span>
                     <span className="min-w-0 flex-1">
-                      <span className="block truncate text-sm font-semibold text-neutral-800">{displayNameForEmail(thread.recipient_email)}</span>
-                      <span className="mt-0.5 block truncate font-mono text-xs text-neutral-500">{thread.recipient_email}</span>
-                      <span className="mt-2 inline-flex max-w-full items-center rounded-full bg-primary-50 px-2 py-1 text-[10px] font-medium text-primary-700"><span className="truncate">Campaign: {campaignName}</span></span>
-                    </span>
-                    <span className="flex shrink-0 flex-col items-end gap-1">
-                      <ReplyCountBadge count={unreadCount} />
-                      <span className="text-[10px] text-neutral-500">{replyCount} {replyCount === 1 ? "reply" : "replies"}</span>
-                      <time className="hidden text-[10px] text-neutral-400 sm:block">{new Date(thread.last_activity_at).toLocaleDateString()}</time>
+                      <span className="flex min-w-0 items-start justify-between gap-2">
+                        <span className="min-w-0">
+                          <span className="block truncate text-xs font-semibold text-neutral-800">{senderName}</span>
+                          <span className="block truncate font-mono text-[10px] text-neutral-500">{thread.recipient_email}</span>
+                        </span>
+                        <span className="flex shrink-0 flex-col items-end gap-0.5 pt-0.5">
+                          {unreadCount > 0 && <ReplyCountBadge count={unreadCount} />}
+                          <span className="whitespace-nowrap text-[9px] text-neutral-500">{replyCount} {replyCount === 1 ? "reply" : "replies"}</span>
+                          <time className="whitespace-nowrap text-[9px] text-neutral-400">{new Date(thread.last_activity_at).toLocaleDateString()}</time>
+                        </span>
+                      </span>
+                      <span className="mt-1 inline-flex max-w-full items-center rounded-full bg-primary-50 px-1.5 py-0.5 text-[9px] font-medium text-primary-700"><span className="truncate">Campaign: {campaignName}</span></span>
+                      <span className="mt-1 block line-clamp-2 break-words text-[11px] leading-snug text-neutral-600 [overflow-wrap:anywhere]">{preview}</span>
+                      <span className="mt-1 block text-[9px] font-medium text-neutral-500">{directionLabel}</span>
                     </span>
                   </button>
                 </article>;
               })}
             </div>}
+        {!loading && <ListPagination pageIndex={replyInboxPage.pageIndex} totalItems={replyInboxThreads.length} onPageChange={setReplyInboxPageIndex} label="Reply Inbox" />}
       </section>}
-      <div className="min-w-0">
-        {section === "conversations" && conversationView === "threads" && <div className="mb-2 lg:hidden">
-          <button type="button" onClick={() => setMobileCampaignsOpen(true)} aria-expanded={mobileCampaignsOpen} aria-controls="mobile-campaign-switcher" className="inline-flex min-h-10 items-center gap-2 rounded-lg border border-neutral-200 bg-white px-3 py-2 text-xs font-semibold text-neutral-700 shadow-sm">
-            <FolderOpen size={14} />Campaigns{selectedCampaign ? ` · ${messages.find((message) => message.id === selectedCampaign.message_id)?.subject ?? "Selected"}` : ""}
-          </button>
-        </div>}
-        {mobileCampaignsOpen && section === "conversations" && conversationView === "threads" && <div className="fixed inset-0 z-50 bg-black/45 lg:hidden" onClick={() => setMobileCampaignsOpen(false)}>
-          <aside id="mobile-campaign-switcher" role="dialog" aria-modal="true" aria-label="Choose a campaign" className="flex h-full w-[min(88vw,360px)] flex-col border-r border-neutral-200 bg-white shadow-2xl" onClick={(event) => event.stopPropagation()}>
-            <header className="flex items-center justify-between gap-2 border-b border-neutral-200 p-4">
-              <div><h2 className="text-sm font-semibold">Campaigns</h2><p className="mt-1 text-xs text-neutral-500">{campaigns.length.toLocaleString()} available</p></div>
-              <button type="button" onClick={() => setMobileCampaignsOpen(false)} aria-label="Close campaigns" className="rounded-lg border border-neutral-200 p-2"><X size={15} /></button>
-            </header>
-            <div className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto">
-              {campaigns.map((campaign) => {
-                const campaignThreadsForSummary = campaignThreads.filter((thread) => thread.campaign_queue_id === campaign.id);
-                const replies = campaignThreadsForSummary.reduce((total, thread) => total + (campaignReplyCounts[thread.id] ?? 0), 0);
-                const title = messages.find((message) => message.id === campaign.message_id)?.subject ?? campaignThreadsForSummary[0]?.subject ?? "Untitled campaign";
-                const active = ["queued", "sending", "processing"].includes(campaign.status.toLowerCase());
-                return <button key={campaign.id} type="button" onClick={() => {
-                  setSelectedCampaignId(campaign.id);
-                  setSelectedThreadId(null);
-                  setThreadSearch("");
-                  setMobileCampaignsOpen(false);
-                }} aria-current={campaign.id === selectedCampaignId ? "true" : undefined} className="block w-full p-3 text-left hover:bg-neutral-50">
-                  <span className="flex items-start justify-between gap-2"><span className="min-w-0 flex-1 truncate text-xs font-semibold">{title}</span><span className={`shrink-0 rounded-full px-2 py-0.5 text-[9px] font-medium ${active ? "bg-green-50 text-green-700" : campaign.status === "failed" ? "bg-red-50 text-red-700" : "bg-neutral-100 text-neutral-500"}`}>{active ? "Active" : campaign.status}</span></span>
-                  <span className="mt-1 block text-[10px] text-neutral-500">{campaignThreadsForSummary.length} threads · {replies} replies</span>
-                </button>;
-              })}
-              {campaigns.length === 0 && <p className="p-4 text-xs text-neutral-500">No campaigns available yet.</p>}
+      <div className={`min-w-0 ${isMobileConversationFocus ? "h-full min-h-0" : ""} ${useDesktopConversationSplit
+        ? isConversationThreadView
+          ? "lg:grid lg:h-full lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(250px,0.8fr)_minmax(290px,1fr)_minmax(380px,1.35fr)] lg:items-stretch lg:gap-3 lg:overflow-hidden"
+          : "lg:grid lg:h-full lg:min-h-0 lg:flex-1 lg:grid-cols-[minmax(300px,340px)_minmax(0,1fr)] lg:items-stretch lg:gap-3 lg:overflow-hidden"
+        : ""}`}>
+        {isSelectedReplyInboxThread && <aside className="message-card hidden min-h-0 flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white lg:flex lg:h-full">
+          <header className="shrink-0 space-y-2 border-b border-neutral-200 p-3">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0"><h2 className="text-xs font-semibold">Reply Inbox</h2><p className="text-[10px] text-neutral-500">{replyInboxThreads.length} conversation{replyInboxThreads.length === 1 ? "" : "s"}</p></div>
+              <button type="button" onClick={() => void markAllRepliesRead()} disabled={unreadReplyTotal === 0} className="shrink-0 rounded border border-neutral-200 px-2 py-1.5 text-[10px] font-medium text-neutral-700 disabled:opacity-50">Mark all read</button>
             </div>
-          </aside>
-        </div>}
-        <section className={section === "conversations" && conversationView === "threads"
-          ? "grid min-w-0 items-stretch gap-2 lg:grid-cols-[minmax(210px,0.8fr)_minmax(230px,0.9fr)_minmax(0,1.35fr)]"
-          : "min-w-0 space-y-6"}>
-          {section === "conversations" && conversationView === "threads" && <aside className={`message-card ${selectedThreadId || (isMobileViewport && selectedCampaignId) ? "hidden lg:flex" : "flex"} h-[360px] min-w-0 flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white lg:h-[min(70vh,640px)] lg:min-h-[420px]`}>
-            <header className="border-b border-neutral-200 p-3">
+            <label className="relative block">
+              <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-400" />
+              <input value={threadSearch} onChange={(event) => { setThreadSearch(event.target.value); setReplyInboxPageIndex(0); }} aria-label="Search Reply Inbox" placeholder="Search sender or campaign" className="w-full rounded-md border border-neutral-200 py-2 pl-8 pr-2 text-[10px]" />
+            </label>
+            <div className="flex items-center justify-between gap-2">
+              <label className="inline-flex items-center gap-1.5 text-[10px] text-neutral-600">
+                <input type="checkbox" checked={allVisibleUnreadRepliesSelected} disabled={visibleUnreadReplyThreadIds.length === 0} onChange={(event) => setSelectedReplyThreadIds((current) => {
+                  const next = new Set(current);
+                  visibleUnreadReplyThreadIds.forEach((threadId) => event.target.checked ? next.add(threadId) : next.delete(threadId));
+                  return next;
+                })} />
+                Select unread
+              </label>
+              <button type="button" onClick={() => void markSelectedRepliesRead()} disabled={selectedReplyThreadIds.size === 0} className="rounded border border-neutral-200 px-2 py-1 text-[10px] text-neutral-700 disabled:opacity-50">Mark selected read</button>
+            </div>
+          </header>
+          <div ref={replyInboxListRef} className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto">
+            {visibleReplyInboxThreads.map((thread) => {
+              const replyCount = campaignReplyCounts[thread.id] ?? 0;
+              const unreadCount = unreadReplyCounts[thread.id] ?? 0;
+              const campaignName = messages.find((message) => message.id === thread.message_id)?.subject ?? thread.subject ?? "Campaign";
+              const senderName = displayNameForEmail(thread.recipient_email);
+              const snippet = cleanReplyInboxPreview(
+                latestReplySnippets[thread.id] ?? plainTextFromHtml(thread.body),
+                senderName,
+                thread.recipient_email,
+              ) || "No message preview available.";
+              const directionLabel = latestReplyDirections[thread.id] === "outbound" ? "You sent" : "Recipient replied";
+              return <article key={thread.id} className="flex min-w-0 items-start gap-2 border-b border-neutral-100 p-2">
+                {unreadCount > 0 && <input type="checkbox" aria-label={`Select unread replies from ${thread.recipient_email}`} checked={selectedReplyThreadIds.has(thread.id)} onChange={(event) => setSelectedReplyThreadIds((current) => {
+                  const next = new Set(current);
+                  if (event.target.checked) next.add(thread.id);
+                  else next.delete(thread.id);
+                  return next;
+                })} />}
+                <button type="button" onClick={() => selectThread(thread.id)} aria-current={thread.id === selectedThreadId ? "true" : undefined} className={`flex min-h-11 min-w-0 flex-1 items-start gap-2 rounded-md border-l-2 p-2 text-left hover:bg-neutral-50 ${thread.id === selectedThreadId ? "border-l-primary-500 bg-primary-50" : "border-l-transparent"}`}>
+                  <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary-100 text-[10px] font-semibold text-primary-800">{initialsForEmail(thread.recipient_email)}</span>
+                  <span className="min-w-0 flex-1">
+                    <span className="flex min-w-0 items-start justify-between gap-2">
+                      <span className="min-w-0">
+                        <span className="block truncate text-[10px] font-semibold">{senderName}</span>
+                        <span className="block truncate font-mono text-[9px] text-neutral-500">{thread.recipient_email}</span>
+                      </span>
+                      <span className="flex shrink-0 flex-col items-end gap-0.5">
+                        {unreadCount > 0 && <ReplyCountBadge count={unreadCount} />}
+                        <span className="whitespace-nowrap text-[9px] text-neutral-500">{replyCount} {replyCount === 1 ? "reply" : "replies"}</span>
+                        <time className="whitespace-nowrap text-[9px] text-neutral-400">{new Date(thread.last_activity_at).toLocaleDateString()}</time>
+                      </span>
+                    </span>
+                    <span className="mt-1 inline-flex max-w-full items-center rounded-full bg-primary-50 px-1.5 py-0.5 text-[9px] text-primary-700"><span className="truncate">Campaign: {campaignName}</span></span>
+                    <span className="mt-1 block line-clamp-2 break-words text-[9px] leading-snug text-neutral-600 [overflow-wrap:anywhere]">{snippet}</span>
+                    <span className="mt-1 block text-[9px] font-medium text-neutral-500">{directionLabel}</span>
+                  </span>
+                </button>
+              </article>;
+            })}
+          </div>
+          <ListPagination pageIndex={replyInboxPage.pageIndex} totalItems={replyInboxThreads.length} onPageChange={setReplyInboxPageIndex} label="Reply Inbox" />
+        </aside>}
+        <section className={isConversationThreadView
+          ? `${isMobileThreadFocus ? "grid h-full min-h-0 min-w-0 grid-rows-[minmax(0,1fr)] items-stretch gap-2" : "grid min-w-0 items-stretch gap-2"} lg:contents`
+          : isSelectedReplyInboxThread || isMobileMailboxMessageFocus ? "h-full min-h-0 min-w-0" : "min-w-0 space-y-6"}>
+          {section === "conversations" && conversationView === "threads" && <aside className={`message-card ${selectedThreadId || (isMobileViewport && selectedCampaignId) ? "hidden lg:flex" : "flex"} h-[calc(100dvh-16rem)] min-h-[320px] min-w-0 flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white lg:h-full lg:min-h-0`}>
+            <header className="shrink-0 border-b border-neutral-200 p-3">
               <div className="flex items-center gap-2">
                 <h2 className="text-xs font-semibold">Campaigns ({campaigns.length.toLocaleString()})</h2>
               </div>
-              <button
-                type="button"
-                onClick={() => { setConversationView("mailbox"); setSelectedThreadId(null); setSelectedCampaignId(null); }}
-                aria-label="Open Main IMAP Inbox"
-                title="Main IMAP Inbox"
-                className={`mt-2 flex w-full items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left transition ${
-                  imapConfigured
-                    ? "border-primary-300 bg-primary-50 text-primary-900 hover:bg-primary-100"
-                    : "border-neutral-200 bg-neutral-50 text-neutral-800 hover:bg-neutral-100"
-                }`}
-              >
-                <span className="flex min-w-0 items-center gap-2">
-                  <Inbox size={16} className="shrink-0" />
-                  <span className="min-w-0">
-                    <span className="block text-[11px] font-semibold">Main IMAP Inbox</span>
-                    <span className="block truncate text-[9px] font-normal opacity-75">
-                      {imapConfigured ? "Open synced mailbox" : "IMAP not configured"}
-                    </span>
-                  </span>
-                </span>
-                {imapConfigured && <span className="shrink-0 rounded-full bg-green-100 px-1.5 py-0.5 text-[8px] font-semibold text-green-800">IMAP</span>}
-              </button>
-              <p className="mt-1 text-[9px] text-neutral-500">{campaignThreads.reduce((total, thread) => total + (campaignReplyCounts[thread.id] ?? 0), 0).toLocaleString()} replies routed to Reply Inbox</p>
               <div className="mt-2 flex gap-1">
                 <label className="relative min-w-0 flex-1">
                   <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-400" />
-                  <input value={campaignSearch} onChange={(event) => setCampaignSearch(event.target.value)} aria-label="Search campaigns" placeholder="Search campaigns..." className="w-full rounded-md border border-neutral-200 py-2 pl-8 pr-2 text-[10px]" />
+                  <input value={campaignSearch} onChange={(event) => { setCampaignSearch(event.target.value); setCampaignPageIndex(0); }} aria-label="Search campaigns" placeholder="Search campaigns..." className="w-full rounded-md border border-neutral-200 py-2 pl-8 pr-2 text-[10px]" />
                 </label>
-                <button type="button" onClick={() => { setCampaignSearch(""); setCampaignStatusFilter("all"); }} aria-label="Reset campaign filters" title="Reset filters" className="rounded-md border border-neutral-200 px-2 text-neutral-500 hover:bg-neutral-50"><Filter size={13} /></button>
+                <button type="button" onClick={() => { setCampaignSearch(""); setCampaignStatusFilter("all"); setCampaignPageIndex(0); }} aria-label="Reset campaign filters" title="Reset filters" className="rounded-md border border-neutral-200 px-2 text-neutral-500 hover:bg-neutral-50"><Filter size={13} /></button>
               </div>
-              <div className="mt-2 grid grid-cols-2 gap-1 rounded-md bg-neutral-100 p-0.5">
+              <div className="mt-2 hidden grid-cols-2 gap-1 rounded-md bg-neutral-100 p-0.5 lg:grid">
                 {([
                   ["all", "All Campaigns"],
                   ["outbound", "Outbound"],
                   ["active", "Active"],
                   ["draft", "Draft"],
-                ] as const).map(([filter, label]) => <button key={filter} type="button" onClick={() => setCampaignStatusFilter(filter)} aria-pressed={campaignStatusFilter === filter} className={`min-h-10 rounded px-2 py-1.5 text-[9px] ${campaignStatusFilter === filter ? "bg-white font-medium text-neutral-800 shadow-sm" : "text-neutral-500"}`}>{label}</button>)}
+                ] as const).map(([filter, label]) => <button key={filter} type="button" onClick={() => { setCampaignStatusFilter(filter); setCampaignPageIndex(0); }} aria-pressed={campaignStatusFilter === filter} className={`min-h-10 rounded px-2 py-1.5 text-[9px] ${campaignStatusFilter === filter ? "bg-white font-medium text-neutral-800 shadow-sm" : "text-neutral-500"}`}>{label}</button>)}
               </div>
+                <button
+                  type="button"
+                  onClick={() => { setConversationView("mailbox"); setSelectedThreadId(null); setSelectedCampaignId(null); }}
+                  aria-label="Open Main IMAP Inbox"
+                  title="Main IMAP Inbox"
+                  className={`mt-2 hidden w-full items-center justify-between gap-2 rounded-md border px-2.5 py-2 text-left transition lg:flex ${
+                    imapConfigured
+                      ? "border-primary-300 bg-primary-50 text-primary-900 hover:bg-primary-100"
+                      : "border-neutral-200 bg-neutral-50 text-neutral-800 hover:bg-neutral-100"
+                  }`}
+                >
+                  <span className="flex min-w-0 items-center gap-2">
+                    <Inbox size={16} className="shrink-0" />
+                    <span className="min-w-0">
+                      <span className="block text-[11px] font-semibold">Main IMAP Inbox</span>
+                      <span className="block truncate text-[9px] font-normal opacity-75">
+                        {imapConfigured ? "Open synced mailbox" : "IMAP not configured"}
+                      </span>
+                    </span>
+                  </span>
+                  {imapConfigured && <span className="shrink-0 rounded-full bg-green-100 px-1.5 py-0.5 text-[8px] font-semibold text-green-800">IMAP</span>}
+                </button>
+                <p className="mt-2 hidden border-t border-neutral-100 pt-2 text-[10px] leading-4 text-neutral-500 lg:block">{campaignThreads.reduce((total, thread) => total + (campaignReplyCounts[thread.id] ?? 0), 0).toLocaleString()} replies routed to Reply Inbox</p>
             </header>
-            <div className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto">
+            <div ref={campaignsListRef} className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto">
               {visibleCampaigns.length === 0 ? <p className="p-4 text-[10px] text-neutral-500">{campaigns.length ? "No campaigns match these filters." : "Campaigns will appear here after messages are queued."}</p>
-                  : visibleCampaigns.map((campaign) => {
+                  : visibleCampaignPage.map((campaign) => {
                     const campaignThreadsForSummary = campaignThreads.filter((thread) => thread.campaign_queue_id === campaign.id);
                     const campaignMessage = messages.find((message) => message.id === campaign.message_id);
                     const replies = campaignThreadsForSummary.reduce((total, thread) => total + (campaignReplyCounts[thread.id] ?? 0), 0);
                     const title = campaignMessage?.subject ?? campaignThreadsForSummary[0]?.subject ?? "Untitled campaign";
                     const latestActivity = campaignThreadsForSummary[0]?.last_activity_at ?? campaign.updated_at;
                     const active = ["queued", "sending", "processing"].includes(campaign.status.toLowerCase());
-                    return <article key={campaign.id} className={`border-l-2 p-2.5 transition-colors ${campaign.id === selectedCampaignId ? "border-l-primary-500 bg-primary-50" : "border-l-transparent hover:bg-neutral-50"}`}>
-                      <button type="button" onClick={() => { setSelectedCampaignId(campaign.id); setThreadSearch(""); }} aria-current={campaign.id === selectedCampaignId ? "true" : undefined} className="block w-full min-w-0 text-left">
-                        <span className="flex items-start justify-between gap-2"><span className="min-w-0 flex-1 truncate text-[11px] font-semibold">{title}</span><span className={`shrink-0 rounded-full px-1.5 py-0.5 text-[9px] font-medium ${active ? "bg-green-50 text-green-700" : campaign.status === "failed" ? "bg-red-50 text-red-700" : "bg-neutral-100 text-neutral-500"}`}>{active ? "Active" : campaign.status}</span></span>
-                        <span className="mt-1 block truncate text-[9px] text-neutral-500">{campaign.total_sent.toLocaleString()} sent, {replies.toLocaleString()} replies, {campaign.total_failed.toLocaleString()} failed</span>
-                        <span className="mt-1 block text-right text-[9px] text-neutral-400">Latest: {new Date(latestActivity).toLocaleString()}</span>
+                    return <article key={campaign.id} className={`border-l-2 p-4 transition-colors ${campaign.id === selectedCampaignId ? "border-l-primary-500 bg-primary-50" : "border-l-transparent hover:bg-neutral-50"}`}>
+                      <button type="button" onClick={() => { suppressDesktopThreadAutoSelectRef.current = false; setSelectedCampaignId(campaign.id); setThreadSearch(""); setCampaignThreadsPageIndex(0); }} aria-current={campaign.id === selectedCampaignId ? "true" : undefined} className="block w-full min-w-0 text-left">
+                        <span className="flex items-start justify-between gap-2"><span className="min-w-0 flex-1 truncate text-xs font-semibold">{title}</span><span className={`shrink-0 rounded-full px-2 py-0.5 text-[9px] font-medium ${active ? "bg-green-50 text-green-700" : campaign.status === "failed" ? "bg-red-50 text-red-700" : "bg-neutral-100 text-neutral-500"}`}>{active ? "Active" : campaign.status}</span></span>
+                        <span className="mt-1 block truncate text-[10px] text-neutral-500">{campaign.total_sent.toLocaleString()} sent · {replies.toLocaleString()} replies · {campaign.total_failed.toLocaleString()} failed</span>
+                        <span className="mt-1 block text-right text-[10px] text-neutral-400">Latest: {new Date(latestActivity).toLocaleString()}</span>
                       </button>
                       {campaignStatusFilter === "draft" ? <div className="mt-2 flex flex-wrap gap-1">
                         <button type="button" onClick={() => openCampaignComposer(campaign)} className="inline-flex items-center gap-1 rounded border border-primary-200 px-2 py-1 text-[9px] font-medium text-primary-700 hover:bg-primary-50"><Edit2 size={11} />Edit</button>
@@ -4276,9 +5236,10 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     </article>;
                   })}
             </div>
+            <ListPagination pageIndex={campaignPage.pageIndex} totalItems={visibleCampaigns.length} onPageChange={setCampaignPageIndex} label="Campaigns" />
           </aside>}
-          {section === "conversations" && conversationView === "threads" && <section className={`message-card ${selectedThreadId || (isMobileViewport && !selectedCampaignId) ? "hidden lg:flex" : "flex"} h-[360px] min-w-0 flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white lg:h-[min(70vh,640px)] lg:min-h-[420px]`}>
-            <header className="border-b border-neutral-200 p-3">
+          {section === "conversations" && conversationView === "threads" && <section className={`message-card ${selectedThreadId || (isMobileViewport && !selectedCampaignId) ? "hidden lg:flex" : "flex"} h-[calc(100dvh-16rem)] min-h-[320px] min-w-0 flex-col overflow-hidden rounded-lg border border-neutral-200 bg-white lg:h-full lg:min-h-0`}>
+            <header className="shrink-0 border-b border-neutral-200 p-3">
               <div className="flex items-center gap-2">
                 {isMobileViewport && selectedCampaign && <button type="button" onClick={() => { setSelectedCampaignId(null); setSelectedThreadId(null); }} aria-label="Back to campaigns" className="shrink-0 rounded border border-neutral-200 p-1.5"><ArrowLeft size={13} /></button>}
                 <h2 className="truncate text-xs font-semibold">{selectedCampaign ? `${messages.find((message) => message.id === selectedCampaign.message_id)?.subject ?? "Campaign"} — Campaign Threads (${new Set(selectedCampaignThreads.map((thread) => thread.recipient_email.toLowerCase())).size} Contacts)` : "Campaign Threads"}</h2>
@@ -4292,28 +5253,40 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
               </div>}
               <label className="relative mt-2 block">
                 <Search size={13} className="absolute left-2.5 top-1/2 -translate-y-1/2 text-neutral-400" />
-                <input value={threadSearch} onChange={(event) => setThreadSearch(event.target.value)} aria-label="Search campaign contacts" placeholder={`Search contacts${selectedCampaign ? ` in ${messages.find((message) => message.id === selectedCampaign.message_id)?.subject ?? "campaign"}` : ""}...`} className="w-full rounded-md border border-neutral-200 py-2 pl-8 pr-2 text-[10px]" />
+                <input value={threadSearch} onChange={(event) => { setThreadSearch(event.target.value); setCampaignThreadsPageIndex(0); }} aria-label="Search campaign contacts" placeholder={`Search contacts${selectedCampaign ? ` in ${messages.find((message) => message.id === selectedCampaign.message_id)?.subject ?? "campaign"}` : ""}...`} className="w-full rounded-md border border-neutral-200 py-2 pl-8 pr-2 text-[10px]" />
               </label>
             </header>
-            <div className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto">
+            <div ref={campaignThreadsListRef} className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto">
               {!selectedCampaign ? <p className="p-4 text-[10px] text-neutral-500">Choose a campaign to view contacts.</p>
                   : visibleCampaignThreads.length === 0 ? <p className="p-4 text-[10px] text-neutral-500">{selectedCampaignThreads.length ? "No contacts match this search." : "This campaign has no recipient conversations yet."}</p>
-                    : visibleCampaignThreads.map((thread) => {
+                    : visibleCampaignThreadPage.map((thread) => {
                       const email = thread.recipient_email.toLowerCase();
                       const domain = contactProfiles[email]?.domain ?? emailDomain(thread.recipient_email);
                       const company = companyForDomain(domain);
                       const replies = campaignReplyCounts[thread.id] ?? 0;
+                      const unreadCount = unreadReplyCounts[thread.id] ?? 0;
+                      const rawPreview = latestReplySnippets[thread.id] ?? plainTextFromHtml(thread.body);
+                      const preview = campaignStatusFilter === "outbound" ? rawPreview : cleanReplyInboxPreview(
+                        rawPreview,
+                        displayNameForEmail(thread.recipient_email),
+                        thread.recipient_email,
+                      );
+                      const campaignName = messages.find((message) => message.id === selectedCampaign?.message_id)?.subject ?? "Campaign";
                       return <button key={thread.id} type="button" onClick={() => selectThread(thread.id)} aria-current={thread.id === selectedThreadId ? "true" : undefined} className={`flex w-full items-start gap-2 border-l-2 p-2.5 text-left transition-colors ${thread.id === selectedThreadId ? "border-l-primary-500 bg-primary-50" : "border-l-transparent hover:bg-neutral-50"}`}>
                         <span className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary-100 text-[10px] font-semibold text-primary-800">{initialsForEmail(thread.recipient_email)}</span>
                         <span className="min-w-0 flex-1">
-                          <span className="flex items-center justify-between gap-2"><span className="truncate text-[10px] font-semibold">{displayNameForEmail(thread.recipient_email)}</span><span className="rounded-full bg-neutral-100 px-1.5 py-0.5 text-[9px] text-neutral-500">{thread.status === "replied" ? "Replied" : "Active"}</span></span>
-                          <span className="mt-0.5 block truncate text-[9px] text-neutral-500">{company ? `${company} · ` : ""}{domain}</span>
-                          <span className="mt-1 block truncate text-[9px] text-neutral-500">{thread.body.replace(/<[^>]*>/g, " ").slice(0, 120)}</span>
-                          <span className={`mt-1 inline-block rounded-full px-1.5 py-0.5 text-[9px] ${replies ? "bg-green-50 text-green-700" : "bg-neutral-100 text-neutral-500"}`}>{replies ? `Replied · ${replies} msg${replies === 1 ? "" : "s"}` : "No reply yet"}</span>
+                          <span className="flex items-center justify-between gap-2"><span className="truncate text-[10px] font-semibold">{displayNameForEmail(thread.recipient_email)}</span><time className="shrink-0 text-[9px] text-neutral-400">{new Date(thread.last_activity_at).toLocaleDateString()}</time></span>
+                          <span className="mt-0.5 block truncate font-mono text-[9px] text-neutral-500">{thread.recipient_email}</span>
+                          <span className="mt-1 block truncate text-[9px] text-neutral-600">{preview || (company ? `${company} · ${domain}` : domain)}</span>
+                          <span className="mt-1 flex min-w-0 items-center justify-between gap-2">
+                            <span className="min-w-0 truncate rounded-full bg-primary-50 px-1.5 py-0.5 text-[9px] text-primary-700">{campaignName}</span>
+                            <span className="flex shrink-0 items-center gap-1"><ReplyCountBadge count={unreadCount} /><span className={`rounded-full px-1.5 py-0.5 text-[9px] ${replies ? "bg-green-50 text-green-700" : "bg-neutral-100 text-neutral-500"}`}>{replies ? `${replies} replies` : "No reply"}</span></span>
+                          </span>
                         </span>
                       </button>;
                     })}
             </div>
+            <ListPagination pageIndex={campaignThreadsPage.pageIndex} totalItems={visibleCampaignThreads.length} onPageChange={setCampaignThreadsPageIndex} label="Campaign conversations" />
           </section>}
           {(section === "templates" || section === "saved") && editorOpen && (
           <div className="message-card rounded-2xl border border-neutral-200 bg-white p-6 shadow-sm">
@@ -4486,7 +5459,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             </div>}
           </section>}
 
-          {section === "bounces" && <section className="message-card overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm">
+          {section === "bounces" && <section className="bounce-failures-panel message-card overflow-hidden rounded-2xl border border-neutral-200 bg-white shadow-sm">
             <header className="flex flex-wrap items-center justify-between gap-4 border-b border-neutral-200 p-5">
               <div>
                 <h2 className="font-semibold">Bounces &amp; Failures</h2>
@@ -4516,7 +5489,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             </header>
             {loading ? <NetvantagePreloader statusText="Loading delivery diagnostics..." /> : <>
               <section aria-labelledby="hard-bounces-heading" className="border-b border-neutral-200">
-                <header className="border-b border-neutral-100 bg-red-50/50 px-5 py-3"><h3 id="hard-bounces-heading" className="text-sm font-semibold text-red-800">Hard Bounces <span className="text-xs font-normal text-red-700">({hardBounceRecords.length})</span></h3><p className="mt-1 text-xs text-red-700">Invalid, inactive, or unreachable addresses. Removing one purges only your account’s matching records.</p></header>
+                <header className="bounce-failure-group-header border-b border-neutral-100 bg-white px-5 py-3"><h3 id="hard-bounces-heading" className="text-sm font-semibold text-red-800">Hard Bounces <span className="text-xs font-normal text-red-700">({hardBounceRecords.length})</span></h3><p className="mt-1 text-xs text-red-700">Invalid, inactive, or unreachable addresses. Removing one purges only your account’s matching records.</p></header>
                 {hardBounceRecords.length === 0 ? <p className="p-5 text-sm text-neutral-500">No hard bounces recorded.</p> : <div className="divide-y divide-neutral-100">
                   {hardBounceRecords.map((record) => {
                     const suppressed = suppressedRecipients.has(record.recipient.toLowerCase());
@@ -4539,7 +5512,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                 </div>}
               </section>
               <section aria-labelledby="soft-failures-heading">
-                <header className="border-b border-neutral-100 bg-amber-50/50 px-5 py-3"><h3 id="soft-failures-heading" className="text-sm font-semibold text-amber-900">Soft Failures <span className="text-xs font-normal text-amber-800">({softFailureRecords.length})</span></h3><p className="mt-1 text-xs text-amber-800">Temporary SMTP errors, timeouts, and throttling remain in the queue and can be resumed safely.</p></header>
+                <header className="bounce-failure-group-header border-b border-neutral-100 bg-white px-5 py-3"><h3 id="soft-failures-heading" className="text-sm font-semibold text-amber-900">Soft Failures <span className="text-xs font-normal text-amber-800">({softFailureRecords.length})</span></h3><p className="mt-1 text-xs text-amber-800">Temporary SMTP errors, timeouts, and throttling remain in the queue and can be resumed safely.</p></header>
                 {softFailureRecords.length === 0 ? <p className="p-5 text-sm text-neutral-500">No retryable soft failures recorded.</p> : <div className="divide-y divide-neutral-100">
                   {softFailureRecords.map((record) => <article key={record.key} className="flex flex-col gap-3 p-5 sm:flex-row sm:items-start sm:justify-between">
                     <div className="min-w-0 flex-1">
@@ -4559,7 +5532,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             </>}
           </section>}
 
-          {(section === "conversations" || (section === "replyInbox" && selectedThreadId !== null)) && (conversationView === "mailbox" || conversationView === "threads") && <section className={`message-card min-w-0 rounded-lg border border-neutral-200 bg-white shadow-sm ${conversationView === "threads" ? `${isMobileViewport && !selectedThreadId ? "hidden lg:flex" : "flex"} min-h-[640px] flex-col overflow-visible lg:h-[min(88vh,920px)] lg:min-h-[760px] lg:overflow-hidden` : "overflow-hidden"}`}>
+          {(section === "conversations" || (section === "replyInbox" && selectedThreadId !== null)) && (conversationView === "mailbox" || conversationView === "threads") && <section className={`message-card min-w-0 rounded-lg border border-neutral-200 bg-white shadow-sm ${conversationView === "threads" ? `${isMobileViewport && !selectedThreadId ? "hidden lg:flex" : "flex"} ${isMobileThreadFocus ? "fixed inset-x-0 top-16 bottom-0 z-30 h-auto min-h-0 rounded-none border-x-0 border-b-0" : "h-[calc(100dvh-16rem)] min-h-[320px]"} flex-col overflow-hidden lg:h-full lg:min-h-0` : isMobileMailboxMessageFocus ? "fixed inset-x-0 top-16 bottom-0 z-30 flex min-h-0 flex-col overflow-hidden rounded-none border-x-0 border-b-0" : "min-h-[calc(100dvh-16rem)] overflow-hidden"}`}>
             {selectedThreadId ? (() => {
               const thread = threads.find((item) => item.id === selectedThreadId);
               if (!thread) return <p className="p-5 text-sm text-neutral-500">Conversation not found. Refresh the history and try again.</p>;
@@ -4596,32 +5569,110 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     replyBranding,
                   )
                 : "";
+              const originalMessageBody = isHtmlOrigin
+                ? <ThreadHtmlPreview html={originalHtmlBody} subject={thread.subject} fitContent />
+                : <div className="message-thread-copy mt-1 min-w-0 max-w-full overflow-x-hidden"><pre className="max-w-full whitespace-pre-wrap break-words font-sans text-sm text-neutral-700 [overflow-wrap:anywhere]">{thread.body}</pre></div>;
+              const originalMessageCard = <article key={`original-${thread.id}`} className="message-thread-sent ml-auto min-w-0 max-w-full rounded-xl border border-primary-200 border-l-4 border-l-primary-600 bg-primary-50 p-1.5 sm:max-w-[96%] sm:p-3 lg:p-2">
+                <div className="flex min-w-0 items-center justify-between gap-2 rounded-md bg-primary-100/70 px-2 py-1 text-[11px] font-semibold text-primary-800 sm:text-xs">
+                  <span className="truncate">Your Sent Email</span>
+                  <time className="shrink-0 text-[10px] font-medium text-neutral-600">{thread.status} · {thread.sent_at ? new Date(thread.sent_at).toLocaleString() : "Send pending"}</time>
+                </div>
+                <div className="mt-1">{originalMessageBody}</div>
+                <details className="mt-2 hidden border-t border-primary-200/70 pt-2 text-xs lg:block">
+                  <summary className="cursor-pointer select-none text-neutral-500 hover:text-neutral-700">Technical details</summary>
+                  <div className="mt-2 flex min-w-0 items-center gap-2">
+                    <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-neutral-500" title={providerMessageId}>Message-ID: {providerMessageId}</span>
+                    <button type="button" onClick={() => void copyMessageId(providerMessageId)} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-neutral-200 px-2 py-1 text-[10px] font-medium text-neutral-600 hover:text-primary-700"><Copy size={12} />Copy</button>
+                  </div>
+                </details>
+              </article>;
+              const threadReplyCards = threadReplies.map((reply) => {
+                const replySubject = reply.subject?.trim() || thread.subject;
+                const replyToEmail = reply.direction === "inbound"
+                  ? (reply.received_at_address || reply.reply_to_address || reply.recipient_email).trim()
+                  : "";
+                const replyMessageBody = reply.body_html && reply.direction === "outbound" && (isHtmlOrigin || isHtmlEmailContent(reply.body_html))
+                  ? <ThreadHtmlPreview html={htmlWithInlineAttachmentUrls(cleanReplyHtml(reply.body_html), reply.attachments ?? [])} subject={replySubject} fitContent />
+                  : reply.body_html
+                    ? <div className="message-thread-copy mt-1 min-w-0 max-w-full overflow-x-hidden break-words text-sm text-neutral-700 [overflow-wrap:anywhere]" dangerouslySetInnerHTML={{ __html: sanitizeReplyComposerHtml(htmlWithInlineAttachmentUrls(cleanReplyHtml(reply.body_html), reply.attachments ?? [])) }} />
+                    : <div className="message-thread-copy mt-1 min-w-0 max-w-full overflow-x-hidden"><pre className="max-w-full whitespace-pre-wrap break-words font-sans text-sm text-neutral-700 [overflow-wrap:anywhere]">{cleanReplyText(reply.body_text)}</pre></div>;
+                return <article key={reply.id} className={`message-thread-${reply.direction === "inbound" ? "reply" : "sent"} min-w-0 max-w-full rounded-xl border border-l-4 p-1.5 shadow-sm sm:max-w-[96%] sm:p-3 lg:p-2 ${reply.direction === "inbound" ? "mr-auto border-green-200 border-l-green-600 bg-green-50" : "ml-auto border-primary-200 border-l-primary-600 bg-primary-50"}`}>
+                <div className={`flex min-w-0 items-center justify-between gap-2 rounded-md px-2 py-1 text-[11px] font-semibold sm:text-xs ${reply.direction === "inbound" ? "reply-pill-header-inbound border border-green-200/80 bg-green-100/70 text-green-800" : "bg-primary-100/70 text-primary-800"}`}>
+                  <span className="min-w-0 flex-1">
+                    <span className="block truncate">{reply.direction === "inbound" ? "Recipient Reply" : "Your Sent Reply"}</span>
+                    {replyToEmail && <span className="block truncate text-[10px] font-normal opacity-80 sm:inline sm:pl-2 sm:text-[11px]" title={`Reply received at ${replyToEmail}`}>To: {replyToEmail}</span>}
+                  </span>
+                  <time className="shrink-0 text-[10px] font-medium text-neutral-600">{reply.direction === "inbound" ? "Replied" : reply.status} · {new Date(reply.created_at).toLocaleString()}</time>
+                </div>
+                <div className="mt-1">{replyMessageBody}<AttachmentCards attachments={reply.attachments ?? []} /></div>
+                {reply.direction === "inbound" && <details className="mt-2 hidden border-t border-green-200/70 pt-2 text-xs lg:block">
+                  <summary className="cursor-pointer select-none text-neutral-500 hover:text-neutral-700">Technical details</summary>
+                  <div className="mt-2 space-y-1 break-all font-mono text-[10px] text-neutral-500">
+                    <p>Message-ID: {reply.provider_message_id ?? "Unavailable"}</p>
+                    {(reply.in_reply_to_ids ?? []).map((id, index) => <p key={`in-reply-to-${index}`}>In-Reply-To: {id}</p>)}
+                    {(reply.references_ids ?? []).map((id, index) => <p key={`reference-${index}`}>References: {id}</p>)}
+                  </div>
+                </details>}
+                {reply.direction === "outbound" && reply.status === "queued" && <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800" role="status">
+                  {reply.error_detail ?? "Queued — SMTP hourly limit reached."}
+                  {reply.scheduled_send_at && <> Scheduled to send at {new Date(reply.scheduled_send_at).toLocaleString()}.{new Date(reply.scheduled_send_at).getTime() > clockNow && <> Resuming in {countdownText(reply.scheduled_send_at, clockNow)}.</>}</>}
+                </p>}
+                {reply.direction === "outbound" && reply.status === "sending" && <p className="mt-2 text-xs text-primary-700" role="status">Sending reply…</p>}
+                {reply.direction === "outbound" && reply.status === "failed" && <div className="mt-2 rounded-lg border border-red-200 bg-red-50 p-2.5">
+                  <p className="text-xs text-red-700">{reply.error_detail ?? "Reply delivery failed. You can try sending again."}</p>
+                  <div className="mt-2 flex gap-2">
+                    <button type="button" onClick={() => void retryFailedReply(reply)} disabled={Boolean(replyActionId)} className="inline-flex min-h-8 items-center gap-1.5 rounded-md bg-primary-600 px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50">
+                      {replyActionId === reply.id ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}Resend
+                    </button>
+                    <button type="button" onClick={() => void deleteFailedReply(reply)} disabled={Boolean(replyActionId)} className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 disabled:opacity-50">
+                      {replyActionId === reply.id ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}Delete
+                    </button>
+                  </div>
+                </div>}
+                {reply.notification_error && <p className="mt-2 text-xs text-amber-700">The email alert could not be sent: {reply.notification_error}</p>}
+                </article>;
+              });
+              const threadTimeline = [
+                ...[
+                  { createdAt: thread.sent_at ?? thread.created_at, card: originalMessageCard },
+                  ...threadReplies.map((reply, index) => ({
+                    createdAt: reply.created_at,
+                    card: threadReplyCards[index],
+                  })),
+                ].sort((left, right) => right.createdAt.localeCompare(left.createdAt))
+                  .map((message) => ({ type: "message" as const, ...message })),
+                ...threadEvents.map((event) => ({
+                  type: "event" as const,
+                  createdAt: event.occurred_at,
+                  event,
+                })),
+              ];
               return <>
-                <header className="flex flex-col gap-3 border-b border-neutral-200 p-3 sm:flex-row sm:items-center sm:justify-between sm:p-5">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <button onClick={() => { setSelectedThreadId(null); setDeliveryLogOpen(false); }} aria-label={section === "replyInbox" ? "Back to Reply Inbox" : "Back to conversations"} className="shrink-0 rounded-lg border border-neutral-200 p-2"><ArrowLeft size={16} /></button>
-                    <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-full bg-primary-100 text-xs font-semibold text-primary-800">{initialsForEmail(thread.recipient_email)}</div>
+                <header className={`flex min-w-0 shrink-0 flex-col gap-1 border-b border-neutral-200 p-1.5 sm:flex-row sm:items-center sm:justify-between lg:gap-2 lg:p-3 ${isThreadReaderFocus ? "lg:p-2" : ""}`}>
+                  <div className="flex min-w-0 items-center gap-2">
+                    <button onClick={() => { suppressDesktopThreadAutoSelectRef.current = section === "conversations" && conversationView === "threads"; setReplyComposerOpen(false); setDeliveryLogOpen(false); setSelectedThreadId(null); }} aria-label={section === "replyInbox" ? "Back to Reply Inbox" : "Back to conversations"} className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-neutral-200 px-1.5 text-[11px] font-medium"><ArrowLeft size={14} /><span className="lg:hidden">Back</span></button>
+                    <div className="flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-primary-100 text-[11px] font-semibold text-primary-800">{initialsForEmail(thread.recipient_email)}</div>
                     <div className="min-w-0 flex-1">
-                      <h2 className="truncate font-semibold">{displayNameForEmail(thread.recipient_email)}</h2>
-                      <p className="mt-1 truncate font-mono text-xs text-neutral-500">{thread.recipient_email}</p>
-                      <p className="mt-1 truncate text-xs text-neutral-400">{contactProfiles[thread.recipient_email.toLowerCase()]?.domain ?? emailDomain(thread.recipient_email)} · {threadCountByRecipient[thread.recipient_email.toLowerCase()] ?? 1} prior thread{(threadCountByRecipient[thread.recipient_email.toLowerCase()] ?? 1) === 1 ? "" : "s"}</p>
+                      <h2 className="truncate text-sm font-semibold">{displayNameForEmail(thread.recipient_email)}</h2>
+                      <p className="truncate font-mono text-[10px] text-neutral-500 sm:text-xs">{thread.recipient_email}</p>
+                      <p className="mt-0.5 hidden truncate text-[10px] text-neutral-400 sm:block lg:hidden">{contactProfiles[thread.recipient_email.toLowerCase()]?.domain ?? emailDomain(thread.recipient_email)} · {threadCountByRecipient[thread.recipient_email.toLowerCase()] ?? 1} prior thread{(threadCountByRecipient[thread.recipient_email.toLowerCase()] ?? 1) === 1 ? "" : "s"}</p>
                     </div>
                   </div>
-                  <div className="flex flex-wrap items-center gap-2">
-                    <a href={`mailto:${thread.recipient_email}`} aria-label={`Email ${thread.recipient_email}`} title="Open email" className="rounded border border-neutral-200 p-1.5 text-neutral-500 hover:text-primary-700"><Mail size={13} /></a>
+                  <div className="flex min-w-0 flex-nowrap items-center gap-1.5 overflow-x-auto pb-0.5 sm:flex-wrap sm:overflow-visible sm:pb-0">
+                    <a href={`mailto:${thread.recipient_email}`} aria-label={`Email ${thread.recipient_email}`} title="Open email" className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded border border-neutral-200 text-neutral-500 hover:text-primary-700"><Mail size={13} /></a>
                     <ReplyCountBadge count={threadReplyCount} />
-                    <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-xs font-medium text-neutral-700">{thread.status}</span>
+                    <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-1 text-[10px] font-medium text-neutral-700">{thread.status}</span>
                     {threadAttempts.length > 0 && <button
                       type="button"
                       onClick={() => setDeliveryLogOpen((open) => !open)}
                       aria-expanded={deliveryLogOpen}
                       aria-controls={`delivery-log-${thread.id}`}
-                      className="inline-flex min-h-9 items-center gap-1.5 rounded-full border border-neutral-200 px-3 py-1 text-xs font-medium text-neutral-700 hover:border-primary-300 hover:text-primary-700"
+                      className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-full border border-neutral-200 px-2 py-1 text-[10px] font-medium text-neutral-700 hover:border-primary-300 hover:text-primary-700"
                     ><Clock size={13} />Delivery log ({threadAttempts.length})</button>}
-                    <button type="button" onClick={() => void deleteConversation(thread)} aria-label={`Delete conversation with ${thread.recipient_email}`} title="Delete conversation" className="rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
+                    <button type="button" onClick={() => void deleteConversation(thread)} aria-label={`Delete conversation with ${thread.recipient_email}`} title="Delete conversation" className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-neutral-200 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={14} /></button>
                   </div>
                 </header>
-                {threadAttempts.length > 0 && <section id={`delivery-log-${thread.id}`} aria-label="Delivery log" hidden={!deliveryLogOpen} className="border-b border-neutral-200 bg-neutral-50 p-4 sm:px-5">
+                {threadAttempts.length > 0 && <section id={`delivery-log-${thread.id}`} aria-label="Delivery log" hidden={!deliveryLogOpen} className="max-h-[22dvh] shrink-0 overflow-y-auto border-b border-neutral-200 bg-neutral-50 p-4 sm:px-5">
                   <h3 className="mb-2 text-xs font-semibold uppercase tracking-wide text-neutral-600">Delivery attempt history</h3>
                   <div className="space-y-2">
                     {threadAttempts.map((attempt) => <article key={attempt.id} className="flex flex-wrap items-start justify-between gap-2 rounded-lg border border-neutral-200 bg-white p-3 text-xs">
@@ -4631,64 +5682,35 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     </article>)}
                   </div>
                 </section>}
-                <div className="flex flex-wrap items-center gap-1.5 border-b border-neutral-200 px-3 py-2 text-[9px]">
+                {!isThreadReaderFocus && <div className="flex shrink-0 flex-wrap items-center gap-1.5 border-b border-neutral-200 px-2 py-1.5 text-[9px] lg:py-1">
                   <span className="rounded-full bg-primary-50 px-2 py-1 font-medium text-primary-700">Campaign: {messages.find((message) => message.id === thread.message_id)?.subject ?? "Campaign"}</span>
                   {threadReplyCount > 0 && <span className="rounded-full bg-green-50 px-2 py-1 font-medium text-green-700">Reply received</span>}
+                </div>}
+                <div
+                  key={thread.id}
+                  className="flex min-h-0 min-w-0 flex-1 flex-col-reverse gap-y-1.5 overflow-x-clip overflow-y-auto overscroll-y-contain p-1.5 [overflow-anchor:auto] sm:gap-y-2 sm:p-3 lg:p-2"
+                >
+                  {threadTimeline.map((item) => item.type === "message"
+                    ? item.card
+                    : <p key={item.event.id} className="min-w-0 break-words text-center text-xs text-neutral-500 [overflow-wrap:anywhere]">
+                      {item.event.event_type} · {new Date(item.event.occurred_at).toLocaleString()}{item.event.detail ? ` · ${item.event.detail}` : ""}
+                    </p>)}
                 </div>
-                <div className="min-h-[520px] min-w-0 flex-1 space-y-3 overflow-visible p-3 sm:space-y-4 sm:p-4 lg:min-h-[420px] lg:overflow-y-auto">
-                  <article className="message-thread-sent ml-auto min-w-0 max-w-[88%] rounded-2xl border border-primary-200 border-l-4 border-l-primary-600 bg-primary-50 p-3 shadow-sm sm:p-4">
-                    <div className="flex flex-wrap justify-between gap-2 text-xs text-neutral-500"><span>Sent from {thread.sender_email}</span><time>{thread.sent_at ? new Date(thread.sent_at).toLocaleString() : "Send pending"}</time></div>
-                    <h3 className="mt-2 text-sm font-semibold text-neutral-800">{thread.subject}</h3>
-                    {isHtmlOrigin
-                      ? <ThreadHtmlPreview html={originalHtmlBody} subject={thread.subject} />
-                      : <div className="message-thread-copy mt-2 min-w-0 max-w-full overflow-x-auto"><pre className="max-w-full whitespace-pre-wrap break-words font-sans text-sm text-neutral-700 [overflow-wrap:anywhere]">{thread.body}</pre></div>}
-                    <details className="mt-3 border-t border-primary-200/70 pt-2 text-xs">
-                      <summary className="cursor-pointer select-none text-neutral-500 hover:text-neutral-700">Technical details</summary>
-                      <div className="mt-2 flex min-w-0 items-center gap-2">
-                        <span className="min-w-0 flex-1 truncate font-mono text-[10px] text-neutral-500" title={providerMessageId}>Message-ID: {providerMessageId}</span>
-                        <button type="button" onClick={() => void copyMessageId(providerMessageId)} className="inline-flex shrink-0 items-center gap-1 rounded-md border border-neutral-200 px-2 py-1 text-[10px] font-medium text-neutral-600 hover:text-primary-700"><Copy size={12} />Copy</button>
-                      </div>
-                    </details>
-                  </article>
-                  {threadReplies.map((reply) => <article key={reply.id} className={`message-thread-${reply.direction === "inbound" ? "reply" : "sent"} min-w-0 max-w-[88%] rounded-2xl border border-l-4 p-3 shadow-sm sm:p-4 ${reply.direction === "inbound" ? "mr-auto border-green-200 border-l-green-600 bg-green-50" : "ml-auto border-primary-200 border-l-primary-600 bg-primary-50"}`}>
-                    <div className="flex flex-wrap justify-between gap-2 text-xs text-neutral-500"><span>{reply.direction === "inbound" ? "Lead" : "You"}</span><time>{new Date(reply.created_at).toLocaleString()}</time></div>
-                    {reply.subject && <h3 className="mt-2 text-sm font-semibold text-neutral-800">{reply.subject}</h3>}
-                    {reply.body_html && reply.direction === "outbound" && (isHtmlOrigin || isHtmlEmailContent(reply.body_html))
-                      ? <ThreadHtmlPreview html={htmlWithInlineAttachmentUrls(cleanReplyHtml(reply.body_html), reply.attachments ?? [])} subject={reply.subject ?? thread.subject} />
-                      : reply.body_html
-                        ? <div className="message-thread-copy mt-2 min-w-0 max-w-full overflow-x-auto break-words text-sm text-neutral-700 [overflow-wrap:anywhere]" dangerouslySetInnerHTML={{ __html: sanitizeReplyComposerHtml(htmlWithInlineAttachmentUrls(cleanReplyHtml(reply.body_html), reply.attachments ?? [])) }} />
-                      : <div className="message-thread-copy mt-2 min-w-0 max-w-full overflow-x-auto"><pre className="max-w-full whitespace-pre-wrap break-words font-sans text-sm text-neutral-700 [overflow-wrap:anywhere]">{cleanReplyText(reply.body_text)}</pre></div>}
-                    <AttachmentCards attachments={reply.attachments ?? []} />
-                    {reply.direction === "outbound" && reply.status === "queued" && <p className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800" role="status">
-                      {reply.error_detail ?? "Queued — SMTP hourly limit reached."}
-                      {reply.scheduled_send_at && <> Scheduled to send at {new Date(reply.scheduled_send_at).toLocaleString()}.{new Date(reply.scheduled_send_at).getTime() > clockNow && <> Resuming in {countdownText(reply.scheduled_send_at, clockNow)}.</>}</>}
-                    </p>}
-                    {reply.direction === "outbound" && reply.status === "sending" && <p className="mt-2 text-xs text-primary-700" role="status">Sending reply…</p>}
-                    {reply.direction === "outbound" && reply.status === "failed" && <div className="mt-2 rounded-lg border border-red-200 bg-red-50 p-2.5">
-                      <p className="text-xs text-red-700">{reply.error_detail ?? "Reply delivery failed. You can try sending again."}</p>
-                      <div className="mt-2 flex gap-2">
-                        <button type="button" onClick={() => void retryFailedReply(reply)} disabled={Boolean(replyActionId)} className="inline-flex min-h-8 items-center gap-1.5 rounded-md bg-primary-600 px-2.5 py-1.5 text-xs font-medium text-white disabled:opacity-50">
-                          {replyActionId === reply.id ? <Loader2 size={12} className="animate-spin" /> : <RefreshCw size={12} />}Resend
-                        </button>
-                        <button type="button" onClick={() => void deleteFailedReply(reply)} disabled={Boolean(replyActionId)} className="inline-flex min-h-8 items-center gap-1.5 rounded-md border border-red-200 bg-white px-2.5 py-1.5 text-xs font-medium text-red-700 disabled:opacity-50">
-                          {replyActionId === reply.id ? <Loader2 size={12} className="animate-spin" /> : <Trash2 size={12} />}Delete
-                        </button>
-                      </div>
-                    </div>}
-                    {reply.notification_error && <p className="mt-2 text-xs text-amber-700">The email alert could not be sent: {reply.notification_error}</p>}
-                  </article>)}
-                  {threadEvents.map((event) => <p key={event.id} className="text-center text-xs text-neutral-500">
-                    {event.event_type} · {new Date(event.occurred_at).toLocaleString()}{event.detail ? ` · ${event.detail}` : ""}
-                  </p>)}
-                </div>
-                <form onSubmit={(event) => {
+                {isThreadReaderFocus ? <div className="message-reply-composer flex min-h-11 shrink-0 items-center justify-between gap-3 border-t border-neutral-200 bg-white px-3 py-1.5">
+                  <span className="text-xs text-neutral-500">Composer minimized for reading</span>
+                  <button type="button" onClick={() => setReplyComposerOpen(true)} className="inline-flex min-h-9 shrink-0 items-center gap-1.5 rounded-lg bg-primary-600 px-3 text-xs font-medium text-white hover:bg-primary-700">
+                    <Edit2 size={13} />Compose reply
+                  </button>
+                </div> : <form onSubmit={(event) => {
                   event.preventDefault();
                   if (generatingReplyPreview) return;
                   if (isHtmlOrigin) void openReplyHtmlPreview(thread, inheritedReplyStyleId, replyBranding);
                   else void sendReply();
-                }} className="message-reply-composer min-w-0 shrink-0 border-t border-neutral-200 bg-white p-2">
-                  <div className="mb-2 flex min-w-0 flex-wrap items-center gap-1.5">
-                    <div className="flex max-w-full flex-wrap items-center gap-0.5 rounded-lg border border-neutral-200 p-0.5" role="toolbar" aria-label="Reply formatting">
+                }} className="message-reply-composer relative z-10 min-w-0 shrink-0 border-t border-neutral-200 bg-white p-1.5 lg:p-2">
+                  <div className="mb-1 flex min-w-0 flex-nowrap items-center gap-1 overflow-x-auto">
+                    <div className="flex min-w-max flex-none items-center gap-1 sm:contents">
+                    <div className="min-w-max flex-none">
+                    <div className="flex w-max flex-nowrap items-center gap-0 rounded-lg border border-neutral-200 p-0.5 sm:max-w-none sm:gap-0.5" role="toolbar" aria-label="Reply formatting">
                       <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyReplyFormat("bold")} aria-label="Bold" title="Bold" className="rounded p-1 hover:bg-neutral-100"><Bold size={13} /></button>
                       <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyReplyFormat("italic")} aria-label="Italic" title="Italic" className="rounded p-1 hover:bg-neutral-100"><Italic size={13} /></button>
                       <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyReplyFormat("underline")} aria-label="Underline" title="Underline" className="rounded p-1 hover:bg-neutral-100"><Underline size={13} /></button>
@@ -4704,22 +5726,28 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                       }} aria-label="Insert link" title="Insert link" className="rounded p-1 hover:bg-neutral-100"><Link2 size={13} /></button>
                       <button type="button" onMouseDown={(event) => event.preventDefault()} onClick={() => applyReplyFormat("removeFormat")} aria-label="Clear formatting" title="Clear formatting" className="rounded p-1 hover:bg-neutral-100"><RemoveFormatting size={13} /></button>
                     </div>
-                    <select aria-label="Insert email template" value={replyTemplateId} onChange={(event) => {
+                    </div>
+                    <select aria-label="Insert email template" title="Insert saved template" value={replyTemplateId} onChange={(event) => {
                       const id = event.target.value;
                       setReplyTemplateId(id);
                       if (id) insertTemplateIntoReply(id);
-                    }} className="min-w-24 flex-1 rounded-lg border border-neutral-200 bg-white px-2 py-1.5 text-[10px]">
+                    }} className="min-h-8 w-20 shrink-0 truncate rounded-lg border border-neutral-200 bg-white px-1 py-1 text-[9px] sm:min-h-9 sm:min-w-24 sm:flex-1 sm:w-auto sm:px-2 sm:py-1.5 sm:text-[10px]">
                       <option value="">Insert saved template…</option>
                       {templateMessages.map((template) => <option key={template.id} value={template.id}>{template.subject}</option>)}
                     </select>
+                    </div>
+                    <div className="flex min-w-max flex-none items-center gap-1.5 sm:contents">
                     {replyTemplateId && templateMessages.find((template) => template.id === replyTemplateId)?.format === "html" && <button type="button" onClick={() => {
                       const template = templateMessages.find((item) => item.id === replyTemplateId);
                       if (template) openHtmlSamples(template.html_source_text ?? plainTextFromHtml(template.body), template);
-                    }} className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 px-2 py-1.5 text-[10px]"><Eye size={12} />Preview</button>}
-                    <button type="button" onClick={() => replyImageInputRef.current?.click()} className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 px-2 py-1.5 text-[10px]"><Plus size={12} />Image</button>
-                    <button type="button" onClick={() => replyFileInputRef.current?.click()} className="inline-flex items-center gap-1 rounded-lg border border-neutral-200 px-2 py-1.5 text-[10px]"><Paperclip size={12} />File</button>
+                    }} className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-neutral-200 px-2 py-1.5 text-[10px]"><Eye size={12} /><span className="hidden sm:inline">Preview</span></button>}
+                    <button type="button" onClick={() => replyImageInputRef.current?.click()} aria-label="Add image attachment" title="Add image attachment" className="inline-flex min-h-8 min-w-7 shrink-0 items-center justify-center gap-1 rounded-lg border border-neutral-200 px-1 py-1.5 text-[10px] sm:min-h-9 sm:min-w-9 sm:px-2"><Plus size={12} /><span className="hidden sm:inline">Image</span></button>
+                    <button type="button" onClick={() => replyFileInputRef.current?.click()} aria-label="Add file attachment" title="Add file attachment" className="inline-flex min-h-8 min-w-7 shrink-0 items-center justify-center gap-1 rounded-lg border border-neutral-200 px-1 py-1.5 text-[10px] sm:min-h-9 sm:min-w-9 sm:px-2"><Paperclip size={12} /><span className="hidden sm:inline">File</span></button>
+                    </div>
                     <input ref={replyImageInputRef} type="file" accept="image/jpeg,image/png,image/gif,image/webp" multiple hidden onChange={(event) => { void uploadReplyFiles(event.target.files, true); event.target.value = ""; }} />
                     <input ref={replyFileInputRef} type="file" accept=".pdf,.txt,.csv,.doc,.docx,.xlsx,image/jpeg,image/png,image/gif,image/webp" multiple hidden onChange={(event) => { void uploadReplyFiles(event.target.files, false); event.target.value = ""; }} />
+                    {(replyDraft.trim() || replyDraftHtml.trim() || replyAttachments.length > 0) && <button type="button" onClick={discardReplyDraft} disabled={sendingReply} className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-red-200 px-2 text-[10px] font-medium text-red-700 hover:bg-red-50 disabled:opacity-50">Discard draft</button>}
+                    {isActiveThreadView && <button type="button" onClick={() => setReplyComposerOpen(false)} className="inline-flex min-h-8 shrink-0 items-center rounded-lg border border-neutral-200 px-2 text-[10px] font-medium text-neutral-600 hover:bg-neutral-50">Reading view</button>}
                   </div>
                   <div
                     ref={replyEditorRef}
@@ -4729,51 +5757,60 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     aria-multiline="true"
                     suppressContentEditableWarning
                     onInput={syncReplyEditorState}
-                    className="min-h-[76px] max-h-[180px] w-full overflow-y-auto rounded-lg border border-neutral-200 bg-white px-3 py-2 text-sm outline-none focus:border-primary-400 focus:ring-2 focus:ring-primary-100"
+                    className="min-h-[52px] max-h-[96px] w-full overflow-y-auto rounded-lg border border-neutral-200 bg-white px-2 py-1.5 text-sm outline-none focus:border-primary-400 focus:ring-2 focus:ring-primary-100 lg:min-h-[48px] lg:max-h-[96px] lg:px-2 lg:py-1.5"
                     data-placeholder="Write a reply..."
                   />
-                  {liveReplyHtml && <details className="mt-2 rounded-lg border border-primary-100 bg-primary-50 p-2">
+                  {liveReplyHtml && <details className="mt-1.5 max-h-24 overflow-y-auto overscroll-y-contain rounded-lg border border-primary-100 bg-primary-50 p-2 lg:mt-2">
                     <summary className="cursor-pointer text-xs font-medium text-primary-700">Live preview · inherited {HTML_EMAIL_STYLES.find((style) => style.id === inheritedReplyStyleId)?.name} style</summary>
-                    <ThreadHtmlPreview html={liveReplyHtml} subject={thread.subject} />
+                    <ThreadHtmlPreview
+                      html={liveReplyHtml}
+                      subject={thread.subject}
+                      inlineImages={replyAttachments.filter((attachment) => attachment.inline)}
+                      fitContent
+                    />
                   </details>}
-                  {replyAttachments.length > 0 && <div className="mt-2 flex min-w-0 max-w-full flex-wrap gap-2" aria-label="Reply attachments">
+                  {replyAttachments.length > 0 && <div className="mt-1.5 flex max-h-20 min-w-0 max-w-full flex-wrap gap-2 overflow-y-auto overscroll-y-contain lg:mt-2" aria-label="Reply attachments">
                     {replyAttachments.map((attachment) => <div key={attachment.id} className="flex min-w-0 max-w-full items-center gap-2 rounded-lg border border-neutral-200 bg-neutral-50 p-2">
                       {attachment.previewUrl ? <img src={attachment.previewUrl} alt={`Preview of ${attachment.name}`} className="h-10 w-10 rounded object-cover" /> : <FileText size={17} className="text-neutral-500" />}
-                      <span className="max-w-40 truncate text-xs">{attachment.name}</span>
+                      <span className="min-w-0 max-w-full flex-1 break-all text-xs [overflow-wrap:anywhere]">{attachment.name}</span>
                       <button type="button" onClick={() => removeReplyAttachment(attachment)} aria-label={`Remove ${attachment.name}`} className="rounded p-1 text-neutral-500 hover:text-red-600"><X size={14} /></button>
                     </div>)}
                   </div>}
-                  <div className="mt-2 flex min-w-0 flex-wrap items-center justify-between gap-2">
-                    <p className="min-w-0 flex-1 text-[10px] text-neutral-500">Replies use your SMTP account and are logged in this conversation.</p>
-                    {isHtmlOrigin && <button type="button" onClick={() => void openReplyHtmlPreview(thread, inheritedReplyStyleId, replyBranding)} disabled={sendingReply || generatingReplyPreview} aria-busy={generatingReplyPreview} className="inline-flex min-h-9 shrink-0 items-center justify-center gap-2 rounded-lg border border-primary-200 px-3 py-1.5 text-xs font-medium text-primary-700 hover:bg-primary-50 disabled:opacity-50">{generatingReplyPreview ? <Loader2 className="animate-spin" size={13} /> : <Eye size={13} />}{generatingReplyPreview ? "Generating preview…" : "Preview HTML Reply"}</button>}
-                    <button disabled={sendingReply || (!replyDraft.trim() && !replyAttachments.length)} className="inline-flex min-h-9 shrink-0 items-center justify-center gap-2 rounded-lg bg-primary-600 px-3 py-1.5 text-xs font-medium text-white disabled:opacity-50">{sendingReply ? <Loader2 className="animate-spin" size={13} /> : <Send size={13} />}Send reply</button>
+                  <div className="mt-1.5 min-w-0 space-y-1.5">
+                    <p className="hidden w-full text-[10px] leading-snug text-neutral-500 sm:block lg:hidden">Replies use your SMTP account and are logged in this conversation.</p>
+                    <div className={`grid min-w-0 gap-2 ${isHtmlOrigin ? "grid-cols-2" : "grid-cols-1 sm:flex sm:justify-end"}`}>
+                      {isHtmlOrigin && <button type="button" onClick={() => void openReplyHtmlPreview(thread, inheritedReplyStyleId, replyBranding)} disabled={sendingReply || generatingReplyPreview} aria-busy={generatingReplyPreview} className="inline-flex min-h-11 min-w-0 w-full items-center justify-center gap-1 rounded-lg border border-primary-200 px-2 py-1.5 text-[11px] font-medium text-primary-700 hover:bg-primary-50 disabled:opacity-50 sm:gap-2 sm:px-3 sm:text-xs">{generatingReplyPreview ? <Loader2 className="animate-spin" size={13} /> : <Eye size={13} />}{generatingReplyPreview ? "Generating preview…" : "Preview HTML Reply"}</button>}
+                      <button disabled={sendingReply || (!replyDraft.trim() && !replyAttachments.length)} className={`inline-flex min-h-11 min-w-0 items-center justify-center gap-1 rounded-lg bg-primary-600 px-2 py-1.5 text-[11px] font-medium text-white disabled:opacity-50 sm:gap-2 sm:px-3 sm:text-xs ${isHtmlOrigin ? "w-full" : "w-full sm:w-auto"}`}>{sendingReply ? <Loader2 className="animate-spin" size={13} /> : <Send size={13} />}Send reply</button>
+                    </div>
                   </div>
                   {isHtmlOrigin && replyPreviewError && !replyPreview && <p role="alert" className="mt-2 rounded-lg border border-amber-200 bg-amber-50 p-2 text-xs text-amber-800">{replyPreviewError}</p>}
-                </form>
+                </form>}
               </>;
             })() : conversationView === "mailbox" ? selectedMailboxMessageId ? (() => {
               const message = mailboxMessages.find((item) => item.id === selectedMailboxMessageId);
               if (!message) return <p className="p-5 text-sm text-neutral-500">Inbox message not found. Refresh the mailbox and try again.</p>;
               const linkedThread = message.thread_id ? threads.find((thread) => thread.id === message.thread_id) : null;
               return <>
-                <header className="flex items-center gap-3 border-b border-neutral-200 p-5">
-                  <button onClick={() => setSelectedMailboxMessageId(null)} aria-label="Back to mailbox messages" className="rounded-lg border border-neutral-200 p-2"><ArrowLeft size={16} /></button>
-                  <div className="min-w-0 flex-1"><h2 className="truncate font-semibold">{message.subject || "(No subject)"}</h2><p className="mt-1 truncate font-mono text-xs text-neutral-500">{message.sender_email || "Unknown sender"}</p></div>
-                  <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-xs font-medium text-neutral-700">{folderLabel(visibleFolders.find((folder) => folder.path === message.folder_path) ?? { path: message.folder_path, specialUse: null })}</span>
-                  <button type="button" onClick={() => void deleteMailboxMessage(message)} aria-label="Delete inbox message" title="Delete inbox message" className="rounded-lg border border-neutral-200 p-2 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={15} /></button>
+                <header className={`flex min-w-0 items-center gap-2 border-b border-neutral-200 ${isMobileMailboxMessageFocus ? "shrink-0 p-2" : "p-5"}`}>
+                  <button onClick={() => setSelectedMailboxMessageId(null)} aria-label="Back to mailbox messages" className="inline-flex min-h-9 shrink-0 items-center gap-1 rounded-lg border border-neutral-200 px-1.5 text-[11px] font-medium"><ArrowLeft size={14} /><span className="lg:hidden">Back</span></button>
+                  <div className="min-w-0 flex-1"><h2 className="truncate text-sm font-semibold">{message.subject || "(No subject)"}</h2><p className="truncate font-mono text-[10px] text-neutral-500">{message.sender_email || "Unknown sender"}</p></div>
+                  <span className="shrink-0 rounded-full bg-neutral-100 px-2 py-1 text-[9px] font-medium text-neutral-700">{folderLabel(visibleFolders.find((folder) => folder.path === message.folder_path) ?? { path: message.folder_path, specialUse: null })}</span>
+                  <button type="button" onClick={() => void deleteMailboxMessage(message)} aria-label="Delete inbox message" title="Delete inbox message" className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-lg border border-neutral-200 text-neutral-500 hover:border-red-300 hover:text-red-700"><Trash2 size={14} /></button>
                 </header>
-                <article className="space-y-4 p-5">
+                <article className={`min-w-0 space-y-3 ${isMobileMailboxMessageFocus ? "min-h-0 flex-1 overflow-y-auto p-3" : "p-5 sm:space-y-4"}`}>
                   <div className="grid gap-2 text-sm sm:grid-cols-2">
                     <p><span className="font-medium">From:</span> {message.sender_email || "Unknown sender"}</p>
                     <p><span className="font-medium">To:</span> {message.recipient_email || "Not specified"}</p>
                     <p className="sm:col-span-2"><span className="font-medium">Received:</span> {new Date(message.received_at).toLocaleString()}</p>
                   </div>
                   {message.body_html
-                    ? <div className="max-h-[55vh] overflow-auto rounded-xl border border-neutral-200 bg-neutral-50 p-5 text-sm text-neutral-700" dangerouslySetInnerHTML={{ __html: sanitizeReplyComposerHtml(htmlWithInlineAttachmentUrls(cleanReplyHtml(message.body_html), message.attachments)) }} />
-                    : <pre className="max-h-[55vh] overflow-y-auto whitespace-pre-wrap break-words rounded-xl border border-neutral-200 bg-neutral-50 p-5 font-sans text-sm text-neutral-700">{cleanReplyText(message.body_text) || "No plain-text body is available for this message."}</pre>}
+                    ? <div className="rounded-xl border border-neutral-200 bg-neutral-50 p-3 text-sm text-neutral-700 sm:p-5" dangerouslySetInnerHTML={{ __html: sanitizeReplyComposerHtml(htmlWithInlineAttachmentUrls(cleanReplyHtml(message.body_html), message.attachments)) }} />
+                    : <pre className="whitespace-pre-wrap break-words rounded-xl border border-neutral-200 bg-neutral-50 p-3 font-sans text-sm text-neutral-700 sm:p-5">{cleanReplyText(message.body_text) || "No plain-text body is available for this message."}</pre>}
                   <AttachmentCards attachments={message.attachments} />
-                  {linkedThread && <button type="button" onClick={() => { setConversationView("threads"); setSelectedMailboxMessageId(null); setSelectedCampaignId(null); selectThread(linkedThread.id); }} className="inline-flex items-center gap-2 rounded-lg border border-primary-200 px-3 py-2 text-sm font-medium text-primary-700 hover:bg-primary-50"><MessageSquare size={15} />Open campaign conversation</button>}
                 </article>
+                {linkedThread && <footer className={`shrink-0 border-t border-neutral-200 ${isMobileMailboxMessageFocus ? "p-2" : "p-5 pt-0"}`}>
+                  <button type="button" onClick={() => { setConversationView("threads"); setSelectedMailboxMessageId(null); setSelectedCampaignId(null); selectThread(linkedThread.id); }} className="inline-flex min-h-11 items-center gap-2 rounded-lg border border-primary-200 px-3 py-2 text-sm font-medium text-primary-700 hover:bg-primary-50"><MessageSquare size={15} />Open campaign conversation</button>
+                </footer>}
               </>;
             })() : <>
               <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-5">
@@ -4784,8 +5821,8 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                 </div>
               </header>
               {mailboxNotice && <p role={mailboxNotice.success ? "status" : "alert"} className={`mx-4 mt-4 rounded-lg border p-3 text-sm sm:mx-5 ${mailboxNotice.success ? "border-green-200 bg-green-50 text-green-800" : "border-amber-300 bg-amber-50 text-amber-900"}`}>{mailboxNotice.message}</p>}
-              {!smtpAccounts.some((account) => account.imap_host?.trim()) && <p role="status" className="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 sm:mx-5">Incoming replies cannot sync yet because no SMTP account has an IMAP inbox configured. Add an IMAP host in SMTP settings, or configure the internal webhook if your mail host supports HTTP forwarding.</p>}
-              <nav aria-label="Inbox folders" className="flex flex-wrap gap-2 border-b border-neutral-200 p-3">
+              {!smtpAccounts.some((account) => account.imap_host?.trim()) && <p role="status" className="mx-4 mt-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900 sm:mx-5">Incoming replies cannot sync yet because no SMTP account has an IMAP inbox configured. Add the IMAP host and credentials in SMTP settings to enable automatic mailbox polling.</p>}
+              <nav aria-label="Inbox folders" className="hidden flex-wrap gap-2 border-b border-neutral-200 p-3 lg:flex">
                 <button type="button" onClick={() => setSelectedMailboxFolder("all")} aria-pressed={selectedMailboxFolder === "all"} className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${selectedMailboxFolder === "all" ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}><FolderOpen size={13} />All folders</button>
                 {visibleFolders.map((folder) => <button key={folder.path} type="button" onClick={() => setSelectedMailboxFolder(folder.path)} aria-pressed={selectedMailboxFolder === folder.path} className={`inline-flex items-center gap-1.5 rounded-full px-3 py-1.5 text-xs font-medium ${selectedMailboxFolder === folder.path ? "bg-primary-100 text-primary-800" : "bg-neutral-100 text-neutral-600"}`}><Inbox size={13} />{folderLabel(folder)}</button>)}
               </nav>
@@ -4806,25 +5843,31 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             </> : conversationView === "threads" && selectedCampaign ? <div className="flex flex-1 items-center justify-center p-8 text-center">
               <div><span className="mx-auto flex h-10 w-10 items-center justify-center rounded-full bg-primary-50 text-primary-700"><MessageSquare size={18} /></span><p className="mt-3 text-xs font-medium">{selectedCampaignThreads.length ? "Select a contact to open the conversation." : "No recipient conversations for this campaign yet."}</p><p className="mt-1 text-[10px] text-neutral-500">Campaign messages and replies will appear here.</p></div>
             </div> : conversationView === "threads" ? <>
-              <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4 sm:p-5">
+              <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-4 sm:p-5">
                 <div><h2 className="font-semibold">Active conversations</h2><p className="mt-1 text-xs text-neutral-500">{activeConversationThreads.length.toLocaleString()} sent and replied threads.</p></div>
                 <label className="relative min-w-0 flex-1 sm:max-w-sm">
                   <Search size={15} className="absolute left-3 top-1/2 -translate-y-1/2 text-neutral-400" />
-                  <input value={threadSearch} onChange={(event) => setThreadSearch(event.target.value)} aria-label="Search conversations" placeholder="Search recipients or messages" className="w-full rounded-lg border border-neutral-200 py-2.5 pl-9 pr-3 text-sm" />
+                  <input value={threadSearch} onChange={(event) => { setThreadSearch(event.target.value); setActiveConversationsPageIndex(0); }} aria-label="Search conversations" placeholder="Search recipients or messages" className="w-full rounded-lg border border-neutral-200 py-2.5 pl-9 pr-3 text-sm" />
                 </label>
               </header>
-              {activeConversationThreads.length === 0 ? <p className="p-8 text-center text-sm text-neutral-500">{campaignThreads.length ? "No conversations match this search." : "Sent campaign conversations will appear here."}</p>
-                : <div className="max-h-[70vh] divide-y divide-neutral-100 overflow-y-auto">
-                  {activeConversationThreads.map((thread) => {
+              {activeConversationThreads.length === 0 ? <p className="min-h-0 flex-1 p-8 text-center text-sm text-neutral-500">{campaignThreads.length ? "No conversations match this search." : "Sent campaign conversations will appear here."}</p>
+                : <div ref={activeConversationsListRef} className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto overscroll-y-contain">
+                  {visibleActiveConversationPage.map((thread) => {
                     const email = thread.recipient_email.toLowerCase();
                     const profile = contactProfiles[email];
+                    const rawPreview = latestReplySnippets[thread.id] ?? plainTextFromHtml(thread.body);
+                    const preview = campaignStatusFilter === "outbound" ? rawPreview : cleanReplyInboxPreview(
+                      rawPreview,
+                      displayNameForEmail(thread.recipient_email),
+                      thread.recipient_email,
+                    );
                     return <article key={thread.id} className="flex items-center gap-2 p-3 sm:p-4">
                       <button type="button" onClick={() => selectThread(thread.id)} className="flex min-w-0 flex-1 items-center gap-3 text-left hover:text-primary-700">
                         <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary-100 text-xs font-semibold text-primary-800">{initialsForEmail(thread.recipient_email)}</span>
                         <span className="min-w-0 flex-1">
                           <span className="flex flex-wrap items-center gap-2"><span className="truncate text-sm font-semibold">{displayNameForEmail(thread.recipient_email)}</span><ReplyCountBadge count={campaignReplyCounts[thread.id] ?? 0} /><span className="rounded-full bg-neutral-100 px-2 py-0.5 text-[10px] capitalize text-neutral-600">{thread.status}</span></span>
                           <span className="mt-1 block truncate text-xs text-neutral-500">{thread.subject} · {companyForDomain(profile?.domain ?? emailDomain(thread.recipient_email)) ? `${companyForDomain(profile?.domain ?? emailDomain(thread.recipient_email))} · ` : ""}{profile?.domain ?? emailDomain(thread.recipient_email)} · {threadCountByRecipient[email] ?? 1} thread{(threadCountByRecipient[email] ?? 1) === 1 ? "" : "s"}</span>
-                          <span className="mt-1 block truncate text-xs text-neutral-400">{thread.body.replace(/<[^>]*>/g, " ").slice(0, 180)}</span>
+                          <span className="mt-1 block truncate text-xs text-neutral-400">{preview}</span>
                         </span>
                         <time className="hidden shrink-0 text-right text-[11px] text-neutral-400 sm:block">{new Date(thread.last_activity_at).toLocaleDateString()}</time>
                       </button>
@@ -4832,22 +5875,28 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                     </article>;
                   })}
                 </div>}
+              <ListPagination pageIndex={activeConversationsPage.pageIndex} totalItems={activeConversationThreads.length} onPageChange={setActiveConversationsPageIndex} label="Conversations" />
             </> : selectedCampaignId ? <>
-              <header className="flex flex-wrap items-center gap-3 border-b border-neutral-200 p-5">
+              <header className="shrink-0 flex flex-wrap items-center gap-3 border-b border-neutral-200 p-5">
                 <button type="button" onClick={() => setSelectedCampaignId(null)} aria-label="Back to campaigns" className="rounded-lg border border-neutral-200 p-2"><ArrowLeft size={16} /></button>
                 <div className="min-w-0 flex-1"><h2 className="truncate font-semibold">{messages.find((message) => message.id === selectedCampaign?.message_id)?.subject ?? selectedCampaignThreads[0]?.subject ?? "Campaign conversations"}</h2><p className="mt-1 text-xs text-neutral-500">{selectedCampaign ? new Date(selectedCampaign.created_at).toLocaleString() : ""} · {selectedCampaign?.total_sent ?? 0} sent</p></div>
                 <ReplyCountBadge count={campaignReplyCount} />
                 {selectedCampaign && <span className="rounded-full bg-neutral-100 px-2.5 py-1 text-xs font-medium capitalize text-neutral-700">{selectedCampaign.status}</span>}
               </header>
-              {!selectedCampaign ? <p className="p-8 text-center text-sm text-neutral-500">Campaign not found. Refresh the campaign list and try again.</p> : selectedCampaignThreads.length === 0 ? <p className="p-8 text-center text-sm text-neutral-500">{selectedCampaign.total_sent > 0 ? "Recipient conversation records for this campaign are not available yet." : "This campaign has no sent recipient conversations yet."}</p> : <div className="divide-y divide-neutral-100">
-                {selectedCampaignThreads.map((thread) => {
+              {!selectedCampaign ? <p className="min-h-0 flex-1 p-8 text-center text-sm text-neutral-500">Campaign not found. Refresh the campaign list and try again.</p> : selectedCampaignThreads.length === 0 ? <p className="min-h-0 flex-1 p-8 text-center text-sm text-neutral-500">{selectedCampaign.total_sent > 0 ? "Recipient conversation records for this campaign are not available yet." : "This campaign has no sent recipient conversations yet."}</p> : <div className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto overscroll-y-contain">
+                {visibleCampaignThreadPage.map((thread) => {
                   const latestAttempt = latestAttemptForThread(thread);
+                  const preview = cleanReplyInboxPreview(
+                    latestReplySnippets[thread.id] ?? plainTextFromHtml(thread.body),
+                    displayNameForEmail(thread.recipient_email),
+                    thread.recipient_email,
+                  );
                   return <article key={thread.id} className="flex items-center gap-2 p-4">
                     <button type="button" onClick={() => selectThread(thread.id)} className="flex min-w-0 flex-1 items-start justify-between gap-4 text-left hover:text-primary-700">
                       <span className="min-w-0 flex-1">
                         <span className="flex flex-wrap items-center gap-2"><span className="truncate text-sm font-medium text-neutral-800">{thread.subject}</span><ReplyCountBadge count={campaignReplyCounts[thread.id] ?? 0} /><span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${thread.status === "delivered" ? "bg-green-50 text-green-700" : thread.status === "failed" || thread.status === "bounced" || thread.status === "complained" ? "bg-red-50 text-red-700" : thread.status === "replied" ? "bg-primary-50 text-primary-700" : "bg-neutral-100 text-neutral-600"}`}>{thread.status}</span>{latestAttempt && <span className={`rounded-full px-2 py-0.5 text-[10px] font-medium ${latestAttempt.outcome === "sent" ? "bg-green-50 text-green-700" : latestAttempt.outcome === "failed" ? "bg-red-50 text-red-700" : "bg-amber-50 text-amber-800"}`}>Latest attempt: {latestAttempt.outcome}</span>}</span>
                         <span className="mt-1 block truncate font-mono text-xs text-neutral-500">{thread.recipient_email}</span>
-                        <span className="mt-1 block truncate text-xs text-neutral-500">{thread.body.replace(/<[^>]*>/g, " ").slice(0, 180)}</span>
+                        <span className="mt-1 block truncate text-xs text-neutral-500">{preview}</span>
                       </span>
                       <time className="shrink-0 text-right text-[11px] text-neutral-400">{new Date(thread.last_activity_at).toLocaleString()}</time>
                     </button>
@@ -4855,13 +5904,14 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                   </article>;
                 })}
               </div>}
+              {selectedCampaign && <ListPagination pageIndex={campaignThreadsPage.pageIndex} totalItems={visibleCampaignThreads.length} onPageChange={setCampaignThreadsPageIndex} label="Campaign conversations" />}
             </> : <>
-              <header className="flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-5">
+              <header className="shrink-0 flex flex-wrap items-center justify-between gap-3 border-b border-neutral-200 p-5">
                 <div><h2 className="font-semibold">Campaign Conversations</h2><p className="mt-1 text-xs text-neutral-500">Campaign delivery and recipient threads stay separate from general mailbox mail.</p></div>
                 <button type="button" onClick={() => void loadData(false)} title="Refresh campaigns" aria-label="Refresh campaigns" className="rounded-lg border border-neutral-200 p-2"><RefreshCw size={16} /></button>
               </header>
-              {campaigns.length === 0 ? <p className="p-8 text-center text-sm text-neutral-500">Campaigns will appear here after messages are queued.</p> : <div className="divide-y divide-neutral-100">
-                {campaigns.map((campaign) => {
+              {campaigns.length === 0 ? <p className="min-h-0 flex-1 p-8 text-center text-sm text-neutral-500">Campaigns will appear here after messages are queued.</p> : <div className="min-h-0 flex-1 divide-y divide-neutral-100 overflow-y-auto overscroll-y-contain">
+                {visibleCampaignPage.map((campaign) => {
                   const campaignThreadsForSummary = campaignThreads.filter((thread) => thread.campaign_queue_id === campaign.id);
                   const campaignMessage = messages.find((message) => message.id === campaign.message_id);
                   const replies = campaignThreadsForSummary.reduce((total, thread) => total + (campaignReplyCounts[thread.id] ?? 0), 0);
@@ -4876,6 +5926,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                   </button>;
                 })}
               </div>}
+              <ListPagination pageIndex={campaignPage.pageIndex} totalItems={visibleCampaigns.length} onPageChange={setCampaignPageIndex} label="Campaigns" />
             </>}
           </section>}
         </section>
@@ -4898,7 +5949,13 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
               <div className="min-w-0"><dt className="font-semibold">From</dt><dd className="break-all">{replyPreview.sender}</dd></div>
               <div className="min-w-0"><dt className="font-semibold">To</dt><dd className="break-all">{replyPreview.recipient}</dd></div>
             </dl>
-            <ThreadHtmlPreview key={replyPreview.previewKey} html={replyPreview.html} subject={replyPreview.subject} className="h-[55vh] min-h-[280px] max-h-[640px]" />
+            <ThreadHtmlPreview
+              key={replyPreview.previewKey}
+              html={replyPreview.html}
+              subject={replyPreview.subject}
+              inlineImages={replyPreview.inlineImages}
+              className="h-[55vh] min-h-[280px] max-h-[640px]"
+            />
             {replyPreviewError && <p role="alert" className="rounded-lg border border-red-200 bg-red-50 p-3 text-sm text-red-700">{replyPreviewError}</p>}
           </div>
           <footer className="flex flex-wrap justify-end gap-2 border-t border-neutral-200 p-4">
@@ -4919,7 +5976,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             <p className="text-sm text-neutral-600">Save <strong>{batchRecipients.length.toLocaleString()}</strong> addresses from <strong>{batchLabel}</strong> to a contact list before opening the message composer.</p>
             <label className="block text-sm font-medium">Saved contact list
               <select value={batchListTarget} onChange={(event) => setBatchListTarget(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
-                {lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}
+                {lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({listContactCounts[list.id] === undefined ? "count loading" : `${listContactCounts[list.id].toLocaleString()} emails`})</option>)}
                 <option value="__new__">Create a new contact list</option>
               </select>
             </label>
@@ -4939,7 +5996,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         <section role="dialog" aria-modal="true" aria-labelledby="dispatch-title" className="relative max-h-[90vh] w-full max-w-xl overflow-y-auto rounded-2xl border border-neutral-200 bg-white shadow-2xl">
           <header className="flex items-center justify-between gap-3 border-b border-neutral-200 p-4 sm:p-5"><div className="min-w-0"><p className="text-xs uppercase tracking-wide text-neutral-500">{isReminder ? "Campaign follow-up" : "Audience review"}</p><h2 id="dispatch-title" className="mt-1 break-words font-semibold">{isReminder ? "Send a reminder" : selectedMessage?.subject ?? "Send message"}</h2></div><button onClick={() => setModalOpen(false)} aria-label="Close" className="shrink-0 rounded-lg p-2 hover:bg-neutral-100"><X size={18} /></button></header>
           <div className="space-y-4 p-4 sm:p-5">
-            <label className="block text-sm font-medium">SMTP account<select value={config?.id ?? ""} onChange={(event) => { const account = smtpAccounts.find((item) => item.id === event.target.value); setConfig(account ? { id: account.id, from_email: account.from_email, imap_host: account.imap_host } : null); }} className="mt-1.5 w-full px-3 py-2.5 bg-white border border-neutral-200 rounded-lg"><option value="">Choose a saved SMTP account</option>{smtpAccounts.map((account) => <option key={account.id} value={account.id}>{account.from_email || account.host} {account.is_active ? "● active" : ""}</option>)}</select></label>
+            <label className="block text-sm font-medium">SMTP account<select value={config?.id ?? ""} onChange={(event) => { const account = smtpAccounts.find((item) => item.id === event.target.value && item.is_active); setConfig(account ? { id: account.id, from_email: account.from_email, imap_host: account.imap_host } : null); }} className="mt-1.5 w-full px-3 py-2.5 bg-white border border-neutral-200 rounded-lg"><option value="">Choose an enabled SMTP account</option>{smtpAccounts.filter((account) => account.is_active).map((account) => <option key={account.id} value={account.id}>{account.from_email || account.host}</option>)}</select></label>
             {config && <p className="text-xs text-neutral-500">{config.imap_host
               ? `Messages send through your SMTP server. Replies go to ${config.from_email} and are collected from its IMAP inbox.`
               : `Messages send through your SMTP server. Replies go to ${config.from_email}; configure IMAP to sync them into conversations.`}</p>}
@@ -5013,7 +6070,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                 {audience === "list" ? <label className="block text-sm font-medium">Target email list
                   <select value={listId} onChange={(event) => { setListId(event.target.value); setPreviewCount(null); }} className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
                     <option value="">Choose a saved list</option>
-                    {lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}
+                    {lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({listContactCounts[list.id] === undefined ? "count loading" : `${listContactCounts[list.id].toLocaleString()} emails`})</option>)}
                   </select>
                 </label> : <div className="rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm"><p className="font-medium">Original batch: {reminderLabel}</p><p className="mt-1 text-xs text-neutral-500">Recipients with a recorded reply or suppression are excluded.</p><button type="button" onClick={() => { setAudience("list"); setPreviewCount(null); }} className="mt-2 text-xs font-medium text-primary-700 hover:underline">Choose a saved email list instead</button></div>}
                 {audience === "list" && <button type="button" onClick={() => void saveReminderDraft()} disabled={busy || !listId || !config || !reminderSubject.trim() || !reminderBody.trim()} className="inline-flex items-center gap-2 rounded-lg border border-primary-200 px-3 py-2 text-sm font-medium text-primary-700 disabled:opacity-50"><Check size={15} />{selectedReminderId ? "Save reminder changes" : "Save to Reminder Inbox"}</button>}
@@ -5038,7 +6095,16 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                   <pre className="mt-2 max-h-40 overflow-auto whitespace-pre-wrap break-words font-sans text-sm text-neutral-600">{selectedMessage.body}</pre>
                 </div>
                 : <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-sm text-amber-900">No saved message template is available. Create and save a message before sending this batch.</p>}
-              <label className="block text-sm font-medium">Recipient source<select value={audience} onChange={(event) => { setAudience(event.target.value as Audience); setPreviewCount(null); }} className="mt-1.5 w-full px-3 py-2.5 bg-white border border-neutral-200 rounded-lg">
+              <label className="block text-sm font-medium">Recipient source<select value={audience} onChange={(event) => {
+                const nextAudience = event.target.value as Audience;
+                recipientPreviewRequestRef.current += 1;
+                setAudience(nextAudience);
+                setPreviewCount(null);
+                setBusy(false);
+                if (nextAudience === "batch" || (nextAudience === "list" && listId)) {
+                  void previewRecipients(nextAudience, listId);
+                }
+              }} className="mt-1.5 w-full px-3 py-2.5 bg-white border border-neutral-200 rounded-lg">
                 <option value="all">All unsent contacts</option><option value="all_lists">All email lists</option><option value="today">Scraped today</option><option value="list">Specific email list</option>
                 {batchRecipients.length > 0 && <option value="batch">Selected batch: {batchLabel}</option>}
               </select></label>
@@ -5046,10 +6112,17 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             {!isReminder && <>
             {audience === "batch" && <p className="break-words rounded-lg border border-neutral-200 bg-neutral-50 p-3 text-sm">Batch: {batchLabel} · {batchRecipients.length.toLocaleString()} {batchRecipientMode === "verified" ? "verified addresses" : "extracted contacts"}</p>}
             {batchRecipientListId && batchRecipients.length > 0 && <p className="break-words rounded-lg border border-green-200 bg-green-50 p-3 text-sm text-green-800">This batch is linked to {lists.find((list) => list.id === batchRecipientListId)?.name ?? "a saved contact list"}.</p>}
-            {(audience === "list" || audience === "all_lists") && <label className="block text-sm font-medium">Email list<select value={listId} onChange={(event) => { setListId(event.target.value); setPreviewCount(null); }} disabled={audience === "all_lists"} className="mt-1.5 w-full px-3 py-2.5 bg-white border border-neutral-200 rounded-lg disabled:opacity-50"><option value="">{audience === "all_lists" ? "All saved lists" : "Choose a list"}</option>{lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}</select></label>}
+            {(audience === "list" || audience === "all_lists") && <label className="block text-sm font-medium">Email list<select value={listId} onChange={(event) => {
+              const nextListId = event.target.value;
+              recipientPreviewRequestRef.current += 1;
+              setListId(nextListId);
+              setPreviewCount(null);
+              setBusy(false);
+              if (nextListId) void previewRecipients(audience, nextListId);
+            }} disabled={audience === "all_lists"} className="mt-1.5 w-full px-3 py-2.5 bg-white border border-neutral-200 rounded-lg disabled:opacity-50"><option value="">{audience === "all_lists" ? "All saved lists" : "Choose a list"}</option>{lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({listContactCounts[list.id] === undefined ? "count loading" : `${listContactCounts[list.id].toLocaleString()} emails`})</option>)}</select></label>}
             </>}
-            {!reminderCampaignId && <button onClick={previewRecipients} disabled={busy || (audience === "list" && !listId) || (isReminder && audience === "reminder" && reminderRecipients.length === 0)} className="px-3 py-2 border border-neutral-200 rounded-lg text-sm disabled:opacity-50">{busy ? "Loading audience..." : isReminder ? "Review reminder recipients" : "Review eligible contacts"}</button>}
-            {previewCount !== null && !reminderCampaignId && <div className="p-3 bg-neutral-50 border border-neutral-200 rounded-lg"><p className="text-sm font-medium">{previewCount.toLocaleString()} eligible contacts</p><p className="text-xs text-neutral-500 mt-1">{isReminder ? "Suppressed contacts and contacts with a recorded reply are excluded." : "Previously sent and suppressed contacts are excluded."}</p></div>}
+            {!reminderCampaignId && <button onClick={() => void previewRecipients()} disabled={busy || (audience === "list" && !listId) || (isReminder && audience === "reminder" && reminderRecipients.length === 0)} className="px-3 py-2 border border-neutral-200 rounded-lg text-sm disabled:opacity-50">{busy ? "Loading audience..." : isReminder ? "Review reminder recipients" : "Review eligible contacts"}</button>}
+            {previewCount !== null && !reminderCampaignId && <div className="p-3 bg-neutral-50 border border-neutral-200 rounded-lg"><p className="text-sm font-medium">{previewCount.toLocaleString()} eligible contacts</p><p className="text-xs text-neutral-500 mt-1">{isReminder ? "Suppressed contacts and contacts with a recorded reply are excluded." : "Suppressed contacts are excluded; contacts sent before remain eligible."}</p></div>}
             <fieldset className="space-y-2">
               <legend className="text-sm font-medium">When to send</legend>
               <div className="flex flex-wrap gap-4 text-sm">
@@ -5060,7 +6133,12 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             </fieldset>
             {feedback && <div role={feedback.success ? "status" : "alert"} className={`flex gap-2 p-3 rounded-lg text-sm ${feedback.success ? "bg-green-50 text-green-800" : "bg-red-50 text-red-700"}`}><AlertCircle size={16} className="shrink-0 mt-0.5" />{feedback.message}</div>}
             <p className="text-xs text-neutral-500">Delivery follows the selected SMTP provider’s adaptive sending limits and pauses when credits are unavailable.</p>
-            <footer className="flex flex-wrap gap-2 pt-2"><button onClick={() => void dispatch()} disabled={busy || !config || previewCount === null || previewCount === 0 || (sendTiming === "scheduled" && (!scheduledAt || new Date(scheduledAt).getTime() <= Date.now())) || (isReminder && (!reminderSubject.trim() || !reminderBody.trim()))} className="inline-flex items-center gap-2 px-4 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium disabled:opacity-50">{sendTiming === "now" ? <Send size={15} /> : <Clock size={15} />}{sendTiming === "now" ? (isReminder ? "Send reminder now" : "Send now") : (isReminder ? "Schedule reminder" : "Schedule email")}</button></footer>
+            <footer className="flex flex-wrap gap-2 pt-2">
+              <button type="button" onClick={() => {
+                if (window.confirm("Discard this unsent send setup? Saved email content and existing campaigns will not be deleted.")) resetDispatchDraft();
+              }} disabled={busy} className="mr-auto inline-flex items-center gap-2 rounded-lg border border-red-200 px-4 py-2.5 text-sm font-medium text-red-700 disabled:opacity-50"><Trash2 size={15} />Discard setup</button>
+              <button onClick={() => void dispatch()} disabled={busy || !config || previewCount === null || previewCount === 0 || (sendTiming === "scheduled" && (!scheduledAt || new Date(scheduledAt).getTime() <= Date.now())) || (isReminder && (!reminderSubject.trim() || !reminderBody.trim()))} className="inline-flex items-center gap-2 px-4 py-2.5 bg-primary-600 text-white rounded-lg text-sm font-medium disabled:opacity-50">{sendTiming === "now" ? <Send size={15} /> : <Clock size={15} />}{sendTiming === "now" ? (isReminder ? "Send reminder now" : "Send now") : (isReminder ? "Schedule reminder" : "Schedule email")}</button>
+            </footer>
           </div>
         </section>
       </div>}
@@ -5079,8 +6157,10 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             <div className="grid gap-3 sm:grid-cols-2">
               <label className="block text-sm font-medium">SMTP account
                 <select value={campaignComposerSmtpId} onChange={(event) => setCampaignComposerSmtpId(event.target.value)} className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
-                  <option value="">Choose a saved SMTP account</option>
-                  {smtpAccounts.map((account) => <option key={account.id} value={account.id}>{account.from_email || account.host}{account.is_active ? " · active" : ""}</option>)}
+                  <option value="">Choose an enabled SMTP account</option>
+                  {campaignComposerSmtpId && !smtpAccounts.some((account) => account.id === campaignComposerSmtpId && account.is_active) &&
+                    <option value={campaignComposerSmtpId} disabled>Selected account is disabled — enable it in SMTP settings</option>}
+                  {smtpAccounts.filter((account) => account.is_active).map((account) => <option key={account.id} value={account.id}>{account.from_email || account.host}</option>)}
                 </select>
               </label>
               <label className="block text-sm font-medium">Recipients / email list
@@ -5092,7 +6172,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
                 }} className="mt-1.5 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
                   {campaignComposerRecipients.length > 0 && <option value="__snapshot__">{campaignComposerResend ? "Original campaign recipients" : "Saved draft recipients"} ({campaignComposerRecipients.length.toLocaleString()})</option>}
                   <option value="">Choose an email list</option>
-                  {lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}
+                  {lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({listContactCounts[list.id] === undefined ? "count loading" : `${listContactCounts[list.id].toLocaleString()} emails`})</option>)}
                 </select>
               </label>
             </div>
@@ -5160,6 +6240,9 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
             </div>
             {feedback && <p role={feedback.success ? "status" : "alert"} className={`rounded-lg p-3 text-sm ${feedback.success ? "bg-green-50 text-green-800" : "bg-red-50 text-red-700"}`}>{feedback.message}</p>}
             <footer className="flex flex-wrap justify-end gap-2 border-t border-neutral-100 pt-4">
+              <button type="button" onClick={() => {
+                if (window.confirm("Discard these unsaved campaign changes? Any existing saved campaign draft will be kept.")) resetCampaignComposerDraft();
+              }} disabled={busy} className="mr-auto inline-flex items-center gap-2 rounded-lg border border-red-200 px-4 py-2.5 text-sm font-medium text-red-700 disabled:opacity-50"><Trash2 size={15} />Discard changes</button>
               <button type="button" onClick={() => void saveCampaignDraft()} disabled={busy || !campaignComposerSmtpId || !campaignComposerSubject.trim() || !campaignComposerBody.trim()} className="inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-4 py-2.5 text-sm font-medium disabled:opacity-50"><Check size={15} />Save to Draft</button>
               <button type="button" onClick={() => void launchCampaign()} disabled={busy || !campaignComposerSmtpId || !campaignComposerPreviewed || campaignComposerRecipients.length === 0 || !campaignComposerSubject.trim() || !campaignComposerBody.trim()} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-4 py-2.5 text-sm font-medium text-white disabled:opacity-50"><Send size={15} />Send / Launch Campaign</button>
             </footer>

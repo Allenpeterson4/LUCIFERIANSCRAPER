@@ -993,7 +993,6 @@ async function processScrapeJob(supabase: ReturnType<typeof createClient>, job: 
     await saveScrapeResult(supabase, partial);
   }
 
-  const now = new Date().toISOString();
   const { error: resetPagesError } = await supabase.from("scrape_domain_crawl_pages")
     .update({ status: "queued", locked_until: null })
     .eq("job_id", job.id)
@@ -1380,7 +1379,6 @@ Deno.serve(async (req: Request) => {
     }
 
     const validTasks = tasks.filter((task) => !task.error);
-    const domainsToProcess = validTasks.map((task) => task.domain);
     let creditsRemaining: number | null = null;
 
     if (validTasks.length > 0) {

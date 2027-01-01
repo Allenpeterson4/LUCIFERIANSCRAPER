@@ -1,11 +1,15 @@
 import { createClient } from "@supabase/supabase-js";
+import { getSupabaseConfigurationError } from "@/lib/supabase-config";
 
-const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string;
-const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string;
+const supabaseUrl = import.meta.env.VITE_SUPABASE_URL as string | undefined;
+const supabaseAnonKey = import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined;
 
-if (!supabaseUrl || !supabaseAnonKey) {
-  throw new Error("Missing Supabase environment variables");
+const configurationError = getSupabaseConfigurationError(supabaseUrl, supabaseAnonKey);
+if (configurationError) {
+  throw new Error(configurationError);
 }
+
+if (!supabaseUrl || !supabaseAnonKey) throw new Error("Supabase configuration validation failed.");
 
 export const supabase = createClient(supabaseUrl, supabaseAnonKey, {
   global: {

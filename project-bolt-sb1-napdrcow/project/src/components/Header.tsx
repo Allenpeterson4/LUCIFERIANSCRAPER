@@ -27,6 +27,7 @@ import { usePwaInstall } from "@/lib/use-pwa-install";
 import { BrandMark } from "@/components/BrandMark";
 
 export type View = "home" | "about" | "mission" | "services" | "how-it-works" | "credits" | "settings" | "reset-password" | "scrape" | "domains" | "lists" | "verifier" | "messages" | "smtp" | "maps" | "login" | "signup";
+const DEFAULT_DOCUMENT_TITLE = "NetVantage — Contact Discovery Platform";
 
 interface HeaderProps {
   view: View;
@@ -172,15 +173,44 @@ export function Header({ view, onNavigate }: HeaderProps) {
     void loadUnreadCount();
     const interval = window.setInterval(loadUnreadCount, 10000);
     const refresh = () => void loadUnreadCount();
+    const channel = supabase.channel(`header-unread-replies:${userId}`)
+      .on("postgres_changes", {
+        event: "INSERT",
+        schema: "public",
+        table: "email_message_replies",
+        filter: `user_id=eq.${userId}`,
+      }, refresh)
+      .on("postgres_changes", {
+        event: "UPDATE",
+        schema: "public",
+        table: "email_message_replies",
+        filter: `user_id=eq.${userId}`,
+      }, refresh)
+      .subscribe((status) => {
+        if (status === "CHANNEL_ERROR" || status === "TIMED_OUT") {
+          console.error("Real-time unread reply counts are unavailable; periodic refresh will continue.");
+        }
+      });
     window.addEventListener("focus", refresh);
     window.addEventListener("unread-messages-changed", refresh);
     return () => {
       active = false;
       window.clearInterval(interval);
+      void supabase.removeChannel(channel);
       window.removeEventListener("focus", refresh);
       window.removeEventListener("unread-messages-changed", refresh);
     };
   }, [userId]);
+
+  useEffect(() => {
+    document.title = unreadMessageCount > 0
+      ? `(${unreadMessageCount}) NetVantage — Messages`
+      : DEFAULT_DOCUMENT_TITLE;
+  }, [unreadMessageCount]);
+
+  useEffect(() => () => {
+    document.title = DEFAULT_DOCUMENT_TITLE;
+  }, []);
 
   const themeToggle = (
     <button
@@ -322,7 +352,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
               {navItem("Domain Scraping", "domains", true)}
               {navItem("Email Scraping", "scrape", true)}
               {navItem("Email Verifier", "verifier", true)}
-              {navItem("Valid Email Lists", "lists", true)}
+              {navItem("Email Lists", "lists", true)}
               {navItem("Messages", "messages", true)}
               {navItem("SMTPs", "smtp", true)}
               {navItem("Credit Balance", "credits", true)}
@@ -366,11 +396,20 @@ export function Header({ view, onNavigate }: HeaderProps) {
             {user && creditAction(true)}
             <button
               onClick={() => setMobileOpen((o) => !o)}
-              className="rounded-lg p-1.5 transition-colors hover:bg-neutral-100 sm:p-2"
-              aria-label={mobileOpen ? "Close menu" : "Open menu"}
+              className="relative flex min-h-10 min-w-10 items-center justify-center rounded-lg p-1.5 transition-colors hover:bg-neutral-100 sm:p-2"
+              aria-label={mobileOpen
+                ? "Close menu"
+                : unreadMessageCount > 0
+                  ? `Open menu, ${unreadMessageCount} unread messages`
+                  : "Open menu"}
               aria-expanded={mobileOpen}
             >
               {mobileOpen ? <X size={20} /> : <Menu size={20} />}
+              {unreadMessageCount > 0 && (
+                <span className="nav-unread-badge absolute -right-1 -top-1" aria-hidden="true">
+                  {unreadMessageCount > 99 ? "99+" : unreadMessageCount}
+                </span>
+              )}
             </button>
           </div>
         </div>
@@ -384,7 +423,7 @@ export function Header({ view, onNavigate }: HeaderProps) {
               {navItem("Domain Scraping", "domains")}
               {navItem("Email Scraping", "scrape")}
               {navItem("Email Verifier", "verifier")}
-              {navItem("Valid Email Lists", "lists")}
+              {navItem("Email Lists", "lists")}
               {navItem("Messages", "messages")}
               {navItem("SMTPs", "smtp")}
               {navItem("Credit Balance", "credits")}

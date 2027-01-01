@@ -60,7 +60,7 @@
 
 @layer components {
   .nav-unread-badge {
-    @apply inline-flex min-w-5 items-center justify-center rounded-full bg-red-100 px-1.5 py-0.5 text-[10px] font-bold leading-none text-red-700;
+    @apply inline-flex min-w-5 items-center justify-center rounded-full border border-red-300 bg-red-100 px-1.5 py-0.5 text-[10px] font-bold leading-none text-red-800;
   }
 
   .message-manager button {
@@ -75,9 +75,31 @@
     @apply cursor-not-allowed;
   }
 
+  .theme-black .reply-pill-header-inbound {
+    border-color: rgb(22 101 52 / 0.8);
+    background-color: rgb(20 83 45 / 0.55);
+    color: rgb(187 247 208);
+  }
+
   .email-template-preview-canvas {
     background-color: #fff !important;
     color: #111827 !important;
+  }
+
+  .message-reply-composer [role="toolbar"] button {
+    min-width: 2.25rem;
+    min-height: 2.25rem;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+  }
+
+  @media (max-width: 639px) {
+    .message-reply-composer [role="toolbar"] button {
+      min-width: 1.25rem;
+      min-height: 2rem;
+      padding-inline: 0.0625rem;
+    }
   }
 }
 
@@ -416,6 +438,23 @@
   border-left-color: #4ade80 !important;
 }
 
+.theme-black .message-thread-sent,
+.theme-black .message-thread-reply {
+  color: #f3f4f6;
+}
+
+.theme-black .message-thread-sent .text-neutral-800,
+.theme-black .message-thread-reply .text-neutral-800,
+.theme-black .message-thread-sent .text-neutral-700,
+.theme-black .message-thread-reply .text-neutral-700 {
+  color: #f3f4f6 !important;
+}
+
+.theme-black .message-thread-sent .text-neutral-500,
+.theme-black .message-thread-reply .text-neutral-500 {
+  color: #cbd5e1 !important;
+}
+
 .theme-black .reply-count-badge {
   background-color: #062618 !important;
   border-color: #166534 !important;
@@ -449,6 +488,7 @@
 
 .theme-black .nav-unread-badge {
   background-color: #7f1d1d !important;
+  border-color: #f87171 !important;
   color: #fecaca !important;
 }
 
@@ -611,4 +651,21 @@
 :root:not(.theme-black) .text-red-500,
 :root:not(.theme-black) .text-red-600 {
   color: #b91c1c !important;
+}
+
+:root:not(.theme-black) .email-lists-page [class*="dark:bg-neutral-"] {
+  background-color: #fff !important;
+}
+
+:root:not(.theme-black) .email-lists-page [class*="dark:border-neutral-"] {
+  border-color: #dde1e9 !important;
+}
+
+:root:not(.theme-black) .email-lists-page [class*="dark:text-neutral-"] {
+  color: #000 !important;
+}
+
+.theme-black .bounce-failures-panel,
+.theme-black .bounce-failure-group-header {
+  background-color: #000 !important;
 }

@@ -3,6 +3,7 @@ import { ImapFlow } from "npm:imapflow@1.2.10";
 import { simpleParser } from "npm:mailparser@3.9.0";
 import { cleanReplyContent } from "../../../src/lib/email-reply-content.ts";
 import { storeInboundReply } from "../_shared/inbound-reply.ts";
+import { parseEmailMessageIds } from "../_shared/message-id.ts";
 
 interface SmtpConfig {
   id: string;
@@ -22,7 +23,8 @@ interface SmtpConfig {
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
   "Access-Control-Allow-Methods": "POST, OPTIONS",
-  "Access-Control-Allow-Headers": "Content-Type, Authorization, X-Client-Info, Apikey",
+  "Access-Control-Allow-Headers": "Authorization, X-Client-Info, Apikey, Content-Type, Cache-Control, X-Supabase-Api-Version",
+  "Access-Control-Max-Age": "600",
 };
 
 function jsonResponse(body: unknown, status = 200): Response {
@@ -30,13 +32,6 @@ function jsonResponse(body: unknown, status = 200): Response {
     status,
     headers: { ...corsHeaders, "Content-Type": "application/json" },
   });
-}
-
-function messageIds(value: unknown): string[] {
-  if (Array.isArray(value)) return value.flatMap(messageIds);
-  if (typeof value !== "string") return [];
-  const found = value.match(/<[^<>]+>/g);
-  return (found ?? [value]).map((id) => id.trim()).filter(Boolean);
 }
 
 function htmlAsText(value: string): string {
@@ -135,7 +130,7 @@ async function testMailbox(config: SmtpConfig): Promise<{ count: number; port: n
 }
 
 async function processMessage(
-  supabase: SupabaseClient<any, any, any, any, any>,
+  supabase: SupabaseClient,
   config: SmtpConfig,
   uidValidity: number,
   mailboxPath: string,
@@ -213,13 +208,14 @@ async function processMessage(
   if (sender) {
     const stored = await storeInboundReply(supabase, config, {
       senderEmail: sender,
+      recipientEmails: recipientAddresses,
       subject: parsed.subject ?? "",
       bodyText,
       bodyHtml: cleanedBody.bodyHtml,
       attachments: attachmentMetadata,
       providerMessageId,
-      inReplyTo: messageIds(parsed.inReplyTo),
-      references: messageIds(parsed.references).reverse(),
+      inReplyTo: parseEmailMessageIds(parsed.inReplyTo),
+      references: parseEmailMessageIds(parsed.references).reverse(),
     });
     if (stored.status === "stored") {
       const { error: threadError } = await supabase.from("email_imap_messages")
@@ -244,7 +240,7 @@ async function processMessage(
 }
 
 async function syncMailbox(
-  supabase: SupabaseClient<any, any, any, any, any>,
+  supabase: SupabaseClient,
   config: SmtpConfig,
   mailboxPath: string,
 ): Promise<number> {
@@ -321,7 +317,7 @@ async function syncMailbox(
 }
 
 async function syncAccount(
-  supabase: SupabaseClient<any, any, any, any, any>,
+  supabase: SupabaseClient,
   config: SmtpConfig,
 ): Promise<{ messagesChecked: number; folders: Array<{ path: string; specialUse: string | null }>; failures: string[] }> {
   const connection = await connectToMailbox(config, "INBOX");

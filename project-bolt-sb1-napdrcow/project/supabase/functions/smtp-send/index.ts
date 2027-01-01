@@ -1,5 +1,18 @@
 import { createClient } from "npm:@supabase/supabase-js@2.57.4";
-import { SMTPClient } from "https://deno.land/x/denomailer@1.6.0/mod.ts";
+import {
+  cleanSmtpHeader,
+  createSmtpMessageId,
+  formatSmtpFromHeader,
+  formatSmtpDate,
+  formatSmtpMessageId,
+  formatSmtpReferences,
+  htmlToSmtpPlainText,
+  normalizeSmtpRecipient,
+  sanitizeSmtpFilename,
+  smtpDeliveryChecklist,
+  smtpMessageIdMatchesSender,
+} from "../_shared/smtp-message.ts";
+import { createSmtpTransport, sendSmtpMessage } from "../_shared/smtp-transport.ts";
 
 const corsHeaders = {
   "Access-Control-Allow-Origin": "*",
@@ -12,6 +25,13 @@ const HTML_EMAIL_STYLE_IDS = new Set([
   "compact-notice", "warm-newsletter", "split-feature", "invoice-receipt", "announcement-banner",
 ]);
 
+const REPLY_ATTACHMENT_TYPES = new Set([
+  "image/jpeg", "image/png", "image/gif", "image/webp",
+  "application/pdf", "text/plain", "text/csv", "application/msword",
+  "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+  "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+]);
+
 interface SmtpConfig {
   id: string;
   host: string;
@@ -21,6 +41,7 @@ interface SmtpConfig {
   encryption: string;
   from_email: string;
   from_name: string | null;
+  is_active: boolean;
   imap_host?: string | null;
   imap_port?: number | null;
   imap_encryption?: string | null;
@@ -84,6 +105,7 @@ interface StoredReply {
     contentId?: string;
   }> | null;
   smtp_config_id: string | null;
+  reply_to_address?: string | null;
   scheduled_send_at: string | null;
   credit_consumed: boolean;
 }
@@ -144,21 +166,17 @@ function nextUtcHour(): string {
   return reset.toISOString();
 }
 
-function htmlToPlainText(html: string): string {
-  return html
-    .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, " ")
-    .replace(/<\/(p|div|li|h[1-6]|tr)\s*>/gi, "\n")
-    .replace(/<br\s*\/?>/gi, "\n")
-    .replace(/<[^>]+>/g, " ")
-    .replace(/&nbsp;/gi, " ")
-    .replace(/&amp;/gi, "&")
-    .replace(/&lt;/gi, "<")
-    .replace(/&gt;/gi, ">")
-    .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
-    .replace(/[\t ]+/g, " ")
-    .replace(/\n\s*\n+/g, "\n\n")
-    .trim();
+function campaignMimeContent(message: DispatchMessage) {
+  if (!message.body.trim()) throw new Error("Email message body cannot be empty.");
+  if (message.format === "text") {
+    return { text: message.body, isHtml: false };
+  }
+  const html = sanitizeReplyHtml(message.body);
+  const text = htmlToSmtpPlainText(html);
+  if (!text.trim()) {
+    throw new Error("HTML email needs readable text or descriptive image alt text for its plain-text alternative.");
+  }
+  return { text, html, isHtml: true };
 }
 
 function escapeHtmlAttribute(value: string): string {
@@ -169,28 +187,6 @@ function escapeHtmlAttribute(value: string): string {
     "\"": "&quot;",
     "'": "&#39;",
   })[character] ?? character);
-}
-
-function textEmailHtml(text: string): string {
-  return `<div><pre style="font-family:Arial,sans-serif;white-space:pre-wrap">${escapeHtmlAttribute(text)}</pre></div>`;
-}
-
-function cleanHeaderValue(value: string): string {
-  return value.replace(/[\r\n]+/g, " ").trim();
-}
-
-function formatFromHeader(config: SmtpConfig): string {
-  const email = cleanHeaderValue(config.from_email).replace(/[<>]/g, "");
-  const name = config.from_name ? cleanHeaderValue(config.from_name).replace(/\\/g, "\\\\").replace(/"/g, "\\\"") : "";
-  return name ? `"${name}" <${email}>` : email;
-}
-
-function createMessageId(id: string, fromEmail: string): string {
-  const candidateDomain = cleanHeaderValue(fromEmail).toLowerCase().split("@").at(-1) ?? "";
-  const domain = candidateDomain.includes(".") && /^[a-z0-9.-]+$/.test(candidateDomain)
-    ? candidateDomain
-    : "netvantage.local";
-  return `<${id}@${domain}>`;
 }
 
 function sanitizeReplyHtml(html: string): string {
@@ -225,7 +221,22 @@ function sanitizeReplyHtml(html: string): string {
     if (/url\s*\(/i.test(value) && !/^url\(\s*(['"]?)https:\/\/[^'")\s]+\1\s*\)$/i.test(value)) return [];
     return /^[#(),.%!+\w\s/'":*=-]+$/i.test(value) ? [`${property}:${value}`] : [];
   }).join(";");
-  const doctype = html.match(/<!doctype\b[^>]*>/i)?.[0] ?? "";
+  const isValidHttpsUrl = (value: string) => {
+    try {
+      const url = new URL(value);
+      return url.protocol === "https:" && Boolean(url.hostname) && !url.username && !url.password;
+    } catch {
+      return false;
+    }
+  };
+  const isValidMailtoUrl = (value: string) => {
+    try {
+      const url = new URL(value);
+      return url.protocol === "mailto:" && url.pathname.includes("@");
+    } catch {
+      return false;
+    }
+  };
   const safeStylesheet = (style: string) => style
     .replace(/\/\*[\s\S]*?\*\//g, "")
     .replace(/@import\b[^;]*(?:;|$)/gi, "")
@@ -233,6 +244,44 @@ function sanitizeReplyHtml(html: string): string {
     .replace(/url\s*\(\s*(['"]?)\s*javascript:[^)]*\)/gi, "none")
     .replace(/(?:behavior|-moz-binding)\s*:[^;}]+;?/gi, "")
     .replace(/<\/style/gi, "");
+  const removeHiddenContent = (source: string) => {
+    const stack: Array<{ name: string; hidden: boolean }> = [];
+    let output = "";
+    let cursor = 0;
+    for (const match of source.matchAll(/<\/?([a-z][\w:-]*)\b([^>]*)>/gi)) {
+      const index = match.index;
+      const tag = match[0];
+      const name = match[1].toLowerCase();
+      const parentHidden = stack.some((entry) => entry.hidden);
+      if (!parentHidden) output += source.slice(cursor, index);
+      cursor = index + tag.length;
+      if (tag.startsWith("</")) {
+        const openIndex = stack.map((entry) => entry.name).lastIndexOf(name);
+        if (openIndex >= 0) {
+          if (!parentHidden && !stack[openIndex].hidden) output += tag;
+          stack.splice(openIndex);
+        } else if (!parentHidden) {
+          output += tag;
+        }
+        continue;
+      }
+
+      const styleAttribute = /\bstyle\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+))/i.exec(match[2]);
+      const styleValue = styleAttribute?.[1] ?? styleAttribute?.[2] ?? styleAttribute?.[3] ?? "";
+      const hasWhiteTextOnWhiteBackground =
+        /\bcolor\s*:\s*(?:white|#fff(?:fff)?|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))/i.test(styleValue) &&
+        /\bbackground(?:-color)?\s*:\s*(?:white|#fff(?:fff)?|rgb\(\s*255\s*,\s*255\s*,\s*255\s*\))/i.test(styleValue);
+      const hidden = parentHidden ||
+        /(?:^|\s)hidden(?:\s|=|$)/i.test(match[2]) ||
+        /\baria-hidden\s*=\s*(?:"true"|'true'|true)(?:\s|$)/i.test(match[2]) ||
+        /(?:display\s*:\s*none|visibility\s*:\s*(?:hidden|collapse)|opacity\s*:\s*0(?:[;\s]|$)|font-size\s*:\s*0(?:px|em|rem|pt|%)?(?:[;\s]|$))/i.test(styleValue) ||
+        hasWhiteTextOnWhiteBackground;
+      if (!hidden) output += tag;
+      if (!voidTags.has(name)) stack.push({ name, hidden });
+    }
+    if (!stack.some((entry) => entry.hidden)) output += source.slice(cursor);
+    return output;
+  };
   const attributesFor = (tagName: string, source: string): string[] | null => {
     const attributes: string[] = [];
     const attributePattern = /([^\s=/>]+)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s>]+)))?/g;
@@ -243,44 +292,97 @@ function sanitizeReplyHtml(html: string): string {
         const safeStyle = sanitizeInlineStyle(value);
         if (safeStyle) attributes.push(`style="${escapeHtmlAttribute(safeStyle)}"`);
       } else if (allowedAttributes.has(name)) {
-        if (name === "href" && (tagName !== "a" || !/^(https?:|mailto:)/i.test(value))) continue;
-        if (name === "src" && (tagName !== "img" || (!/^cid:[a-f0-9]{32}$/i.test(value) && !/^https:\/\/[^<>\s]+$/i.test(value)))) continue;
+        if (name === "href" && (tagName !== "a" || (!isValidHttpsUrl(value) && !isValidMailtoUrl(value)))) continue;
+        if (name === "src" && (tagName !== "img" || (!/^cid:[a-f0-9]{32}$/i.test(value) && !isValidHttpsUrl(value)))) continue;
         attributes.push(`${name}="${escapeHtmlAttribute(value)}"`);
       }
     }
     if (tagName === "img" && !attributes.some((attribute) => attribute.startsWith("src="))) return null;
     return attributes;
   };
-  const sanitizedBody = html
+  const activeContentRemoved = html
     .replace(/<!--[\s\S]*?-->/g, "")
+    .replace(/<(form|iframe|object|embed|video|audio|canvas)\b[^>]*>[\s\S]*?<\/\1\s*>/gi, "")
+    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
+    .replace(/<!doctype\b[^>]*>/gi, "");
+  const sanitizedBody = removeHiddenContent(activeContentRemoved)
     .replace(/<style\b[^>]*>([\s\S]*?)<\/style\s*>/gi, (_tag, style: string) => {
       const safeStyle = safeStylesheet(style);
       return safeStyle ? `<style>${safeStyle}</style>` : "";
     })
-    .replace(/<!doctype\b[^>]*>/gi, "")
-    .replace(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi, "")
     .replace(/<\/?([a-z][\w:-]*)\b([^>]*)>/gi, (tag, rawName: string, rawAttributes: string) => {
       const name = rawName.toLowerCase();
       if (!allowedTags.has(name)) return "";
       if (tag.startsWith("</")) return voidTags.has(name) ? "" : `</${name}>`;
       const attributes = attributesFor(name, rawAttributes);
       if (!attributes) return "";
+      if (name === "img" && !attributes.some((attribute) => attribute.startsWith("alt="))) attributes.push('alt=""');
       return `<${name}${attributes.length ? ` ${attributes.join(" ")}` : ""}>`;
     });
-  return `${doctype}${sanitizedBody}`;
+  const openTags: string[] = [];
+  let balancedBody = "";
+  let cursor = 0;
+  const closeOpenTag = (name: string) => {
+    const index = openTags.lastIndexOf(name);
+    if (index < 0) return "";
+    let closing = "";
+    while (openTags.length > index) closing += `</${openTags.pop()}>`;
+    return closing;
+  };
+  for (const match of sanitizedBody.matchAll(/<\/?([a-z][\w:-]*)\b[^>]*>/gi)) {
+    const index = match.index;
+    const tag = match[0];
+    const name = match[1].toLowerCase();
+    balancedBody += sanitizedBody.slice(cursor, index);
+    cursor = index + tag.length;
+    if (voidTags.has(name)) {
+      balancedBody += tag;
+    } else if (tag.startsWith("</")) {
+      const indexInStack = openTags.lastIndexOf(name);
+      if (indexInStack < 0) continue;
+      while (openTags.length > indexInStack + 1) balancedBody += `</${openTags.pop()}>`;
+      openTags.pop();
+      balancedBody += `</${name}>`;
+    } else {
+      const implicitCloseTags: Record<string, string[]> = {
+        div: ["p"],
+        h1: ["p"], h2: ["p"], h3: ["p"],
+        li: ["li"],
+        p: ["p"],
+        td: ["td", "th"],
+        th: ["td", "th"],
+        tr: ["tr"],
+      };
+      for (const tagToClose of implicitCloseTags[name] ?? []) {
+        balancedBody += closeOpenTag(tagToClose);
+      }
+      balancedBody += tag;
+      openTags.push(name);
+    }
+  }
+  balancedBody += sanitizedBody.slice(cursor);
+  while (openTags.length) balancedBody += `</${openTags.pop()}>`;
+  let document = balancedBody.trim();
+  if (!/<html\b/i.test(document)) {
+    document = /<head\b/i.test(document)
+      ? `<html>${document}</html>`
+      : `<html><head></head><body>${document}</body></html>`;
+  }
+  if (!/<head\b/i.test(document)) {
+    document = document.replace(/<html\b[^>]*>/i, (openingTag) => `${openingTag}<head></head>`);
+  }
+  if (!/<meta\b[^>]*charset\s*=/i.test(document)) {
+    document = document.replace(/<head\b[^>]*>/i, (openingTag) => `${openingTag}<meta charset="UTF-8">`);
+  }
+  if (!/<body\b/i.test(document)) {
+    document = document.replace(/<\/head\s*>/i, "</head><body>");
+    document = document.replace(/<\/html\s*>/i, "</body></html>");
+  }
+  return `<!DOCTYPE html>${document}`;
 }
 
-async function createSmtpClient(config: SmtpConfig): Promise<SMTPClient> {
-  const client = new SMTPClient({
-    connection: {
-      hostname: config.host,
-      port: config.port,
-      tls: config.encryption.toLowerCase() === "ssl",
-      auth: { username: config.username, password: config.password },
-    },
-    debug: { noStartTLS: config.encryption.toLowerCase() === "none" },
-  });
-  return client;
+function createSmtpClient(config: SmtpConfig) {
+  return createSmtpTransport(config);
 }
 
 Deno.serve(async (req: Request) => {
@@ -435,18 +537,37 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    // Fetch the user's active SMTP config
+    // Fetch an explicitly selected account, or the most recently updated enabled account for legacy requests.
     const fetchConfig = async (configId?: string, ownerId = userId) => {
       let query = supabase.from("smtp_configs").select("*");
       if (ownerId) query = query.eq("user_id", ownerId);
       if (configId) {
         query = query.eq("id", configId);
       } else {
-        query = query.eq("is_active", true);
+        query = query.eq("is_active", true).order("updated_at", { ascending: false });
       }
-      const { data, error } = await query.maybeSingle();
+      const { data, error } = await query.limit(1).maybeSingle();
       if (error || !data) return null;
       return data as SmtpConfig;
+    };
+
+    const findConfigIdsByAddress = async (address: string, ownerId: string) => {
+      const expectedAddress = address.trim().toLowerCase();
+      if (!expectedAddress) return [];
+      const matches: string[] = [];
+      for (let offset = 0; ; offset += 1000) {
+        const { data, error } = await supabase.from("smtp_configs")
+          .select("id,from_email")
+          .eq("user_id", ownerId)
+          .range(offset, offset + 999);
+        if (error) throw new Error(`Could not resolve the reply address to an SMTP account: ${error.message}`);
+        const rows = data ?? [];
+        matches.push(...rows
+          .filter((row) => typeof row.from_email === "string" && row.from_email.trim().toLowerCase() === expectedAddress)
+          .map((row) => String(row.id)));
+        if (rows.length < 1000) break;
+      }
+      return matches;
     };
 
     const processStoredReply = async (
@@ -556,6 +677,13 @@ Deno.serve(async (req: Request) => {
       }> = [];
       try {
         for (const attachment of reply.attachments ?? []) {
+          const contentType = attachment.contentType.toLowerCase();
+          if (!REPLY_ATTACHMENT_TYPES.has(contentType)) {
+            throw new Error(`Reply attachment ${attachment.name} has an unsupported content type.`);
+          }
+          if (attachment.inline && !/^[a-f0-9]{32}$/i.test(attachment.contentId ?? "")) {
+            throw new Error(`Inline reply attachment ${attachment.name} has an invalid content ID.`);
+          }
           const { data, error } = await supabase.storage.from("message-attachments").download(attachment.storagePath);
           if (error || !data) throw new Error(`Could not load reply attachment ${attachment.name}: ${error?.message ?? "No file returned."}`);
           const bytes = new Uint8Array(await data.arrayBuffer());
@@ -564,8 +692,8 @@ Deno.serve(async (req: Request) => {
             binary += String.fromCharCode(...bytes.subarray(offset, Math.min(offset + 0x8000, bytes.length)));
           }
           outboundAttachments.push({
-            filename: attachment.name,
-            contentType: attachment.contentType,
+            filename: sanitizeSmtpFilename(attachment.name),
+            contentType,
             content: btoa(binary),
             encoding: "base64",
             ...(attachment.inline && attachment.contentId ? { contentID: attachment.contentId } : {}),
@@ -578,32 +706,70 @@ Deno.serve(async (req: Request) => {
         return { status: "failed", message: detail };
       }
 
-      const messageId = reply.provider_message_id ?? createMessageId(reply.id, config.from_email);
-      if (!reply.provider_message_id) await persist({ provider_message_id: messageId, smtp_config_id: config.id });
-      let client: SMTPClient | null = null;
+      const storedMessageId = typeof reply.provider_message_id === "string"
+        ? formatSmtpMessageId(reply.provider_message_id)
+        : null;
+      const messageId = storedMessageId && smtpMessageIdMatchesSender(storedMessageId, config.from_email)
+        ? storedMessageId
+        : createSmtpMessageId(reply.id, config.from_email);
+      if (messageId !== reply.provider_message_id) {
+        await persist({ provider_message_id: messageId, smtp_config_id: config.id });
+      }
+      const sanitizedReplyHtml = reply.body_html ? sanitizeReplyHtml(reply.body_html) : "";
+      const sanitizedReplyText = sanitizedReplyHtml ? htmlToSmtpPlainText(sanitizedReplyHtml) : "";
+      const replyText = sanitizedReplyHtml
+        ? sanitizedReplyText || (reply.attachments?.length ? "Please see the attached file(s)." : "")
+        : reply.body_text.trim() || (reply.attachments?.length ? "Please see the attached file(s)." : "");
+      if (!replyText.trim()) {
+        await releaseSendSlot(config.id, true);
+        const detail = "Reply content cannot be empty.";
+        await persist({ status: "failed", scheduled_send_at: null, dispatch_lock_until: null, error_detail: detail });
+        return { status: "failed", message: detail };
+      }
+      const threadMessageId = formatSmtpMessageId(String(thread.provider_message_id ?? ""));
+      const latestReplyMessageId = formatSmtpMessageId(latestReplyId ?? "");
+      const inReplyTo = latestReplyMessageId ?? threadMessageId;
+      const references = formatSmtpReferences([
+        threadMessageId ?? "",
+        latestReplyMessageId ?? "",
+      ]);
+      if (!inReplyTo || !references) {
+        await releaseSendSlot(config.id, true);
+        const detail = "The conversation is missing a valid Message-ID, so a threaded reply cannot be sent safely.";
+        await persist({ status: "failed", scheduled_send_at: null, dispatch_lock_until: null, error_detail: detail });
+        return { status: "failed", message: detail };
+      }
+      let client: ReturnType<typeof createSmtpClient> | null = null;
       const startedAt = Date.now();
       try {
         client = await createSmtpClient(config);
-        await client.send({
-          from: formatFromHeader(config),
-          to: reply.recipient_email,
-          replyTo: cleanHeaderValue(String(thread.reply_to_address ?? config.from_email)),
-          subject: reply.subject ?? `Re: ${String(thread.subject ?? "")}`,
-          content: reply.body_text,
-          html: reply.body_html ? sanitizeReplyHtml(reply.body_html) : textEmailHtml(reply.body_text),
+        console.debug("SMTP sender deliverability checklist:", smtpDeliveryChecklist(
+          config.from_email,
+          config.username,
+          messageId,
+          replyText,
+          Boolean(sanitizedReplyHtml),
+        ));
+        await sendSmtpMessage(client, {
+          date: formatSmtpDate(),
+          from: formatSmtpFromHeader(config.from_email, config.from_name),
+          to: normalizeSmtpRecipient(reply.recipient_email),
+          replyTo: normalizeSmtpRecipient(String(reply.reply_to_address ?? thread.reply_to_address ?? config.from_email)),
+          subject: cleanSmtpHeader(reply.subject ?? `Re: ${String(thread.subject ?? "")}`),
+          text: replyText,
+          ...(sanitizedReplyHtml ? { html: sanitizedReplyHtml } : {}),
+          messageId,
+          inReplyTo,
+          references,
           ...(outboundAttachments.length ? { attachments: outboundAttachments } : {}),
-          inReplyTo: (latestReplyId ?? String(thread.provider_message_id ?? "")) || undefined,
-          references: [String(thread.provider_message_id ?? ""), latestReplyId ?? ""].filter(Boolean).join(" ") || undefined,
           headers: {
-            "Message-ID": messageId,
-            "Date": new Date().toUTCString(),
-            "MIME-Version": "1.0",
             "X-NetVantage-Thread-ID": reply.thread_id,
           },
         });
       } catch (error) {
         const detail = errorMessage(error);
         const throttled = isProviderThrottle(error);
+        const temporaryFailure = isTemporaryDeliveryFailure(error);
         let retryAt: string | null = null;
         try {
           const result = await recordDispatchAttempt(
@@ -611,7 +777,7 @@ Deno.serve(async (req: Request) => {
             reply.user_id,
             typeof thread.campaign_queue_id === "string" ? thread.campaign_queue_id : null,
             reply.recipient_email,
-            throttled ? "throttled" : isTemporaryDeliveryFailure(error) ? "retrying" : "failed",
+            throttled ? "throttled" : temporaryFailure ? "retrying" : "failed",
             detail,
             retryAfterSeconds(error),
             typeof thread.message_id === "string" ? thread.message_id : null,
@@ -621,9 +787,11 @@ Deno.serve(async (req: Request) => {
         } catch (loggingError) {
           console.error("Could not record outbound reply delivery attempt:", errorMessage(loggingError));
         }
-        if (throttled) {
+        if (throttled || temporaryFailure) {
           retryAt ??= new Date(Date.now() + 60_000).toISOString();
-          const statusMessage = "Queued — SMTP provider throttled delivery.";
+          const statusMessage = throttled
+            ? "Queued — SMTP provider throttled delivery."
+            : `Queued — temporary SMTP failure: ${detail}`.slice(0, 1000);
           await persist({
             status: "queued",
             smtp_config_id: config.id,
@@ -643,7 +811,11 @@ Deno.serve(async (req: Request) => {
         return { status: "failed", message: `Reply failed: ${detail}` };
       } finally {
         if (client) {
-          try { await client.close(); } catch { /* SMTP send outcome is already recorded. */ }
+          try {
+            await client.close();
+          } catch (closeError) {
+            console.warn("SMTP reply outcome was already recorded, but the connection did not close cleanly:", errorMessage(closeError));
+          }
         }
       }
 
@@ -668,7 +840,7 @@ Deno.serve(async (req: Request) => {
           typeof thread.campaign_queue_id === "string" ? thread.campaign_queue_id : null,
           reply.recipient_email,
           "sent",
-          "Conversation reply accepted by SMTP relay.",
+          "250 SMTP DATA accepted by relay.",
           null,
           typeof thread.message_id === "string" ? thread.message_id : null,
           Date.now() - startedAt,
@@ -676,7 +848,10 @@ Deno.serve(async (req: Request) => {
       } catch (loggingError) {
         console.error("SMTP reply succeeded but delivery attempt logging failed:", errorMessage(loggingError));
       }
-      return { status: "sent", message: "Reply sent." };
+      return {
+        status: "sent",
+        message: "SMTP relay accepted the reply; recipient inbox delivery is not confirmed.",
+      };
     };
 
     // Fetch a message
@@ -698,17 +873,30 @@ Deno.serve(async (req: Request) => {
       message: DispatchMessage,
       recipient: string,
     ): Promise<{ address: string; threadId: string; messageId: string }> => {
-      const normalizedRecipient = recipient.trim().toLowerCase();
+      const normalizedRecipient = normalizeSmtpRecipient(recipient);
       const { data: existingThread, error: existingThreadError } = await supabase.from("email_message_threads")
-        .select("id,reply_to_address,provider_message_id,original_html_template,body,format")
+        .select("id,smtp_config_id,sender_email,reply_to_address,provider_message_id,original_html_template,body,format")
         .eq("campaign_queue_id", item.id)
         .eq("recipient_email", normalizedRecipient)
         .maybeSingle();
       if (existingThreadError) throw new Error(`Could not load the recipient message thread: ${existingThreadError.message}`);
       if (existingThread) {
-        const providerMessageId = existingThread.provider_message_id || createMessageId(existingThread.id, config.from_email);
+        const existingMessageId = typeof existingThread.provider_message_id === "string"
+          ? formatSmtpMessageId(existingThread.provider_message_id)
+          : null;
+        const providerMessageId = existingMessageId && smtpMessageIdMatchesSender(existingMessageId, config.from_email)
+          ? existingMessageId
+          : createSmtpMessageId(existingThread.id, config.from_email);
+        const replyToAddress = typeof existingThread.reply_to_address === "string" && existingThread.reply_to_address.trim()
+          ? existingThread.reply_to_address
+          : config.from_email;
+        const preservesReplyToOverride = replyToAddress.toLowerCase() !==
+          String(existingThread.sender_email ?? "").trim().toLowerCase();
         const { error: updateError } = await supabase.from("email_message_threads")
           .update({
+            smtp_config_id: config.id,
+            sender_email: config.from_email,
+            reply_to_address: preservesReplyToOverride ? replyToAddress : config.from_email,
             status: "sending",
             provider_message_id: providerMessageId,
             original_html_template: existingThread.original_html_template ??
@@ -717,7 +905,11 @@ Deno.serve(async (req: Request) => {
           })
           .eq("id", existingThread.id);
         if (updateError) throw new Error(`Could not update the recipient message thread: ${updateError.message}`);
-        return { address: existingThread.reply_to_address, threadId: existingThread.id, messageId: providerMessageId };
+        return {
+          address: preservesReplyToOverride ? replyToAddress : config.from_email,
+          threadId: existingThread.id,
+          messageId: providerMessageId,
+        };
       }
 
       const address = config.from_email.trim().toLowerCase();
@@ -725,7 +917,7 @@ Deno.serve(async (req: Request) => {
         .select("id").eq("user_id", ownerId).eq("email", normalizedRecipient).maybeSingle();
       if (contactError) throw new Error(`Could not prepare reply tracking for this recipient: ${contactError.message}`);
       const threadId = crypto.randomUUID();
-      const providerMessageId = createMessageId(threadId, config.from_email);
+      const providerMessageId = createSmtpMessageId(threadId, config.from_email);
       const { error: threadError } = await supabase.from("email_message_threads").insert({
         id: threadId,
         user_id: ownerId,
@@ -769,7 +961,7 @@ Deno.serve(async (req: Request) => {
         });
       }
       const replyHtml = rawHtml ? sanitizeReplyHtml(rawHtml) : "";
-      const htmlText = replyHtml ? htmlToPlainText(replyHtml) : "";
+      const htmlText = replyHtml ? htmlToSmtpPlainText(replyHtml) : "";
       if (!rawText && htmlText.length > 20000) {
         return new Response(JSON.stringify({ error: "Reply text exceeds the 20,000-character limit." }), {
           status: 413, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -777,12 +969,6 @@ Deno.serve(async (req: Request) => {
       }
       const replyBody = rawText || htmlText;
       const rawAttachments = Array.isArray(body.attachments) ? body.attachments : [];
-      const supportedTypes = new Set([
-        "image/jpeg", "image/png", "image/gif", "image/webp",
-        "application/pdf", "text/plain", "text/csv", "application/msword",
-        "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-      ]);
       const attachments: Array<{
         filename: string;
         contentType: string;
@@ -807,7 +993,7 @@ Deno.serve(async (req: Request) => {
         const content = typeof attachment.base64 === "string" ? attachment.base64 : "";
         const id = typeof attachment.id === "string" ? attachment.id : "";
         const name = typeof attachment.name === "string" ? attachment.name : "";
-        if (!supportedTypes.has(contentType) || !/^[a-f0-9]{32}$/i.test(id) ||
+        if (!REPLY_ATTACHMENT_TYPES.has(contentType) || !/^[a-f0-9]{32}$/i.test(id) ||
             !/^[A-Za-z0-9+/]*={0,2}$/.test(content) || content.length % 4 !== 0) {
           return new Response(JSON.stringify({ error: "An attachment has an unsupported type or invalid content." }), {
             status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -842,9 +1028,71 @@ Deno.serve(async (req: Request) => {
           status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-      const config = await fetchConfig(thread.smtp_config_id, userId) ?? await fetchConfig(undefined, userId);
+      let recipientEmail: string;
+      try {
+        recipientEmail = normalizeSmtpRecipient(String(thread.recipient_email ?? ""));
+      } catch (error) {
+        return new Response(JSON.stringify({ error: errorMessage(error) }), {
+          status: 422, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const { data: latestInboundReply, error: inboundRouteError } = await supabase.from("email_message_replies")
+        .select("smtp_config_id,received_at_address")
+        .eq("thread_id", thread.id)
+        .eq("direction", "inbound")
+        .order("created_at", { ascending: false })
+        .limit(1)
+        .maybeSingle();
+      if (inboundRouteError) {
+        return new Response(JSON.stringify({ error: `Could not resolve the SMTP account for this conversation: ${inboundRouteError.message}` }), {
+          status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+
+      const threadConfigId = typeof thread.smtp_config_id === "string" ? thread.smtp_config_id : null;
+      let replyConfigId = typeof latestInboundReply?.smtp_config_id === "string"
+        ? latestInboundReply.smtp_config_id
+        : null;
+      if (!replyConfigId && typeof latestInboundReply?.received_at_address === "string") {
+        const receivedAddressConfigIds = await findConfigIdsByAddress(latestInboundReply.received_at_address, userId);
+        if (receivedAddressConfigIds.length > 1) {
+          return new Response(JSON.stringify({ error: "Multiple SMTP accounts use the address that received the latest reply. Resolve the duplicate address before replying." }), {
+            status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+        replyConfigId = receivedAddressConfigIds[0] ?? null;
+        if (!replyConfigId) {
+          return new Response(JSON.stringify({ error: "The SMTP account that received the latest reply is unavailable. Reconnect that account before replying." }), {
+            status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+      }
+      if (!replyConfigId) {
+        const replyToAddress = String(thread.reply_to_address ?? "").trim();
+        const routeAddress = replyToAddress || String(thread.sender_email ?? "").trim();
+        if (routeAddress) {
+          const replyToConfigIds = await findConfigIdsByAddress(routeAddress, userId);
+          if (replyToConfigIds.length > 1) {
+            return new Response(JSON.stringify({ error: "Multiple SMTP accounts use this conversation's Reply-To address. Resolve the duplicate address before replying." }), {
+              status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" },
+            });
+          }
+          replyConfigId = replyToConfigIds[0] ?? null;
+        }
+      }
+      replyConfigId ??= threadConfigId;
+      if (!replyConfigId) {
+        return new Response(JSON.stringify({ error: "This conversation has no identifiable SMTP route. Reconnect or associate its original SMTP account before replying." }), {
+          status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const config = await fetchConfig(replyConfigId, userId);
       if (!config) {
-        return new Response(JSON.stringify({ error: "Configure an active SMTP account before replying." }), {
+        return new Response(JSON.stringify({
+          error: replyConfigId
+            ? "The SMTP account linked to this conversation or its latest reply is unavailable. Reconnect that exact account before replying."
+            : "Configure an active SMTP account before replying.",
+        }), {
           status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
@@ -890,29 +1138,47 @@ Deno.serve(async (req: Request) => {
           ...(attachment.contentID ? { contentId: attachment.contentID } : {}),
         });
       }
-      const { data: savedReply, error: saveReplyError } = await supabase.from("email_message_replies").insert({
+      const replyRecord = {
         id: replyId,
         thread_id: thread.id,
         user_id: userId,
         direction: "outbound",
         status: "sending",
         smtp_config_id: config.id,
+        reply_to_address: String(thread.reply_to_address ?? config.from_email),
         dispatch_lock_until: new Date(Date.now() + 5 * 60_000).toISOString(),
         sender_email: config.from_email,
-        recipient_email: thread.recipient_email,
+        recipient_email: recipientEmail,
         subject: replySubject,
         body_text: replyBody,
         body_html: replyHtml || null,
-        html_style_id: requestedHtmlStyleId ?? (typeof thread.html_style_id === "string" ? thread.html_style_id : null),
         attachments: attachmentMetadata,
         credit_consumed: false,
-      }).select("*").single();
+      };
+      const replyStyleId = requestedHtmlStyleId ?? (typeof thread.html_style_id === "string" ? thread.html_style_id : null);
+      const insertReply = (includeStyleMetadata: boolean) => supabase.from("email_message_replies")
+        .insert({
+          ...replyRecord,
+          ...(includeStyleMetadata ? { html_style_id: replyStyleId } : {}),
+        })
+        .select("*")
+        .single();
+      let { data: savedReply, error: saveReplyError } = await insertReply(true);
+      if (saveReplyError?.code === "42703" && /html_style_id/i.test(saveReplyError.message)) {
+        console.warn("Could not store reply HTML style metadata because the database column is unavailable; retrying without optional metadata.");
+        ({ data: savedReply, error: saveReplyError } = await insertReply(false));
+      }
       if (saveReplyError || !savedReply) {
         if (uploadedAttachmentPaths.length) {
           const { error: cleanupError } = await supabase.storage.from("message-attachments").remove(uploadedAttachmentPaths);
           if (cleanupError) console.error("Could not clean up attachments after saving the reply failed:", cleanupError.message);
         }
-        return new Response(JSON.stringify({ error: "Could not save your reply before sending." }), {
+        const detail = saveReplyError?.message;
+        return new Response(JSON.stringify({
+          error: detail
+            ? `Could not save your reply before sending: ${detail}`
+            : "Could not save your reply before sending.",
+        }), {
           status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
@@ -958,9 +1224,32 @@ Deno.serve(async (req: Request) => {
           status: threadError ? 500 : 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
-      const config = await fetchConfig(undefined, userId) ?? await fetchConfig(failedReply.smtp_config_id, userId);
+      const replyConfigId = typeof failedReply.smtp_config_id === "string" && failedReply.smtp_config_id
+        ? failedReply.smtp_config_id
+        : typeof thread.smtp_config_id === "string"
+          ? thread.smtp_config_id
+          : null;
+      let retryConfigId = replyConfigId;
+      if (!retryConfigId) {
+        const routeAddress = String(failedReply.reply_to_address ?? thread.reply_to_address ?? thread.sender_email ?? "").trim();
+        const routeConfigIds = await findConfigIdsByAddress(routeAddress, userId);
+        if (routeConfigIds.length > 1) {
+          return new Response(JSON.stringify({ error: "Multiple SMTP accounts match this failed reply's route. Resolve the duplicate address before resending." }), {
+            status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" },
+          });
+        }
+        retryConfigId = routeConfigIds[0] ?? null;
+      }
+      if (!retryConfigId) {
+        return new Response(JSON.stringify({ error: "This failed reply has no identifiable SMTP route. Reconnect or associate its original SMTP account before resending." }), {
+          status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
+      const config = await fetchConfig(retryConfigId, userId);
       if (!config) {
-        return new Response(JSON.stringify({ error: "Configure an active SMTP account before resending." }), {
+        return new Response(JSON.stringify({
+          error: "The SMTP account used for this reply is unavailable. Reconnect that exact account before resending.",
+        }), {
           status: 503, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
@@ -1055,10 +1344,30 @@ Deno.serve(async (req: Request) => {
         if (updateError) console.error("Could not fail an orphaned queued reply:", updateError.message);
         return { success: false, reply_id: reply.id, message: detail };
       }
-      const config = await fetchConfig(reply.smtp_config_id ?? undefined, reply.user_id) ??
-        await fetchConfig(undefined, reply.user_id);
+      let replyConfigId = reply.smtp_config_id ??
+        (typeof thread.smtp_config_id === "string" ? thread.smtp_config_id : null);
+      if (!replyConfigId) {
+        const routeAddress = String(reply.reply_to_address ?? thread.reply_to_address ?? thread.sender_email ?? "").trim();
+        try {
+          const routeConfigIds = await findConfigIdsByAddress(routeAddress, reply.user_id);
+          replyConfigId = routeConfigIds.length === 1 ? routeConfigIds[0] : null;
+          if (routeConfigIds.length > 1) throw new Error("Multiple SMTP accounts match this queued reply's route.");
+        } catch (error) {
+          const detail = errorMessage(error);
+          const { error: updateError } = await supabase.from("email_message_replies").update({
+            status: "failed",
+            dispatch_lock_until: null,
+            error_detail: detail.slice(0, 1000),
+          }).eq("id", reply.id).eq("user_id", reply.user_id);
+          if (updateError) console.error("Could not fail a queued reply with an ambiguous SMTP route:", updateError.message);
+          return { success: false, reply_id: reply.id, message: detail };
+        }
+      }
+      const config = replyConfigId ? await fetchConfig(replyConfigId, reply.user_id) : null;
       if (!config) {
-        const detail = "No active SMTP account is available for this queued reply.";
+        const detail = replyConfigId
+          ? "The SMTP account linked to this queued reply is unavailable."
+          : "This queued reply has no identifiable SMTP route.";
         const { error: updateError } = await supabase.from("email_message_replies").update({
           status: "failed",
           dispatch_lock_until: null,
@@ -1103,7 +1412,7 @@ Deno.serve(async (req: Request) => {
       let nextBatchAt: string | null = null;
       let dispatchError: string | null = null;
       const bookkeepingWarnings: string[] = [];
-      let client: SMTPClient | null = null;
+      let client: ReturnType<typeof createSmtpClient> | null = null;
       const startIndex = item.total_sent + item.total_failed;
       const remaining = recipients.slice(startIndex);
       if (remaining.length === 0) {
@@ -1180,18 +1489,24 @@ Deno.serve(async (req: Request) => {
             if (!client) client = await createSmtpClient(config);
             replyTracking = await createReplyTracking(item, ownerId, config, message, recipient);
             sendStartedAt = Date.now();
-            const messageDate = new Date();
-            await client.send({
-              from: formatFromHeader(config),
-              replyTo: cleanHeaderValue(replyTracking.address),
-              to: recipient,
-              subject: message.subject,
-              content: message.format === "html" ? htmlToPlainText(message.body) : message.body,
-              html: message.format === "html" ? message.body : textEmailHtml(message.body),
+            const content = campaignMimeContent(message);
+            console.debug("SMTP sender deliverability checklist:", smtpDeliveryChecklist(
+              config.from_email,
+              config.username,
+              replyTracking.messageId,
+              content.text,
+              content.isHtml,
+            ));
+            await sendSmtpMessage(client, {
+              date: formatSmtpDate(),
+              from: formatSmtpFromHeader(config.from_email, config.from_name),
+              replyTo: normalizeSmtpRecipient(replyTracking.address),
+              to: normalizeSmtpRecipient(recipient),
+              subject: cleanSmtpHeader(message.subject),
+              text: content.text,
+              ...(content.isHtml ? { html: content.html } : {}),
+              messageId: replyTracking.messageId,
               headers: {
-                "Message-ID": replyTracking.messageId,
-                "Date": messageDate.toUTCString(),
-                "MIME-Version": "1.0",
                 "X-NetVantage-Thread-ID": replyTracking.threadId,
               },
             });
@@ -1220,8 +1535,8 @@ Deno.serve(async (req: Request) => {
               );
               nextBatchAt = typeof retryAt === "string" ? retryAt : new Date(Date.now() + 60_000).toISOString();
               dispatchError = isDnsResolutionFailure(error)
-                ? `SMTP hostname lookup failed. Verify the configured host’s A/AAAA records and sender-domain MX/SPF before retrying at ${new Date(nextBatchAt).toLocaleString()}.`
-                : `SMTP authentication or sender policy rejected this account. It is quarantined after repeated errors and will retry at ${new Date(nextBatchAt).toLocaleString()}.`;
+                ? `SMTP hostname lookup failed: ${providerMessage}. Retry scheduled for ${new Date(nextBatchAt).toLocaleString()}.`
+                : `SMTP authentication or sender policy rejected this account: ${providerMessage}. Check the account settings before retrying at ${new Date(nextBatchAt).toLocaleString()}.`;
               break;
             }
             if (isTemporaryDeliveryFailure(error)) {
@@ -1266,15 +1581,15 @@ Deno.serve(async (req: Request) => {
           }
 
           try {
-            await recordDispatchAttempt(config.id, ownerId, item.id, recipient, "sent", "SMTP relay accepted the message.", null, message.id, latencyMs);
+            await recordDispatchAttempt(config.id, ownerId, item.id, recipient, "sent", "250 SMTP DATA accepted by relay.", null, message.id, latencyMs);
           } catch (error) {
-            console.error("SMTP delivery succeeded but its attempt record failed:", errorMessage(error));
+            console.error("SMTP relay accepted the message, but its attempt record failed:", errorMessage(error));
             bookkeepingWarnings.push(`${recipient}: SMTP accepted the message, but its per-recipient delivery attempt could not be recorded.`);
           }
           try {
             await recordContactDelivery(recipient, ownerId, message.id, "sent");
           } catch (error) {
-            console.error("SMTP delivery succeeded but contact history failed:", errorMessage(error));
+            console.error("SMTP relay accepted the message, but contact history failed:", errorMessage(error));
             bookkeepingWarnings.push(`${recipient}: SMTP accepted the message, but contact delivery history could not be updated.`);
           }
         }
@@ -1283,7 +1598,11 @@ Deno.serve(async (req: Request) => {
         nextBatchAt = new Date(Date.now() + 60_000).toISOString();
       } finally {
         if (client) {
-          try { await client.close(); } catch { /* ignore */ }
+          try {
+            await client.close();
+          } catch (closeError) {
+            console.warn("SMTP campaign outcome was already recorded, but the connection did not close cleanly:", errorMessage(closeError));
+          }
         }
       }
 
@@ -1317,7 +1636,8 @@ Deno.serve(async (req: Request) => {
         total_recipients: recipients.length,
         is_complete: isComplete,
         next_batch_at: retryAt,
-        message: dispatchError ?? `Adaptive dispatch: ${sent} sent, ${failed} failed${isComplete ? ". Campaign complete." : ". Next attempt scheduled automatically."}`,
+        message: dispatchError ??
+          `Adaptive dispatch: SMTP relay accepted ${sent} message${sent === 1 ? "" : "s"}, ${failed} failed${isComplete ? ". Campaign complete." : ". Next attempt scheduled automatically."}`,
       };
     };
 
@@ -1351,6 +1671,16 @@ Deno.serve(async (req: Request) => {
           status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      let testRecipient: string;
+      try {
+        testRecipient = normalizeSmtpRecipient(
+          typeof body.test_recipient === "string" ? body.test_recipient : config.from_email,
+        );
+      } catch (error) {
+        return new Response(JSON.stringify({ error: errorMessage(error) }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       const ownerId = userId!;
       const slot = await reserveSendSlot(config.id);
@@ -1379,37 +1709,76 @@ Deno.serve(async (req: Request) => {
         });
       }
 
-      let client: SMTPClient | null = null;
+      let client: ReturnType<typeof createSmtpClient> | null = null;
       const testSendStartedAt = Date.now();
       try {
         client = await createSmtpClient(config);
-        // deno-mailer connects lazily; sending a no-op won't work, so we just try connecting
-        // We'll send a test email to the from address itself
-        await client.send({
-          from: config.from_name ? `${config.from_name} <${config.from_email}>` : config.from_email,
-          to: config.from_email,
+        const testContent = "This is a test message from NetVantage. The SMTP relay accepted this message; inbox delivery is not confirmed. Inbox placement also depends on recipient policy and sender-domain SPF, DKIM, DMARC, and reverse DNS.";
+        const messageId = createSmtpMessageId(crypto.randomUUID(), config.from_email);
+        console.debug("SMTP sender deliverability checklist:", smtpDeliveryChecklist(
+          config.from_email,
+          config.username,
+          messageId,
+          testContent,
+          false,
+        ));
+        await sendSmtpMessage(client, {
+          date: formatSmtpDate(),
+          from: formatSmtpFromHeader(config.from_email, config.from_name),
+          to: testRecipient,
+          replyTo: normalizeSmtpRecipient(config.from_email),
           subject: "NetVantage SMTP Test",
-          content: "This is a test message from NetVantage. Your SMTP configuration is working correctly.",
+          text: testContent,
+          messageId,
         });
-        await recordDispatchAttempt(config.id, ownerId, null, config.from_email, "sent", "SMTP relay accepted the test email.", null, null, Date.now() - testSendStartedAt);
-        await client.close();
-        return new Response(JSON.stringify({ success: true, message: "Test email sent successfully to " + config.from_email }), {
+        const latencyMs = Date.now() - testSendStartedAt;
+        let message = `SMTP relay accepted the test message to ${testRecipient}; inbox delivery is not confirmed. Verify sender-domain SPF, DKIM, DMARC, and reverse DNS for inbox placement.`;
+        try {
+          await recordDispatchAttempt(
+            config.id,
+            ownerId,
+            null,
+            testRecipient,
+            "sent",
+            "250 SMTP DATA accepted by relay.",
+            null,
+            null,
+            latencyMs,
+          );
+        } catch (loggingError) {
+          console.error("SMTP test message was accepted, but its attempt record failed:", errorMessage(loggingError));
+          message += " The SMTP attempt history could not be updated.";
+        }
+        try {
+          await client.close();
+        } catch (closeError) {
+          console.warn("SMTP test message was accepted, but its connection did not close cleanly:", errorMessage(closeError));
+        }
+        return new Response(JSON.stringify({ success: true, message }), {
           headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       } catch (err) {
         const providerMessage = errorMessage(err);
-        await recordDispatchAttempt(
-          config.id,
-          ownerId,
-          null,
-          config.from_email,
-          isProviderThrottle(err) ? "throttled" : isTemporaryDeliveryFailure(err) ? "retrying" : "failed",
-          providerMessage,
-          retryAfterSeconds(err),
-          null,
-          Date.now() - testSendStartedAt,
-        );
-        if (client) { try { await client.close(); } catch { /* ignore */ } }
+        try {
+          await recordDispatchAttempt(
+            config.id,
+            ownerId,
+            null,
+            testRecipient,
+            isProviderThrottle(err) ? "throttled" : isTemporaryDeliveryFailure(err) ? "retrying" : "failed",
+            providerMessage,
+            retryAfterSeconds(err),
+            null,
+            Date.now() - testSendStartedAt,
+          );
+        } catch (loggingError) {
+          console.error("SMTP test failed and its attempt record could not be saved:", errorMessage(loggingError));
+        }
+        if (client) {
+          try { await client.close(); } catch (closeError) {
+            console.warn("Could not close SMTP connection after test failure:", errorMessage(closeError));
+          }
+        }
         return new Response(JSON.stringify({ error: `SMTP connection failed: ${errorMessage(err)}` }), {
           status: 500, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
@@ -1424,6 +1793,11 @@ Deno.serve(async (req: Request) => {
           status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      if (!config.is_active) {
+        return new Response(JSON.stringify({ error: "Enable this SMTP account in SMTP settings before selecting it for a new campaign." }), {
+          status: 409, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
       const message = await fetchMessage(body.message_id);
       if (!message) {
@@ -1431,15 +1805,30 @@ Deno.serve(async (req: Request) => {
           status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      try {
+        campaignMimeContent(message);
+      } catch (error) {
+        return new Response(JSON.stringify({ error: errorMessage(error) }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
 
-      const recipients: string[] = body.recipients || [];
-      if (recipients.length === 0) {
+      if (!Array.isArray(body.recipients) || body.recipients.length === 0 ||
+          !body.recipients.every((recipient: unknown) => typeof recipient === "string")) {
         return new Response(JSON.stringify({ error: "No recipients provided." }), {
           status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
         });
       }
+      const recipients = body.recipients as string[];
       const ownerId = userId!;
-      const uniqueRecipients = [...new Set(recipients.map((recipient) => recipient.trim().toLowerCase()).filter(Boolean))];
+      let uniqueRecipients: string[];
+      try {
+        uniqueRecipients = [...new Set(recipients.map(normalizeSmtpRecipient))];
+      } catch (error) {
+        return new Response(JSON.stringify({ error: errorMessage(error) }), {
+          status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },
+        });
+      }
       if (uniqueRecipients.length === 0) {
         return new Response(JSON.stringify({ error: "No valid recipients provided." }), {
           status: 400, headers: { ...corsHeaders, "Content-Type": "application/json" },

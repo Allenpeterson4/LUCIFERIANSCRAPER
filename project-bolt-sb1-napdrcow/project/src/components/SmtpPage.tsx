@@ -145,7 +145,7 @@ export function SmtpPage() {
     if (!session) return;
     setTestingConfig(true);
     setConfigMessage(null);
-    const result = await testSmtpConnection(session.access_token, config?.id);
+    const result = await testSmtpConnection(session.access_token, config?.id, session.user.email ?? undefined);
     setTestingConfig(false);
     setConfigMessage({ type: result.success ? "success" : "error", text: result.message });
   };

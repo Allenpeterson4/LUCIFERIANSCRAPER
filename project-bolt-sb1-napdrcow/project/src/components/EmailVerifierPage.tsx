@@ -6,10 +6,12 @@ import { useAuth } from "@/lib/auth";
 import { extractEmailAddresses, parseEmailFiles } from "@/lib/emailFileParser";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { formatDateTime } from "@/lib/format-date-time";
+import { loadEmailListContactCounts } from "@/lib/email-list-counts";
 
 interface SavedList {
   id: string;
   name: string;
+  contactCount?: number;
 }
 
 interface VerificationResult {
@@ -93,7 +95,10 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isSavedList(value: unknown): value is SavedList {
-  return isRecord(value) && typeof value.id === "string" && typeof value.name === "string";
+  return isRecord(value) &&
+    typeof value.id === "string" &&
+    typeof value.name === "string" &&
+    (value.contactCount === undefined || typeof value.contactCount === "number");
 }
 
 function isVerificationHistoryRun(value: unknown): value is VerificationHistoryRun {
@@ -330,10 +335,22 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
     let active = true;
     setListsLoading(true);
     void supabase.from("email_lists").select("id,name").order("name").then(
-      ({ data, error: listError }) => {
+      async ({ data, error: listError }) => {
         if (!active || historyOwnerIdRef.current !== userId) return;
-        if (listError) setError(listError.message);
-        else setLists((data as SavedList[]) ?? []);
+        if (listError) {
+          setError(listError.message);
+        } else {
+          const savedLists = (data as SavedList[]) ?? [];
+          try {
+            const counts = await loadEmailListContactCounts(savedLists.map((list) => list.id));
+            if (!active || historyOwnerIdRef.current !== userId) return;
+            setLists(savedLists.map((list) => ({ ...list, contactCount: counts[list.id] ?? 0 })));
+          } catch (countError) {
+            if (!active || historyOwnerIdRef.current !== userId) return;
+            setLists(savedLists);
+            setError(countError instanceof Error ? countError.message : "Could not load saved-list contact counts.");
+          }
+        }
         setListsLoading(false);
       },
       (listError: unknown) => {
@@ -678,9 +695,19 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
           data.emails.length !== sendDialog.emails.length || data.saved_count !== sendDialog.emails.length) {
         throw new Error("The verified email list was saved, but its details could not be loaded.");
       }
-      const destination = { id: data.list_id, name: data.list_name };
+      const destination = { id: data.list_id, name: data.list_name, contactCount: data.emails.length };
       const emails = data.emails as string[];
       setLists((current) => current.some((list) => list.id === destination.id) ? current : [...current, destination].sort((a, b) => a.name.localeCompare(b.name)));
+      try {
+        const counts = await loadEmailListContactCounts([destination.id]);
+        setLists((current) => current.map((list) => list.id === destination.id
+          ? { ...list, contactCount: counts[destination.id] ?? 0 }
+          : list));
+      } catch (countError) {
+        setError(countError instanceof Error
+          ? `Saved the verified emails, but could not refresh the list count: ${countError.message}`
+          : "Saved the verified emails, but could not refresh the list count.");
+      }
       onSendMessage({
         runId: `${sendDialog.runId}-${destination.id}`,
         sourceRunId: null,
@@ -1036,7 +1063,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
 
           {mode === "list" && <section className="rounded-lg border border-neutral-200 bg-white p-5">
             <label className="block text-sm font-medium">Saved email list<select value={selectedList} onChange={(event) => setSelectedList(event.target.value)} className="mt-2 w-full rounded-lg border border-neutral-200 bg-white px-3 py-2.5">
-              <option value="">Choose a list</option>{lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}
+              <option value="">Choose a list</option>{lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({list.contactCount === undefined ? "count loading" : `${list.contactCount.toLocaleString()} emails`})</option>)}
             </select></label>
             <button onClick={() => void loadList()} disabled={!selectedList || loadingList} className="mt-3 inline-flex items-center gap-2 rounded-lg border border-neutral-200 px-3 py-2 text-sm font-medium disabled:opacity-50">
               {loadingList ? <Loader2 size={16} className="animate-spin" /> : <ListFilter size={16} />}Load list for review
@@ -1253,7 +1280,7 @@ export function EmailVerifierPage({ initialBatch = null, onBatchConsumed, onSend
               <select value={sendListId} onChange={(event) => setSendListId(event.target.value)} disabled={listsLoading}
                 className="mt-1.5 w-full rounded-lg border border-neutral-300 bg-white px-3 py-2.5">
                 <option value="">{listsLoading ? "Loading lists..." : "Choose a saved list"}</option>
-                {lists.map((list) => <option key={list.id} value={list.id}>{list.name}</option>)}
+                {lists.map((list) => <option key={list.id} value={list.id}>{list.name} ({list.contactCount === undefined ? "count loading" : `${list.contactCount.toLocaleString()} emails`})</option>)}
               </select>
               {!listsLoading && lists.length === 0 && <span className="mt-1 block text-xs text-neutral-500">There are no saved lists yet. Choose “Create new list.”</span>}
             </label>}

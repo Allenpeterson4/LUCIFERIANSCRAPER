@@ -202,39 +202,69 @@ export function markKnownHtmlBodySlot(templateHtml: string): string | null {
   return updateKnownHtmlBodySlot(templateHtml, "", true);
 }
 
+function markDetectedHtmlBodySlot(
+  templateHtml: string,
+  originalSourceText: string | null | undefined,
+): string | null {
+  if (typeof DOMParser === "undefined") return null;
+  const parsed = new DOMParser().parseFromString(templateHtml, "text/html");
+  const sourceWords = [...new Set(
+    (cleanReplyText(originalSourceText ?? "").toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []),
+  )];
+  const excludedClass = /(?:header|footer|signature|social|navigation|masthead|logo|unsubscribe)/i;
+  const candidates = [...parsed.body.querySelectorAll("main,article,section,div,td,p")]
+    .filter((element) => !element.closest("header,footer,nav,aside"))
+    .map((element) => {
+      const label = `${element.id} ${element.className}`;
+      const text = (element.textContent ?? "").replace(/\s+/g, " ").trim();
+      const words = new Set(text.toLocaleLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? []);
+      const sourceMatches = sourceWords.reduce((count, word) => count + Number(words.has(word)), 0);
+      return {
+        element,
+        textLength: text.length,
+        sourceCoverage: sourceWords.length ? sourceMatches / sourceWords.length : 0,
+        semanticBody: /(?:email|message|main|content|copy|body|text)/i.test(label) && !excludedClass.test(label),
+      };
+    })
+    .filter(({ element, textLength, semanticBody }) =>
+      textLength >= 16 &&
+      !excludedClass.test(`${element.id} ${element.className}`) &&
+      (textLength >= 32 || semanticBody)
+    );
+
+  const matchingCandidates = sourceWords.length >= 3
+    ? candidates.filter(({ sourceCoverage }) => sourceCoverage >= 0.65)
+    : [];
+  let target = matchingCandidates
+    .sort((left, right) =>
+      right.sourceCoverage - left.sourceCoverage ||
+      left.textLength - right.textLength ||
+      Number(right.semanticBody) - Number(left.semanticBody)
+    )[0]?.element;
+
+  if (!target) {
+    const semanticCandidates = candidates.filter(({ semanticBody }) => semanticBody);
+    if (semanticCandidates.length) {
+      target = semanticCandidates.sort((left, right) => left.textLength - right.textLength)[0].element;
+    } else {
+      const longestText = Math.max(...candidates.map(({ textLength }) => textLength), 0);
+      const plausibleCandidates = candidates.filter(({ textLength }) =>
+        textLength >= Math.max(24, longestText * 0.65)
+      );
+      target = plausibleCandidates.sort((left, right) => left.textLength - right.textLength)[0]?.element;
+    }
+  }
+
+  if (!target?.innerHTML.trim()) return null;
+  target.innerHTML = `${HTML_REPLY_BODY_SLOT_START}${target.innerHTML}${HTML_REPLY_BODY_SLOT_END}`;
+  const doctype = /^\s*<!doctype[^>]*>/i.exec(templateHtml)?.[0] ?? "";
+  return `${doctype}${parsed.documentElement.outerHTML}`;
+}
+
 export interface HtmlReplyTemplateResolution {
   html: string;
   templateWithReplySlot: string;
-  strategy: "saved-marker" | "source-text" | "structure" | "shell-fallback";
-}
-
-function addFallbackReplySlot(templateHtml: string): string {
-  const slot = `<div style="margin:20px 0;padding:16px 0;font-family:Arial,Helvetica,sans-serif;font-size:16px;line-height:1.7;color:inherit">${HTML_REPLY_BODY_SLOT_START}${HTML_REPLY_BODY_SLOT_END}</div>`;
-  const footerCopy = /thanks for staying in touch\.|please keep this message for your records\.|unsubscribe|privacy policy|all rights reserved/i.exec(templateHtml);
-  const semanticFooterStart = footerCopy
-    ? templateHtml.lastIndexOf("<footer", footerCopy.index)
-    : -1;
-  const footerStart = semanticFooterStart >= 0
-    ? semanticFooterStart
-    : footerCopy
-    ? templateHtml.lastIndexOf("<table", footerCopy.index)
-    : -1;
-  const mainContainer = /<(?:main|article)\b[^>]*>/i.exec(templateHtml);
-  if (mainContainer) {
-    const tagName = /^<([a-z]+)/i.exec(mainContainer[0])?.[1] ?? "main";
-    const contentStart = mainContainer.index + mainContainer[0].length;
-    const contentEnd = templateHtml.toLowerCase().indexOf(`</${tagName.toLowerCase()}>`, contentStart);
-    if (contentEnd >= 0) {
-      const insertionPoint = footerStart >= contentStart && footerStart < contentEnd ? footerStart : contentEnd;
-      return `${templateHtml.slice(0, insertionPoint)}${slot}${templateHtml.slice(insertionPoint)}`;
-    }
-  }
-  if (footerStart >= 0) return `${templateHtml.slice(0, footerStart)}${slot}${templateHtml.slice(footerStart)}`;
-  const bodyEnd = templateHtml.toLowerCase().lastIndexOf("</body>");
-  const insertionPoint = bodyEnd >= 0 ? bodyEnd : templateHtml.toLowerCase().lastIndexOf("</html>");
-  return insertionPoint >= 0
-    ? `${templateHtml.slice(0, insertionPoint)}${slot}${templateHtml.slice(insertionPoint)}`
-    : `${templateHtml}${slot}`;
+  strategy: "saved-marker" | "source-text" | "structure";
 }
 
 export function resolveHtmlReplyTemplate(
@@ -263,9 +293,13 @@ export function resolveHtmlReplyTemplate(
     if (html) return { html, templateWithReplySlot, strategy: "source-text" };
   }
 
-  const templateWithReplySlot = addFallbackReplySlot(templateHtml);
-  const html = replaceHtmlTemplateContent(templateWithReplySlot, originalSourceText, replacementHtml);
-  return html ? { html, templateWithReplySlot, strategy: "shell-fallback" } : null;
+  const detectedTemplate = markDetectedHtmlBodySlot(templateHtml, originalSourceText);
+  if (detectedTemplate) {
+    const html = replaceHtmlTemplateContent(detectedTemplate, originalSourceText, replacementHtml);
+    if (html) return { html, templateWithReplySlot: detectedTemplate, strategy: "structure" };
+  }
+
+  return null;
 }
 
 function cleanReplyHtmlWithoutDom(value: string): string {
