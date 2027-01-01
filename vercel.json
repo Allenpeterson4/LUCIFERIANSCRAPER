@@ -1,0 +1,19 @@
+{
+  "installCommand": "cd project-bolt-sb1-napdrcow/project && npm ci",
+  "buildCommand": "cd project-bolt-sb1-napdrcow/project && npm run build",
+  "outputDirectory": "project-bolt-sb1-napdrcow/project/dist",
+  "rewrites": [
+    {
+      "source": "/admin/login",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/admin",
+      "destination": "/index.html"
+    },
+    {
+      "source": "/((?!api/|api$|assets/|.*\\.).*)",
+      "destination": "/index.html"
+    }
+  ]
+}
