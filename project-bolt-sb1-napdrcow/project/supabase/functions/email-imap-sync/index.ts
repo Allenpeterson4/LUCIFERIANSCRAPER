@@ -82,7 +82,7 @@ function safeAttachmentName(value: string | undefined, index: number): string {
 }
 
 function createImapClient(config: SmtpConfig): ImapFlow {
-  return new ImapFlow({
+  const client = new ImapFlow({
     host: config.imap_host,
     port: config.imap_port,
     secure: config.imap_encryption === "ssl",
@@ -94,6 +94,10 @@ function createImapClient(config: SmtpConfig): ImapFlow {
     logger: false,
     socketTimeout: 20000,
   });
+  client.on("error", (error: Error) => {
+    console.error(`IMAP connection error: ${error.message}`);
+  });
+  return client;
 }
 
 async function connectToMailbox(config: SmtpConfig, mailboxPath = "INBOX") {
