@@ -3,6 +3,7 @@ import { Lock } from "lucide-react";
 import { AuthProvider, useAuth } from "@/lib/auth";
 import { BrandingProvider } from "@/lib/branding";
 import { supabase } from "@/lib/supabase";
+import { formatImapSyncInvocationError } from "@/lib/imap-sync-errors";
 import { LoadingScreen } from "@/components/LoadingScreen";
 import { Header, type View } from "@/components/Header";
 import { Landing } from "@/components/Landing";
@@ -155,9 +156,19 @@ function AppContent() {
             folders?: Array<{ path: string; specialUse: string | null }>;
             errors?: string[];
             error?: string;
-          }>("email-imap-sync", { body: { action: "sync_account", config_id: account.id } });
+          }>("email-imap-sync", { body: { action: "sync_account", account_id: account.id } });
           if (error || !data?.success) {
-            errors.push(`${account.from_email}: ${error?.message ?? data?.errors?.join("; ") ?? data?.error ?? "Sync failed."}`);
+            const accountError = data?.errors?.join("; ") ?? data?.error;
+            if (accountError) {
+              errors.push(`${account.from_email}: ${accountError}`);
+            } else if (error) {
+              const normalizedError = formatImapSyncInvocationError(error);
+              errors.push(normalizedError.serviceUnreachable
+                ? normalizedError.message
+                : `${account.from_email}: ${normalizedError.message}`);
+            } else {
+              errors.push(`${account.from_email}: Sync failed.`);
+            }
             continue;
           }
           messagesChecked += data.messages_checked ?? 0;
@@ -169,7 +180,7 @@ function AppContent() {
       if (!active) return;
       const success = errors.length === 0;
       window.dispatchEvent(new CustomEvent("netvantage-imap-sync", {
-        detail: { success, messagesChecked, folders: [...folders.values()], errors },
+        detail: { success, messagesChecked, folders: [...folders.values()], errors: [...new Set(errors)] },
       }));
       delayMs = success ? IMAP_SYNC_INTERVAL_MS : Math.min(delayMs * 2, 5 * 60_000);
       timer = window.setTimeout(() => void poll(), delayMs);

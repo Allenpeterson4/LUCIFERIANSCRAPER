@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { AlertCircle, AlignCenter, AlignLeft, AlignRight, ArrowLeft, Bold, Check, CheckCircle2, ChevronDown, Clock, Copy, Edit2, Eye, FileText, Filter, FolderOpen, Inbox, Italic, Link2, List, ListOrdered, Loader2, Mail, Menu as MenuIcon, MessageSquare, Monitor, Paperclip, Plus, RefreshCw, RemoveFormatting, Search, Send, Smartphone, Sparkles, Tag, Trash2, Underline, Upload, X, Zap } from "lucide-react";
 import { supabase } from "@/lib/supabase";
+import { formatImapSyncInvocationError } from "@/lib/imap-sync-errors";
 import { useAuth } from "@/lib/auth";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { loadEmailListContactCounts } from "@/lib/email-list-counts";
@@ -4506,9 +4507,19 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
           folders?: ImapFolder[];
           errors?: string[];
           error?: string;
-        }>("email-imap-sync", { body: { action: "sync_account", config_id: account.id } });
+        }>("email-imap-sync", { body: { action: "sync_account", account_id: account.id } });
         if (error || !data?.success) {
-          failures.push(`${account.from_email}: ${error?.message ?? data?.errors?.join("; ") ?? data?.error ?? "Could not sync this inbox."}`);
+          const accountError = data?.errors?.join("; ") ?? data?.error;
+          if (accountError) {
+            failures.push(`${account.from_email}: ${accountError}`);
+          } else if (error) {
+            const normalizedError = formatImapSyncInvocationError(error);
+            failures.push(normalizedError.serviceUnreachable
+              ? normalizedError.message
+              : `${account.from_email}: ${normalizedError.message}`);
+          } else {
+            failures.push(`${account.from_email}: Could not sync this inbox.`);
+          }
           continue;
         }
         messagesChecked += data.messages_checked ?? 0;
@@ -4526,7 +4537,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
         ) ? current : next;
       });
       if (failures.length) {
-        const message = `${manual ? "Inbox sync failed" : "Background inbox sync is retrying"}: ${failures.join(" · ")}`;
+        const message = `${manual ? "Inbox sync failed" : "Background inbox sync is retrying"}: ${[...new Set(failures)].join(" · ")}`;
         if (manual || lastBackgroundSyncErrorRef.current !== message) {
           setMailboxNotice({ success: false, message });
         }
@@ -4544,7 +4555,7 @@ export function MessageManager({ initialBatch = null, onBatchConsumed, initialRe
       }
       return true;
     } catch (error) {
-      const detail = error instanceof Error ? error.message : "An unexpected inbox sync error occurred.";
+      const detail = formatImapSyncInvocationError(error).message;
       const message = `${manual ? "Inbox sync failed" : "Background inbox sync is retrying"}: ${detail}`;
       setMailboxNotice({ success: false, message });
       lastBackgroundSyncErrorRef.current = message;

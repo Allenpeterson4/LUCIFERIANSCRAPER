@@ -34,6 +34,13 @@ function jsonResponse(body: unknown, status = 200): Response {
   });
 }
 
+function requestedAccountId(payload: Record<string, unknown>): string {
+  for (const value of [payload.account_id, payload.config_id]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return "";
+}
+
 function htmlAsText(value: string): string {
   return value
     .replace(/<(script|style)\b[^>]*>[\s\S]*?<\/\1>/gi, " ")
@@ -374,14 +381,15 @@ Deno.serve(async (req: Request) => {
     if (!accessToken || accessToken === authorization) return jsonResponse({ error: "Sign in to test the IMAP inbox." }, 401);
     const { data: userData, error: userError } = await supabase.auth.getUser(accessToken);
     if (userError || !userData.user) return jsonResponse({ error: "Your session is no longer valid." }, 401);
-    const configId = typeof payload.config_id === "string" ? payload.config_id : "";
+    const configId = requestedAccountId(payload);
     if (!configId) return jsonResponse({ error: "Save an SMTP account before testing its IMAP inbox." }, 400);
     const { data: configData, error: configError } = await supabase.from("smtp_configs")
       .select("id,user_id,host,port,username,password,from_email,imap_host,imap_port,imap_encryption,imap_username,imap_password")
       .eq("id", configId)
       .eq("user_id", userData.user.id)
       .maybeSingle();
-    if (configError || !configData) return jsonResponse({ error: "Could not load this SMTP account." }, 404);
+    if (configError) return jsonResponse({ error: `Could not load this SMTP account: ${configError.message}` }, 500);
+    if (!configData) return jsonResponse({ error: "This SMTP account was not found for the signed-in user." }, 404);
     const config = configData as SmtpConfig;
     if (!config.imap_host?.trim()) return jsonResponse({ error: "Enter an IMAP host and save the account first." }, 400);
     try {
@@ -446,14 +454,15 @@ Deno.serve(async (req: Request) => {
     if (!accessToken || accessToken === authorization) return jsonResponse({ error: "Sign in to sync this inbox." }, 401);
     const { data: userData, error: userError } = await supabase.auth.getUser(accessToken);
     if (userError || !userData.user) return jsonResponse({ error: "Your session is no longer valid." }, 401);
-    const configId = typeof payload.config_id === "string" ? payload.config_id : "";
+    const configId = requestedAccountId(payload);
     if (!configId) return jsonResponse({ error: "Choose an SMTP account to sync." }, 400);
     const { data: configData, error: configError } = await supabase.from("smtp_configs")
       .select("id,user_id,host,port,username,password,from_email,imap_host,imap_port,imap_encryption,imap_username,imap_password")
       .eq("id", configId)
       .eq("user_id", userData.user.id)
       .maybeSingle();
-    if (configError || !configData) return jsonResponse({ error: "Could not load this SMTP account." }, 404);
+    if (configError) return jsonResponse({ error: `Could not load this SMTP account: ${configError.message}` }, 500);
+    if (!configData) return jsonResponse({ error: "This SMTP account was not found for the signed-in user." }, 404);
     const config = configData as SmtpConfig;
     if (!config.imap_host?.trim()) return jsonResponse({ error: "Configure an IMAP host before syncing replies." }, 400);
     try {

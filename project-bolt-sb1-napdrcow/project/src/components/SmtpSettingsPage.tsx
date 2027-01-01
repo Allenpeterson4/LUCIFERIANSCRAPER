@@ -4,6 +4,7 @@ import { supabase } from "@/lib/supabase";
 import { useAuth } from "@/lib/auth";
 import { NetvantagePreloader } from "@/components/NetvantagePreloader";
 import { testSmtpConnection } from "@/lib/smtp";
+import { formatImapSyncInvocationError } from "@/lib/imap-sync-errors";
 
 interface SmtpSettings {
   id: string;
@@ -358,8 +359,14 @@ export function SmtpSettingsPage() {
       inbound_webhook_token: inboundWebhookToken.trim() || null,
       hourly_limit: Number(hourlyLimit),
       baseline_hourly_limit: Number(baselineHourlyLimit),
+      imap_host: imapHost.trim() || null,
+      imap_port: Number(imapPort) || config?.imap_port || 993,
+      imap_encryption: imapEncryption,
+      imap_username: imapUsername.trim() || null,
     };
     if (password) payload.password = password;
+    if (imapPassword) payload.imap_password = imapPassword;
+    else if (!imapHost.trim()) payload.imap_password = null;
     const isEdit = Boolean(config);
     const { data, error } = isEdit
       ? await supabase.from("smtp_configs").update(payload).eq("id", config!.id).select("id").single()
@@ -385,11 +392,14 @@ export function SmtpSettingsPage() {
         setSelectedAnalyticsId(savedId);
       }
       setPassword("");
+      setImapPassword("");
       setFeedback({
         success: true,
         message: isEdit
-          ? "SMTP settings updated."
-          : "SMTP account saved. Test or enable it before sending; save IMAP settings separately when ready.",
+          ? "SMTP and paired IMAP settings updated."
+          : imapHost.trim()
+            ? "SMTP account and paired IMAP settings saved. Test the SMTP account to enable sending."
+            : "SMTP account saved. Test it to enable sending; optional IMAP settings can be added later.",
       });
       return;
     }
@@ -564,12 +574,12 @@ export function SmtpSettingsPage() {
     setTestingImap(true);
     setFeedback(null);
     const { data, error } = await supabase.functions.invoke<{ success?: boolean; message?: string; error?: string }>("email-imap-sync", {
-      body: { action: "test", config_id: config.id },
+      body: { action: "test", account_id: config.id },
     });
     setTestingImap(false);
     setFeedback({
       success: !error && Boolean(data?.success),
-      message: error?.message ?? data?.message ?? data?.error ?? "Could not test the IMAP inbox.",
+      message: data?.error ?? data?.message ?? (error ? formatImapSyncInvocationError(error).message : "Could not test the IMAP inbox."),
     });
   };
 
@@ -682,11 +692,11 @@ export function SmtpSettingsPage() {
               <div className="flex flex-wrap items-center justify-between gap-3">
                 <div>
                   <h4 className="text-sm font-semibold">SMTP account settings</h4>
-                  <p className="mt-1 text-xs text-neutral-500">Save SMTP server and sender details independently from IMAP inbox settings.</p>
+                  <p className="mt-1 text-xs text-neutral-500">Save the SMTP account and any optional IMAP inbox details together. Saved accounts remain available to the shared mail services without per-account deployment.</p>
                 </div>
                 <button type="button" onClick={() => void saveSmtpSettings()} disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-primary-600 px-3 py-2 text-sm font-medium text-white disabled:opacity-50">
                   {saving ? <Loader2 className="animate-spin" size={16} /> : <Check size={16} />}
-                  Save SMTP settings
+                  Save account settings
                 </button>
               </div>
             </div>
@@ -705,7 +715,7 @@ export function SmtpSettingsPage() {
                   {savingImap ? <Loader2 className="animate-spin" size={16} /> : <Check size={16} />}
                   Save IMAP settings
                 </button>
-                {!config && <span className="text-xs text-neutral-500">Save the SMTP account first to save IMAP settings separately.</span>}
+                {!config && <span className="text-xs text-neutral-500">IMAP settings entered here are saved with the new SMTP account above.</span>}
               </div>
             </div>
             <div className="sm:col-span-2 rounded-lg border border-neutral-200 p-4">

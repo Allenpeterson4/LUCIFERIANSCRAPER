@@ -34,7 +34,7 @@ export async function testSmtpConnection(
 ): Promise<SmtpSendResponse> {
   const res = await callSmtpFunction({
     action: "test",
-    config_id: configId,
+    account_id: configId,
     ...(testRecipient ? { test_recipient: testRecipient } : {}),
   }, accessToken);
   const data = await res.json();
@@ -52,7 +52,7 @@ export async function sendEmailsNow(
   options?: { sourceBatchId?: string | null; batchLabel?: string | null; scheduledAt?: string | null }
 ): Promise<SmtpSendResponse> {
   const res = await callSmtpFunction(
-    { action: "send", message_id: messageId, recipients, config_id: configId, ...options },
+    { action: "send", message_id: messageId, recipients, account_id: configId, ...options },
     accessToken
   );
   const data = await res.json();

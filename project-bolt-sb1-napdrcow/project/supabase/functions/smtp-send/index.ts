@@ -154,6 +154,13 @@ function retryAfterSeconds(error: unknown): number | null {
   return match ? Math.min(86400, Number(match[1])) : null;
 }
 
+function requestedAccountId(payload: Record<string, unknown>): string | undefined {
+  for (const value of [payload.account_id, payload.config_id]) {
+    if (typeof value === "string" && value.trim()) return value.trim();
+  }
+  return undefined;
+}
+
 function nextUtcCreditReset(): string {
   const reset = new Date();
   reset.setUTCHours(24, 0, 0, 0);
@@ -1665,7 +1672,7 @@ Deno.serve(async (req: Request) => {
 
     // --- TEST CONNECTION ---
     if (action === "test") {
-      const config = await fetchConfig(body.config_id);
+      const config = await fetchConfig(requestedAccountId(body));
       if (!config) {
         return new Response(JSON.stringify({ error: "No SMTP configuration found. Please save your settings first." }), {
           status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
@@ -1787,7 +1794,7 @@ Deno.serve(async (req: Request) => {
 
     // Queue all campaigns so the adaptive dispatcher regulates every recipient.
     if (action === "send") {
-      const config = await fetchConfig(body.config_id);
+      const config = await fetchConfig(requestedAccountId(body));
       if (!config) {
         return new Response(JSON.stringify({ error: "No active SMTP configuration found." }), {
           status: 404, headers: { ...corsHeaders, "Content-Type": "application/json" },
